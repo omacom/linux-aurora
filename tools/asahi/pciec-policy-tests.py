@@ -1012,14 +1012,26 @@ int main(void)
     const struct hw_info *t8132 = match_compat("apple,t8132-pciec");
     const struct hw_info *t6040 = match_compat("apple,t6040-pciec");
     const struct hw_info *t8103 = match_compat("apple,t8103-pciec");
+    const struct hw_info *t8122 = match_compat("apple,t8122-pciec");
     int nret;
 
-    /* T6050 and T8152 PCIe-C opt into s2idle_hold_domain like T8132 and T6040. */
+    /* T8103, T6050 and T8152 PCIe-C opt into s2idle_hold_domain like T8132 and T6040. */
     assert(t6050 && t6050->tunneled && t6050->s2idle_hold_domain);
     assert(t8152 && t8152->tunneled && t8152->s2idle_hold_domain);
     assert(t8132 && t8132->s2idle_hold_domain);
     assert(t6040 && t6040->s2idle_hold_domain);
-    assert(t8103 && t8103->tunneled && !t8103->s2idle_hold_domain);
+    assert(t8103 && t8103->tunneled && t8103->s2idle_hold_domain);
+    assert(t8122 && t8122->tunneled && !t8122->s2idle_hold_domain);
+
+    /* Non-retained T8103 kernel_init host holds domain across s2idle and releases. */
+    reset_host(&dev, &pcie, &pd, t8103, NULL);
+    assert(apple_pcie_can_keep_link(&pcie));
+    assert(apple_pcie_keep_link(&pcie));
+    assert(pcie.pd_held == 1 && dev.genpd_nb == &pd.nb);
+    nret = dev.genpd_nb->notifier_call(dev.genpd_nb, GENPD_NOTIFY_PRE_OFF, NULL);
+    assert(notifier_to_errno(nret) == -EBUSY && pd.vetoed == 1);
+    apple_pcie_release_domains(&pcie);
+    assert(pcie.pd_held == 0 && dev.genpd_nb == NULL && dev.remove_calls == 1);
 
     /* Non-retained T8152 kernel_init host holds domain across s2idle and releases. */
     reset_host(&dev, &pcie, &pd, t8152, NULL);
@@ -1124,7 +1136,7 @@ int main(void)
     assert(!apple_pcie_keep_link(&pcie) && pcie.pd_held == 0 && dev.add_calls == 0);
 
     /* Non-retained cio_dart host without s2idle_hold_domain refuses early in prepare. */
-    reset_host(&dev, &pcie, &pd, t8103, &cio_dart);
+    reset_host(&dev, &pcie, &pd, t8122, &cio_dart);
     assert(!apple_pcie_can_keep_link(&pcie));
     assert(apple_pcie_prepare(&dev) == -EBUSY && radio_prepare_calls == 0 && warn_calls == 1);
     assert(!apple_pcie_keep_link(&pcie) && pcie.pd_held == 0 && dev.add_calls == 0);
@@ -1137,7 +1149,7 @@ int main(void)
     assert(!apple_pcie_keep_link(&pcie) && pcie.pd_held == 0 && dev.add_calls == 0);
 
     /* Retained power domain on a non-holding host passes prepare and keeps link without hold. */
-    reset_host(&dev, &pcie, &pd, t8103, &cio_dart);
+    reset_host(&dev, &pcie, &pd, t8122, &cio_dart);
     pcie.power_retained = true;
     assert(apple_pcie_can_keep_link(&pcie));
     assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 1 && warn_calls == 0);
@@ -3147,6 +3159,428 @@ int main(void)
 '''
 
 
+T8103_TUNNEL_RESTART_FIXTURE = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t u32;
+#define BIT(n) (1U << (n))
+#define __iomem
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define wmb() do { } while (0)
+#define dev_err(dev, ...) do { (void)(dev); } while (0)
+#define dev_info(dev, ...) do { (void)(dev); } while (0)
+#define dev_warn(dev, ...) do { (void)(dev); warn_calls++; } while (0)
+
+#define PORT_STATUS             0x00004
+#define PORT_STATUS_READY       BIT(0)
+#define PORT_PERST              0x00048
+#define PORT_PERST_OFF          BIT(0)
+#define PORT_LTSSMCTL           0x00080
+#define PORT_LTSSMCTL_START     BIT(0)
+#define PORT_INTMSK             0x00100
+#define PORT_INTSTAT            0x00104
+#define PORT_INT_LINK_UP        12
+#define PORT_INT_LINK_DOWN      14
+#define PORT_INT_TUNNEL_ERR     15
+#define PORT_LINKSTS            0x00208
+#define PORT_LINKSTS_UP         BIT(0)
+#define PORT_APPCLK             0x00800
+#define PORT_APPCLK_EN          BIT(0)
+#define PORT_APPCLK_CGDIS       BIT(8)
+#define PORT_COUNTER_CTRL       0x00814
+#define PORT_COUNTER_ENABLE     BIT(0)
+
+struct list_head { struct list_head *next, *prev; };
+static inline void list_init(struct list_head *h) { h->next = h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h)
+{
+    n->next = h;
+    n->prev = h->prev;
+    h->prev->next = n;
+    h->prev = n;
+}
+#define container_of(p, t, m) ((t *)((char *)(p) - __builtin_offsetof(t, m)))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, typeof(*pos), member))
+
+#define for_each_set_bit(bit, addr, size) \
+    for ((bit) = 0; (bit) < (int)(size); (bit)++) \
+        if ((addr)[0] & (1UL << (bit)))
+
+struct device { struct apple_pcie *pcie; };
+struct device_node { const char *name; };
+struct apple_tunable { const char *tag; };
+struct pci_config_window { void __iomem *win; };
+struct hw_info { u32 port_perst; };
+
+struct apple_pcie {
+    struct device *dev;
+    const struct hw_info *hw;
+    struct pci_config_window *cfg;
+    void __iomem *debug_base;
+    void __iomem *fabric_base;
+    void __iomem *oe_fabric_base;
+    struct apple_tunable *debug_tunable;
+    struct apple_tunable *fabric_tunable;
+    struct apple_tunable *oe_fabric_tunable;
+    struct apple_tunable *rc_tunable;
+    void *reset;
+    bool kernel_init;
+    bool power_retained;
+    bool bus_stopped;
+    bool resume_failed;
+    bool reset_on_resume;
+    struct list_head ports;
+};
+
+struct apple_pcie_port {
+    struct apple_pcie *pcie;
+    struct device_node *np;
+    void __iomem *base;
+    struct apple_tunable *tunable;
+    unsigned long sid_map[1];
+    unsigned int sid_map_sz;
+    u32 saved_rid2sid[4];
+    u32 saved_intmask;
+    bool started;
+    bool needs_stop;
+    struct list_head entry;
+};
+
+static int warn_calls;
+static int dart_save_rc;
+static int dart_save_calls;
+static int tunnel_stop_rc;
+static int hierarchy_lost_calls;
+static int reset_hw_calls;
+static int pulse_intr2axi_calls;
+static int release_reset_calls;
+static int restore_irq_calls;
+static int rid2sid_writes;
+static int msleep_100_calls;
+static int ltssm_starts;
+static int transient_link_down_left;
+static bool link_up_after_ltssm;
+static bool ready_seen;
+static int step_seq;
+static int seq_cgdis_clear;
+static int seq_oe_fabric;
+static int seq_rc_tunable;
+static int seq_ready_poll;
+static u32 reg_linksts;
+static u32 reg_intstat;
+static u32 reg_intmask;
+
+static struct apple_pcie *apple_pcie_lookup(struct device *dev) { return dev->pcie; }
+static int apple_dart_save_tunnel_state(struct device *dev) { (void)dev; return 0; }
+static int apple_pcie_walk_tunnel_darts(struct apple_pcie *pcie,
+                                        int (*fn)(struct device *), bool all)
+{
+    (void)pcie; (void)fn; (void)all;
+    dart_save_calls++;
+    return dart_save_rc;
+}
+static void apple_pcie_port_disable_irq(struct apple_pcie_port *port) { (void)port; }
+static int apple_pcie_tunnel_stop(struct apple_pcie_port *port)
+{
+    port->started = false;
+    port->needs_stop = false;
+    return tunnel_stop_rc;
+}
+static void apple_pcie_tunnel_hierarchy_lost(struct device *dev)
+{
+    (void)dev;
+    hierarchy_lost_calls++;
+}
+static u32 port_rid2sid_offset(struct apple_pcie_port *port, int i)
+{
+    (void)port;
+    return 0x400 + (u32)i * 4;
+}
+static void apple_pcie_rid2sid_write(struct apple_pcie_port *port, int i, u32 val)
+{
+    (void)port; (void)i; (void)val;
+    rid2sid_writes++;
+}
+static void apple_pcie_tunnel_pulse_intr2axi(struct apple_pcie *pcie)
+{
+    (void)pcie;
+    pulse_intr2axi_calls++;
+}
+static void apple_pcie_tunnel_reset_hardware(struct apple_pcie_port *port)
+{
+    (void)port;
+    reset_hw_calls++;
+}
+static void apple_pcie_tunnel_restore_irq_hw(struct apple_pcie_port *port)
+{
+    (void)port;
+    restore_irq_calls++;
+}
+static int apple_pcie_tunnel_release_reset(struct apple_pcie_port *port)
+{
+    (void)port;
+    release_reset_calls++;
+    return 0;
+}
+static void apple_pcie_tunnel_link_up(struct apple_pcie *pcie) { (void)pcie; }
+static void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
+static void msleep(unsigned int ms)
+{
+    if (ms == 100)
+        msleep_100_calls++;
+}
+
+static void apple_pcie_tunnel_apply_tunable(void __iomem *base,
+                                            struct apple_tunable *tunable)
+{
+    assert(base != NULL && tunable != NULL);
+    step_seq++;
+    if (strcmp(tunable->tag, "oe_fabric") == 0)
+        seq_oe_fabric = step_seq;
+    else if (strcmp(tunable->tag, "rc") == 0)
+        seq_rc_tunable = step_seq;
+}
+
+static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 offset)
+{
+    (void)port;
+    if (offset == PORT_STATUS) {
+        step_seq++;
+        if (!seq_ready_poll)
+            seq_ready_poll = step_seq;
+        ready_seen = true;
+        return PORT_STATUS_READY;
+    }
+    if (offset == PORT_INTSTAT)
+        return reg_intstat;
+    if (offset == PORT_LINKSTS)
+        return reg_linksts;
+    return 0x100 + offset;
+}
+
+static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 offset)
+{
+    (void)port;
+    if (offset == PORT_INTSTAT) {
+        reg_intstat &= ~val;
+    } else if (offset == PORT_LTSSMCTL && (val & PORT_LTSSMCTL_START)) {
+        ltssm_starts++;
+        if (transient_link_down_left > 0) {
+            transient_link_down_left--;
+            reg_intstat |= BIT(PORT_INT_LINK_DOWN);
+            reg_linksts = 0;
+        } else if (link_up_after_ltssm) {
+            reg_intstat |= BIT(PORT_INT_LINK_UP);
+            reg_linksts = PORT_LINKSTS_UP;
+        }
+    } else if (offset == PORT_INTMSK) {
+        reg_intmask = val;
+    }
+}
+
+static void apple_pcie_port_rmw_set(struct apple_pcie_port *port, u32 set, u32 offset)
+{
+    (void)port; (void)set; (void)offset;
+}
+
+static void apple_pcie_port_rmw_clear(struct apple_pcie_port *port, u32 clr, u32 offset)
+{
+    (void)port;
+    if (offset == PORT_APPCLK && (clr & PORT_APPCLK_CGDIS)) {
+        step_seq++;
+        seq_cgdis_clear = step_seq;
+    }
+}
+
+#define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, sleep_before, args...) \
+    ({ (void)(delay_us); (void)(timeout_us); (void)(sleep_before); \
+       (val) = op(args); (cond) ? 0 : -ETIMEDOUT; })
+
+/* PRODUCTION */
+
+static void reset_env(struct device *dev, struct apple_pcie *pcie,
+                      struct apple_pcie_port *port, struct pci_config_window *cfg,
+                      const struct hw_info *hw,
+                      struct apple_tunable *t_dbg, struct apple_tunable *t_fab,
+                      struct apple_tunable *t_oe, struct apple_tunable *t_rc,
+                      struct apple_tunable *t_port)
+{
+    static int dummy_dbg, dummy_fab, dummy_oe, dummy_rc, dummy_port, dummy_rst;
+    static struct device_node np = { .name = "pci@0,0" };
+
+    warn_calls = dart_save_calls = hierarchy_lost_calls = 0;
+    dart_save_rc = tunnel_stop_rc = 0;
+    reset_hw_calls = pulse_intr2axi_calls = release_reset_calls = 0;
+    restore_irq_calls = rid2sid_writes = msleep_100_calls = ltssm_starts = 0;
+    transient_link_down_left = 0;
+    link_up_after_ltssm = true;
+    ready_seen = false;
+    step_seq = seq_cgdis_clear = seq_oe_fabric = seq_rc_tunable = seq_ready_poll = 0;
+    reg_linksts = reg_intstat = reg_intmask = 0;
+
+    memset(dev, 0, sizeof(*dev));
+    memset(pcie, 0, sizeof(*pcie));
+    memset(port, 0, sizeof(*port));
+    memset(cfg, 0, sizeof(*cfg));
+    dev->pcie = pcie;
+    cfg->win = &dummy_rc;
+    pcie->dev = dev;
+    pcie->hw = hw;
+    pcie->cfg = cfg;
+    pcie->debug_base = &dummy_dbg;
+    pcie->fabric_base = &dummy_fab;
+    pcie->oe_fabric_base = &dummy_oe;
+    pcie->debug_tunable = t_dbg;
+    pcie->fabric_tunable = t_fab;
+    pcie->oe_fabric_tunable = t_oe;
+    pcie->rc_tunable = t_rc;
+    pcie->reset = &dummy_rst;
+    list_init(&pcie->ports);
+
+    port->pcie = pcie;
+    port->np = &np;
+    port->base = &dummy_port;
+    port->tunable = t_port;
+    port->sid_map[0] = 0x3;
+    port->sid_map_sz = 2;
+    port->saved_intmask = 0xdeadbeefU;
+    list_add_tail(&port->entry, &pcie->ports);
+}
+
+int main(void)
+{
+    struct device dev;
+    struct apple_pcie pcie;
+    struct apple_pcie_port port;
+    struct pci_config_window cfg;
+    const struct hw_info hw = { .port_perst = PORT_PERST };
+    struct apple_tunable t_dbg = { "debug" }, t_fab = { "fabric" };
+    struct apple_tunable t_oe = { "oe_fabric" }, t_rc = { "rc" }, t_port = { "port" };
+
+    /* 1. Non-retained T8103 (kernel_init, !power_retained, cold_restored=false):
+     *    must apply oe_fabric_tunable and clear APPCLK_CGDIS before READY poll,
+     *    then run M1 3x LTSSM retry recovering transient LINK_DOWN + msleep(100). */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = true;
+    pcie.power_retained = false;
+    transient_link_down_left = 1;
+    assert(apple_pcie_tunnel_start(&port, false) == 0);
+    assert(reset_hw_calls == 1);
+    assert(seq_cgdis_clear > 0 && seq_oe_fabric > seq_cgdis_clear);
+    assert(seq_rc_tunable > seq_oe_fabric && seq_ready_poll > seq_rc_tunable);
+    assert(restore_irq_calls == 1 && rid2sid_writes == 2 && release_reset_calls == 1);
+    assert(ltssm_starts == 2 && msleep_100_calls == 1);
+    assert(port.started && reg_intmask == 0xdeadbeefU);
+
+    /* 2. Non-retained T8103 after apple_pcie_reset_for_resume (cold_restored=true):
+     *    must NOT replay reset_hardware() and must use M1 activation + retry. */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = true;
+    pcie.power_retained = false;
+    transient_link_down_left = 1;
+    assert(apple_pcie_tunnel_start(&port, true) == 0);
+    assert(reset_hw_calls == 0 && seq_oe_fabric == 0);
+    assert(pulse_intr2axi_calls == 1 && release_reset_calls == 1);
+    assert(ltssm_starts == 2 && msleep_100_calls == 1 && port.started);
+
+    /* 3. Non-retained Intr2AXI host (!kernel_init, e.g. J416c/T600x):
+     *    must still poll READY before rc_tunable and use single-shot LTSSM start. */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = false;
+    pcie.power_retained = false;
+    pcie.oe_fabric_base = NULL;
+    pcie.oe_fabric_tunable = NULL;
+    assert(apple_pcie_tunnel_start(&port, false) == 0);
+    assert(reset_hw_calls == 1);
+    assert(seq_ready_poll > 0 && seq_rc_tunable > seq_ready_poll);
+    assert(seq_cgdis_clear > seq_rc_tunable);
+    assert(ltssm_starts == 1 && msleep_100_calls == 0 && port.started);
+
+    /* 4. stop_for_sleep() enables can_reset on non-retained T8103 (DART_T8020 ok). */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = true;
+    pcie.power_retained = false;
+    port.started = true;
+    apple_pcie_stop_for_sleep(&dev);
+    assert(dart_save_calls == 1 && warn_calls == 0);
+    assert(pcie.reset_on_resume == true && hierarchy_lost_calls == 1);
+
+    /* 5. stop_for_sleep() stays quiet on -EOPNOTSUPP (non-T8020 DART like T8122/T8132). */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = true;
+    pcie.power_retained = false;
+    port.started = true;
+    dart_save_rc = -EOPNOTSUPP;
+    apple_pcie_stop_for_sleep(&dev);
+    assert(dart_save_calls == 1 && warn_calls == 0 && pcie.reset_on_resume == false);
+
+    /* 6. stop_for_sleep() still warns on genuine DART save failures. */
+    reset_env(&dev, &pcie, &port, &cfg, &hw, &t_dbg, &t_fab, &t_oe, &t_rc, &t_port);
+    pcie.kernel_init = true;
+    pcie.power_retained = false;
+    port.started = true;
+    dart_save_rc = -EIO;
+    apple_pcie_stop_for_sleep(&dev);
+    assert(dart_save_calls == 1 && warn_calls == 1 && pcie.reset_on_resume == false);
+
+    puts("PASS: T8103 non-retained tunnel restart, oe-fabric tunable, M1 retry, and stop_for_sleep can_reset");
+    return 0;
+}
+'''
+
+
+def test_t8103_tunnel_restart(out, pci):
+    prod = '\n'.join((
+        function(pci, 'apple_pcie_tunnel_train_m1'),
+        function(pci, 'apple_pcie_tunnel_start'),
+        function(pci, 'apple_pcie_stop_for_sleep'),
+    ))
+    base = T8103_TUNNEL_RESTART_FIXTURE.replace('/* PRODUCTION */', prod)
+    muts = {
+        't8103-restart-drop-oe-fabric': (
+            'if (pcie->oe_fabric_base && pcie->oe_fabric_tunable)\n'
+            '\t\t\tapple_pcie_tunnel_apply_tunable(pcie->oe_fabric_base,\n'
+            '\t\t\t\t\t\t\tpcie->oe_fabric_tunable);',
+            ''),
+        't8103-restart-drop-can-reset': (
+            'can_reset = pcie->kernel_init && pcie->reset &&',
+            'can_reset = pcie->kernel_init && pcie->power_retained && pcie->reset &&'),
+        't8103-restart-drop-m1-retry': (
+            '\tif (pcie->kernel_init) {\n'
+            '\t\tret = apple_pcie_tunnel_train_m1(port);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t} else {',
+            '\tif (false) {\n'
+            '\t\tret = apple_pcie_tunnel_train_m1(port);\n'
+            '\t\tif (ret)\n'
+            '\t\t\treturn ret;\n'
+            '\t} else {'),
+        't8103-restart-drop-cold-restored': (
+            'bool state_retained = pcie->power_retained || cold_restored;',
+            'bool state_retained = pcie->power_retained; (void)cold_restored;'),
+        't8103-restart-warn-eopnotsupp': (
+            'if (ret != -EOPNOTSUPP)\n'
+            '\t\t\t\tdev_warn(dev, "PCIe-C cold resume unavailable: DART save failed: %d\\n",',
+            'if (true)\n'
+            '\t\t\t\tdev_warn(dev, "PCIe-C cold resume unavailable: DART save failed: %d\\n",'),
+    }
+    cases = {'t8103-restart-production': base}
+    for name, (old, new) in muts.items():
+        assert base.count(old) == 1, name
+        cases[name] = base.replace(old, new)
+    run_cases(out, cases,
+              extra_flags=('-Wextra', '-Wno-unused-parameter', '-g',
+                           '-fsanitize=address,undefined'))
+
 def test_cio_link_retry(out, acio):
     worker = function(acio, 'apple_cio_link_lost_work')
     cases = {
@@ -3276,10 +3710,12 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
                                  'apple_pcie_suspend',
                                  'apple_pcie_complete'))))
     s2idle_code = S2IDLE_FIXTURE.replace('/* PRODUCTION */', s2idle_prod)
+    t8103_old = '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     t6050_old = ('\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n'
                  '\t.egpu_max_mrrs\t\t= 128,\n')
     t8152_old = '\t.mps_timers\t\t= true,\n\t.s2idle_hold_domain\t= true,\n};'
     s2idle_muts = {
+        'drop-t8103-hold': (t8103_old, '\t.max_rid2sid\t\t= 64,\n\t.tunneled\t\t= true,\n};'),
         'drop-t6050-hold': (t6050_old, '\t.mps_timers\t\t= true,\n\t.egpu_max_mrrs\t\t= 128,\n'),
         'drop-t8152-hold': (t8152_old, '\t.mps_timers\t\t= true,\n};'),
         'drop-prepare-guard': (
@@ -3703,6 +4139,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
         test_cio_stop(out, acio)
         test_cio_tbt_switch_recheck(out, acio)
         test_cio_link_retry(out, acio)
+        test_t8103_tunnel_restart(out, pci)
         cases = {
             'production': code,
             'm2-fallback': code.replace(
