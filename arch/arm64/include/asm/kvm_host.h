@@ -367,6 +367,7 @@ struct kvm_arch {
 #define KVM_ARCH_FLAG_WRITABLE_IMP_ID_REGS		10
 	/* Unhandled SEAs are taken to userspace */
 #define KVM_ARCH_FLAG_EXIT_SEA				11
+#define KVM_ARCH_FLAG_NISV_LDST				12
 	unsigned long flags;
 
 	/* VM-wide vCPU feature set */
@@ -434,6 +435,12 @@ struct kvm_vcpu_fault_info {
 	u64 far_el2;		/* Hyp Fault Address Register */
 	u64 hpfar_el2;		/* Hyp IPA Fault Address Register */
 	u64 disr_el1;		/* Deferred [SError] Status Register */
+};
+
+struct kvm_mmio_wb {
+	u64 val;
+	u8 rn;
+	bool pending;
 };
 
 /*
@@ -885,6 +892,8 @@ struct kvm_vcpu_arch {
 
 	/* Exception Information */
 	struct kvm_vcpu_fault_info fault;
+
+	struct kvm_mmio_wb mmio_wb;
 
 	/* Configuration flags, set once and for all before the vcpu can run */
 	u8 cflags;
