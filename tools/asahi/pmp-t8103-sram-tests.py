@@ -21,14 +21,49 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define U64_MAX UINT64_MAX
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define BIT(n) (1U << (n))
 
 /* DEFINES */
 
+struct completion {
+	unsigned int done;
+};
+
+struct apple_rtkit {
+	bool running;
+	bool rx_held;
+	bool polled;
+	int send_err_at;
+	int send_err;
+	int poll_err_at;
+	int poll_err;
+	int poll_return;
+	int exchange_err_at;
+	int exchange_err;
+	int sleep_return_err;
+	bool crash_on_flush;
+	unsigned int hold_calls;
+	unsigned int flush_calls;
+	unsigned int resume_rx_calls;
+	unsigned int polled_begin_calls;
+	unsigned int polled_end_calls;
+	unsigned int send_calls;
+	unsigned int poll_calls;
+	unsigned int exchange_calls;
+	unsigned int sleep_return_calls;
+	struct t8103_pmp *owner;
+};
+
 struct device {
+	void *drvdata;
 	bool has_sram_keep;
 	int sram_keep_count;
 	u32 sram_keep[4];
@@ -38,12 +73,176 @@ struct device {
 
 struct t8103_pmp {
 	struct device *dev;
+	void __iomem *asc;
 	void __iomem *sram;
+	struct apple_rtkit *rtk;
 	u32 *sram_buf;
 	u32 sram_off;
 	unsigned int sram_words;
 	bool sram_saved;
+	struct completion ready;
+	struct completion reply;
+	int error;
+	bool sleep_registered;
+	bool rx_held;
 };
+
+static u32 asc_regs[0x20];
+static bool pm_suspend_fw = true;
+static bool pm_resume_fw = true;
+static bool sleep_ready;
+static bool sleep_stopped;
+static unsigned int coproc_crashed_calls;
+static int awake_queries_err;
+static unsigned int awake_queries_calls;
+
+static void *dev_get_drvdata(const struct device *dev)
+{
+	return dev->drvdata;
+}
+
+static void dev_err(struct device *dev, const char *fmt, ...)
+{
+	(void)fmt;
+	dev->errors++;
+}
+
+static void complete(struct completion *c)
+{
+	c->done++;
+}
+
+static bool pm_suspend_via_firmware(void)
+{
+	return pm_suspend_fw;
+}
+
+static bool pm_resume_via_firmware(void)
+{
+	return pm_resume_fw;
+}
+
+static void apple_sleep_coproc_crashed(struct device *dev)
+{
+	(void)dev;
+	coproc_crashed_calls++;
+}
+
+static void apple_sleep_coproc_set_ready(struct device *dev, bool ready)
+{
+	(void)dev;
+	sleep_ready = ready;
+	sleep_stopped = false;
+}
+
+static bool apple_sleep_coproc_stopped(struct device *dev)
+{
+	(void)dev;
+	return sleep_stopped;
+}
+
+static bool apple_rtkit_is_running(struct apple_rtkit *rtk)
+{
+	return rtk->running;
+}
+
+static void t8103_pmp_crashed(void *cookie, const void *crashlog, size_t len);
+
+static void apple_rtkit_hold_rx(struct apple_rtkit *rtk)
+{
+	rtk->hold_calls++;
+	rtk->rx_held = true;
+}
+
+static void apple_rtkit_flush_rx(struct apple_rtkit *rtk)
+{
+	rtk->flush_calls++;
+	if (rtk->crash_on_flush) {
+		rtk->crash_on_flush = false;
+		rtk->running = false;
+		t8103_pmp_crashed(rtk->owner, NULL, 16);
+	}
+}
+
+static void apple_rtkit_resume_rx(struct apple_rtkit *rtk)
+{
+	rtk->resume_rx_calls++;
+	rtk->rx_held = false;
+}
+
+static void apple_rtkit_polled_begin(struct apple_rtkit *rtk)
+{
+	assert(!rtk->polled);
+	rtk->polled = true;
+	rtk->polled_begin_calls++;
+}
+
+static void apple_rtkit_polled_end(struct apple_rtkit *rtk)
+{
+	assert(rtk->polled);
+	rtk->polled = false;
+	rtk->polled_end_calls++;
+}
+
+static int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg,
+				       u64 mask, u64 want)
+{
+	(void)ep; (void)msg; (void)mask; (void)want;
+	assert(rtk->polled);
+	rtk->exchange_calls++;
+	if (rtk->exchange_err_at &&
+	    (int)rtk->exchange_calls == rtk->exchange_err_at)
+		return rtk->exchange_err;
+	return 0;
+}
+
+static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg,
+				    struct completion *c, bool atomic)
+{
+	(void)ep; (void)msg; (void)c;
+	assert(atomic && rtk->polled);
+	rtk->send_calls++;
+	if (rtk->send_err_at && (int)rtk->send_calls == rtk->send_err_at)
+		return rtk->send_err;
+	return 0;
+}
+
+static int apple_rtkit_poll(struct apple_rtkit *rtk)
+{
+	assert(rtk->polled);
+	rtk->poll_calls++;
+	if (rtk->poll_err_at && (int)rtk->poll_calls == rtk->poll_err_at)
+		return rtk->poll_err;
+	return rtk->poll_return;
+}
+
+static int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *ctl)
+{
+	(void)ctl;
+	rtk->sleep_return_calls++;
+	return rtk->sleep_return_err;
+}
+
+static int t8103_pmp_awake_queries(struct t8103_pmp *p)
+{
+	(void)p;
+	awake_queries_calls++;
+	return awake_queries_err;
+}
+
+static u32 readl(const void __iomem *addr)
+{
+	uintptr_t off = (const uint8_t *)addr - (const uint8_t *)asc_regs;
+
+	assert(off < sizeof(asc_regs) && (off & 3U) == 0);
+	return asc_regs[off / sizeof(u32)];
+}
+
+#define readl_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us) ({ \
+	(void)(delay_us); (void)(timeout_us); \
+	(val) = readl(addr); \
+	(cond) ? 0 : -ETIMEDOUT; \
+})
 
 static u32 sram_mem[PMP_SRAM_SIZE / sizeof(u32)];
 static u32 ro_end_bytes;
@@ -284,13 +483,165 @@ static void test_bad_headers(void)
 	}
 }
 
+static void setup_sleep_pmp(struct device *dev, struct apple_rtkit *rtk,
+			    struct t8103_pmp *p, u32 *buf)
+{
+	memset(dev, 0, sizeof(*dev));
+	memset(rtk, 0, sizeof(*rtk));
+	memset(p, 0, sizeof(*p));
+	memset(asc_regs, 0, sizeof(asc_regs));
+
+	seed_sram(0x2c000U);
+	asc_regs[ASC_CPU_STATUS / sizeof(u32)] = ASC_CPU_STATUS_DOWN;
+	pm_suspend_fw = true;
+	pm_resume_fw = true;
+	sleep_ready = false;
+	sleep_stopped = false;
+	coproc_crashed_calls = 0;
+	awake_queries_err = 0;
+	awake_queries_calls = 0;
+
+	rtk->running = true;
+	rtk->owner = p;
+	p->dev = dev;
+	p->asc = asc_regs;
+	p->sram = sram_mem;
+	p->rtk = rtk;
+	p->sram_off = 0x2c000U;
+	p->sram_words = (PMP_SRAM_SIZE - 0x2c000U) / sizeof(u32);
+	p->sram_buf = buf;
+	p->sleep_registered = true;
+	dev->drvdata = p;
+}
+
+static void test_sleep_health_and_poll(void)
+{
+	struct device dev;
+	struct apple_rtkit rtk;
+	struct t8103_pmp p;
+	u32 *buf = calloc((PMP_SRAM_SIZE - 0x2c000U) / sizeof(u32), sizeof(u32));
+
+	assert(buf);
+
+	/* 1. Healthy deep sleep polls RTKit on all 8 no-reply commands (>0 ok). */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.poll_return = 2;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(p.rx_held && sleep_ready && rtk.hold_calls == 1 && rtk.flush_calls == 1);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	assert(rtk.polled_begin_calls == 1 && rtk.polled_end_calls == 1 && !rtk.polled);
+	assert(rtk.send_calls == 8 && rtk.poll_calls == 8 && rtk.exchange_calls == 3);
+	assert(p.sram_saved && p.error == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == 0);
+	assert(!sleep_ready && !p.rx_held && !p.sram_saved && p.error == 0);
+	assert(rtk.sleep_return_calls == 1 && awake_queries_calls == 1);
+
+	/* 2. Crashed PMP is refused in suspend_late without arming ready. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	t8103_pmp_crashed(&p, NULL, 64);
+	assert(p.error == -EIO && coproc_crashed_calls == 1);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready && !p.rx_held && rtk.hold_calls == 0);
+
+	/* 3. Stopped RTKit (even with error == 0) is refused in suspend_late. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.running = false;
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready && !p.rx_held && rtk.hold_calls == 0);
+
+	/* 4. Crash arriving during flush_rx resumes RX and refuses suspend. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.crash_on_flush = true;
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready && !p.rx_held && !rtk.rx_held);
+	assert(rtk.hold_calls == 1 && rtk.flush_calls == 1 && rtk.resume_rx_calls == 1);
+
+	/* 5. Poll error during no-reply sleep command aborts commit_stop and latches error. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.poll_err_at = 3;
+	rtk.poll_err = -ENODEV;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == -ENODEV);
+	assert(rtk.polled_end_calls == 1 && !rtk.polled && !p.sram_saved);
+	assert(p.error == -ENODEV && rtk.send_calls == 3 && rtk.poll_calls == 3);
+	/* Uncommitted abort resumes RX but keeps latched error for next suspend. */
+	sleep_stopped = false;
+	assert(t8103_pmp_resume_early(&dev) == 0);
+	assert(!p.rx_held && p.error == -ENODEV);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	/* 6. ASC_CPU_STATUS_DOWN timeout latches error and blocks later suspends. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	asc_regs[ASC_CPU_STATUS / sizeof(u32)] = 0;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == -ETIMEDOUT);
+	assert(p.error == -ETIMEDOUT && !p.sram_saved);
+	sleep_stopped = false;
+	assert(t8103_pmp_resume_early(&dev) == 0);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	/* 7. resume_early failure in SRAM restore latches error and blocks next suspend. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	stuck_word_off = 0x2c000U;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == -EIO);
+	assert(p.error == -EIO && !p.rx_held && rtk.resume_rx_calls == 1);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	/* 8. resume_early failure in apple_rtkit_sleep_return latches error. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	rtk.sleep_return_err = -ETIMEDOUT;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == -ETIMEDOUT);
+	assert(p.error == -ETIMEDOUT);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	/* 9. resume_early failure in awake_queries latches error. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	simulate_deep_sleep_wake(0x2c000U);
+	awake_queries_err = -ETIMEDOUT;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == -ETIMEDOUT);
+	assert(p.error == -ETIMEDOUT);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	/* 10. resume_early !pm_resume_via_firmware() latches -EPROTO. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	pm_resume_fw = false;
+	sleep_stopped = true;
+	assert(t8103_pmp_resume_early(&dev) == -EPROTO);
+	assert(p.error == -EPROTO && !p.rx_held && rtk.resume_rx_calls == 1);
+	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(!sleep_ready);
+
+	free(buf);
+}
+
 int main(void)
 {
 	test_fw_layout(0x2c000U, 3);
 	test_fw_layout(0x2f000U, 3);
 	test_sram_keep_dt();
 	test_bad_headers();
-	puts("T8103 PMP SRAM tests: 13.5 (0x2c000), 27.2 (0x2f000), apple,sram-keep, invalid headers, and EIO check passed");
+	test_sleep_health_and_poll();
+	puts("T8103 PMP SRAM and sleep tests passed");
 	return 0;
 }
 """
@@ -324,6 +675,15 @@ def apply_mutation(funcs: str, mutation: str) -> str:
             "data_off = readl_relaxed(sram + PMP_SRAM_HDR_DATA_START) |\n"
             "\t\t   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);"
         )
+    elif mutation == "skip-suspend-health":
+        old = "if (err || !apple_rtkit_is_running(p->rtk)) {"
+        new = "if (0 && (err || !apple_rtkit_is_running(p->rtk))) {"
+    elif mutation == "skip-noreply-poll":
+        old = "ret = apple_rtkit_poll(p->rtk);"
+        new = "ret = 0;"
+    elif mutation == "drop-resume-error-latch":
+        old = "WRITE_ONCE(p->error, ret);"
+        new = "(void)ret;"
     else:
         raise SystemExit(f"unknown mutation: {mutation}")
     mutated = funcs.replace(old, new)
@@ -338,17 +698,24 @@ def main():
     args = parser.parse_args()
 
     source = SOURCE.read_text()
-    defines = re.findall(r"^#define PMP_SRAM_(?:SIZE|HDR_DATA_START|DATA_PAGE_MASK)\s+[^\n]+",
-                         source, re.M)
-    assert len(defines) == 3, f"expected 3 PMP_SRAM_* defines, got {defines}"
+    defines = re.findall(
+        r"^#define (?:ASC_CPU_CONTROL|ASC_CPU_STATUS(?:_STOPPED|_IDLE|_DOWN)?|PMP_EP|"
+        r"PMP_SLEEP_IDLE_US|PMP_SRAM_(?:SIZE|HDR_DATA_START|DATA_PAGE_MASK))\s+[^\n]+",
+        source, re.M,
+    )
+    assert len(defines) == 10, f"expected 10 PMP/ASC defines, got {defines}"
 
     funcs = "\n".join([
+        extract_function(source, "static void t8103_pmp_crashed("),
         extract_function(source, "static int t8103_pmp_sram_range_validate("),
         extract_function(source, "static int t8103_pmp_resolve_sram_range("),
         extract_function(source, "static unsigned int t8103_pmp_sram_count_diffs("),
         extract_function(source, "static unsigned int t8103_pmp_sram_restore_range("),
         extract_function(source, "static void t8103_pmp_sram_save("),
         extract_function(source, "static int t8103_pmp_sram_restore("),
+        extract_function(source, "static int t8103_pmp_commit_stop("),
+        extract_function(source, "static int t8103_pmp_suspend_late("),
+        extract_function(source, "static int t8103_pmp_resume_early("),
     ])
 
     if args.mutation:
@@ -363,7 +730,7 @@ def main():
         binary = Path(outdir) / "pmp_sram_test"
         cfile.write_text(code)
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra",
+            [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter",
              "-Werror", str(cfile), "-o", str(binary)],
             check=True,
         )
