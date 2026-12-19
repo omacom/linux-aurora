@@ -49,8 +49,8 @@ void sep_context_file_put(void *file);
 struct apple_sep_fv_new_file_key;
 struct dev_pm_ops;
 
-void sep_cancel_work_sync(void *work);
-void sep_cancel_delayed_work_sync(void *work);
+bool sep_cancel_work_sync(void *work);
+bool sep_cancel_delayed_work_sync(void *work);
 
 /* -- pm_shim.c ---------------------------------------------------------- */
 
