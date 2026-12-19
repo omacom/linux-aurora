@@ -107,7 +107,10 @@ use kernel::{
         MutexGuard, //
     },
     time,
-    types::ForeignOwnable,
+    types::{
+        ForeignOwnable,
+        ScopeGuard, //
+    },
     workqueue::{
         self,
         impl_has_delayed_work,
@@ -267,8 +270,66 @@ const RNG_SLEEP_DRAIN_MS: u32 = proto::CONTROL_TIMEOUT_MS + 1000;
 const MAILBOX_DRAIN_MS: u32 = 100;
 
 extern "C" {
-    fn sep_cancel_work_sync(work: *mut c_void);
-    fn sep_cancel_delayed_work_sync(work: *mut c_void);
+    fn sep_cancel_work_sync(work: *mut c_void) -> bool;
+    fn sep_cancel_delayed_work_sync(work: *mut c_void) -> bool;
+}
+
+/// Publishes a registration into `slot` outside `slot`'s lock, dropping it
+/// immediately if `slot` is already occupied or `shutting_down` is set.
+pub(crate) fn publish_slot<T>(
+    slot: &Mutex<Option<T>>,
+    shutting_down: &Atomic<bool>,
+    register: impl FnOnce() -> Result<T>,
+) -> Result<bool> {
+    if slot.lock().is_some() || shutting_down.load(Relaxed) {
+        return Ok(false);
+    }
+    let dev = register()?;
+    let mut guard = slot.lock();
+    if guard.is_some() || shutting_down.load(Relaxed) {
+        drop(guard);
+        drop(dev);
+        return Ok(false);
+    }
+    *guard = Some(dev);
+    Ok(true)
+}
+
+/// Cancels and permanently disables an `Arc<T>`-owned `Work<T, ID>`, reclaiming
+/// the `Arc<T>` transferred by `RawWorkItem::__enqueue` whenever a pending work
+/// item was cancelled before `WorkItemPointer::run()` could execute.
+///
+/// # Safety
+/// - `owner` must point to a live `T` kept alive across this call by another
+///   `Arc<T>` (so dropping one cancelled reference cannot free `T` here).
+/// - `work` must point to a pinned `Work<T, ID>` inside `owner` that is only
+///   ever enqueued with `Arc<T>`.
+unsafe fn cancel_arc_work<T>(owner: *const T, work: *mut c_void) -> bool {
+    // SAFETY: caller guarantees `work` points to a valid `struct work_struct`.
+    let cancelled = unsafe { sep_cancel_work_sync(work) };
+    if cancelled {
+        // SAFETY: `disable_work_sync()` returned `true`, so a pending work
+        // item carrying one `Arc::into_raw(owner)` reference was cancelled
+        // before `WorkItemPointer::run()` could reclaim it.
+        drop(unsafe { Arc::from_raw(owner) });
+    }
+    cancelled
+}
+
+/// Same as [`cancel_arc_work`], for a `DelayedWork<T, ID>` field.
+///
+/// # Safety
+/// Same as [`cancel_arc_work`], with `work` pointing to the embedded
+/// `struct work_struct` at offset 0 of a pinned `DelayedWork<T, ID>`.
+unsafe fn cancel_arc_delayed_work<T>(owner: *const T, work: *mut c_void) -> bool {
+    // SAFETY: caller guarantees `work` points to a valid `struct delayed_work`.
+    let cancelled = unsafe { sep_cancel_delayed_work_sync(work) };
+    if cancelled {
+        // SAFETY: matches the `Arc::into_raw` from `RawWorkItem::__enqueue`
+        // for the cancelled pending delayed work item.
+        drop(unsafe { Arc::from_raw(owner) });
+    }
+    cancelled
 }
 
 const MAX_ENDPOINTS: usize = 64;
@@ -3583,7 +3644,10 @@ impl SepData {
 
     fn register_hwrng(&self) -> Result<()> {
         let mut guard = self.rng.lock();
-        if guard.is_some() {
+        if guard.is_some()
+            || self.shutting_down.load(Relaxed)
+            || self.rng_shutdown.load(Relaxed)
+        {
             return Ok(());
         }
 
@@ -4090,29 +4154,63 @@ impl SepData {
         // of with the rest.
         self.remove_key_contexts();
 
+        *self.mbox.lock() = None;
+        self.wake_all_waiters();
+
+        // Cancel and disable work items in producer -> consumer order so no
+        // running work can re-queue a downstream item or publish a chardev /
+        // hwrng after teardown:
+        //   mbox (dropped above) -> rx_work -> settle_work -> stac_work, pnon_work
+        //   bio_dev (dropped above) -> enrol_work, verify_work, late_attach_work
+        //   pm (unregistered above) -> stac_work
+        // SAFETY: all seven pointers refer to pinned work fields inside `self`
+        // that are only enqueued with `Arc<SepData>`; the caller holds a live
+        // `Arc<SepData>` across `remove()`.
+        let owner = core::ptr::from_ref(self);
+        unsafe {
+            cancel_arc_work(owner, Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast());
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(self.settle_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.enrol_work)).cast(),
+            );
+            cancel_arc_work(
+                owner,
+                Work::raw_get(core::ptr::addr_of!(self.verify_work)).cast(),
+            );
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
+            );
+        }
+
+        // Unregister hwrng and any chardev that `settle_work` could have
+        // published before `shutting_down` was observed; no producer can run
+        // once `settle_work` has finished and been disabled.
         self.rng_shutdown.store(true, Relaxed);
         self.wake_all_waiters();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
-
-        *self.mbox.lock() = None;
-
-        // SAFETY: all seven pointers refer to pinned work fields in `self`.
-        // Shutdown blocks requeueing, and the mailbox can no longer add work.
-        unsafe {
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.rx_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.enrol_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.verify_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.stac_work)).cast());
-            sep_cancel_work_sync(Work::raw_get(core::ptr::addr_of!(self.pnon_work)).cast());
-            sep_cancel_delayed_work_sync(
-                DelayedWork::raw_as_work(core::ptr::addr_of!(self.settle_work)).cast(),
-            );
-            sep_cancel_delayed_work_sync(
-                DelayedWork::raw_as_work(core::ptr::addr_of!(self.late_attach_work)).cast(),
-            );
-        }
+        let dev = self.pnon_dev.lock().take();
+        drop(dev);
+        let dev = self.bio_dev.lock().take();
+        drop(dev);
+        let dev = self.rearm_dev.lock().take();
+        drop(dev);
+        let dev = self.key_dev.lock().take();
+        drop(dev);
 
         self.sensor_kept.store(false, Relaxed);
         sensor::power(false);
@@ -4461,6 +4559,11 @@ impl platform::Driver for SepDriver {
             h.replay(|msg, fields| data.on_discovery(msg, fields));
         }
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
+        // Once the mailbox is installed, `data.mbox` and the mailbox RX
+        // callback form an `Arc<SepData>` cycle; any error return below must
+        // run `data.remove()` to detach the mailbox, break the cycle, and
+        // cancel any work queued during attach.
+        let probe_guard = ScopeGuard::new_with_data(data.clone(), |data| data.remove());
 
         data.attach(&sep_node)?;
 
@@ -4494,19 +4597,14 @@ impl platform::Driver for SepDriver {
             SepData::arm_settle(&data);
         }
 
-        let attribute = match attach::Attribute::register(data.clone()) {
-            Ok(attribute) => attribute,
-            Err(e) => {
-                data.remove();
-                return Err(e);
-            }
-        };
+        let attribute = attach::Attribute::register(data.clone())?;
         if let Err(e) = data.publish_handoff() {
             dev_warn_ratelimited!(dev, "could not publish SEP boot attributes ({:?})\n", e);
         }
         if let Err(e) = data.register_attest() {
             dev_warn_ratelimited!(dev, "could not register sep-attest ({:?})\n", e);
         }
+        probe_guard.dismiss();
         Ok(SepDriver(data, attribute))
     }
 }
@@ -4622,4 +4720,367 @@ module! {
             description: "Opt-in J414s enrollment test: export owner from the fresh context, then save user before master at completion",
         },
     },
+}
+
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+#[::kernel::macros::kunit_tests(apple_sep_teardown)]
+mod teardown_tests {
+    use super::*;
+    use kernel::sync::Arc;
+
+    #[pin_data(PinnedDrop)]
+    struct WorkCancelFixture {
+        drops: Arc<Atomic<u32>>,
+        ran: Atomic<u32>,
+        #[pin]
+        work: Work<WorkCancelFixture, 0>,
+        #[pin]
+        dwork: DelayedWork<WorkCancelFixture, 1>,
+    }
+
+    impl_has_work! {
+        impl HasWork<Self, 0> for WorkCancelFixture { self.work }
+    }
+
+    impl_has_delayed_work! {
+        impl HasDelayedWork<Self, 1> for WorkCancelFixture { self.dwork }
+    }
+
+    impl WorkItem<0> for WorkCancelFixture {
+        type Pointer = Arc<WorkCancelFixture>;
+
+        fn run(this: Arc<WorkCancelFixture>) {
+            this.ran.store(this.ran.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl WorkItem<1> for WorkCancelFixture {
+        type Pointer = Arc<WorkCancelFixture>;
+
+        fn run(this: Arc<WorkCancelFixture>) {
+            this.ran.store(this.ran.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for WorkCancelFixture {
+        fn drop(self: Pin<&mut Self>) {
+            self.drops
+                .store(self.drops.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl WorkCancelFixture {
+        fn new(drops: Arc<Atomic<u32>>) -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    drops,
+                    ran: Atomic::new(0),
+                    work <- new_work!("WorkCancelFixture::work"),
+                    dwork <- new_delayed_work!("WorkCancelFixture::dwork"),
+                }),
+                GFP_KERNEL,
+            )
+        }
+    }
+
+    #[pin_data]
+    struct BlockerWork {
+        #[pin]
+        state: Mutex<(bool, bool)>,
+        #[pin]
+        started_wq: CondVar,
+        #[pin]
+        release_wq: CondVar,
+        #[pin]
+        work: Work<BlockerWork, 0>,
+    }
+
+    impl_has_work! {
+        impl HasWork<Self, 0> for BlockerWork { self.work }
+    }
+
+    impl WorkItem<0> for BlockerWork {
+        type Pointer = Arc<BlockerWork>;
+
+        fn run(this: Arc<BlockerWork>) {
+            let mut guard = this.state.lock();
+            guard.0 = true;
+            this.started_wq.notify_all();
+            while !guard.1 {
+                let _ = this.release_wq.wait_interruptible(&mut guard);
+            }
+        }
+    }
+
+    impl BlockerWork {
+        fn new() -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    state <- new_mutex!((false, false)),
+                    started_wq <- new_condvar!("BlockerWork::started_wq"),
+                    release_wq <- new_condvar!("BlockerWork::release_wq"),
+                    work <- new_work!("BlockerWork::work"),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn wait_started(&self) {
+            let mut guard = self.state.lock();
+            while !guard.0 {
+                let _ = self.started_wq.wait_interruptible(&mut guard);
+            }
+        }
+
+        fn release(&self) {
+            let mut guard = self.state.lock();
+            guard.1 = true;
+            self.release_wq.notify_all();
+        }
+    }
+
+    #[test]
+    fn cancelled_delayed_work_reclaims_arc_and_disables_requeue() {
+        let drops = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let fixture = WorkCancelFixture::new(drops.clone()).unwrap();
+        let delay = time::msecs_to_jiffies(60_000);
+
+        assert!(workqueue::system_dfl()
+            .enqueue_delayed::<Arc<WorkCancelFixture>, 1>(fixture.clone(), delay)
+            .is_ok());
+
+        let owner = core::ptr::from_ref(&*fixture);
+        // SAFETY: `fixture` stays alive across the call and `dwork` is only
+        // enqueued with `Arc<WorkCancelFixture>`.
+        let cancelled = unsafe {
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(fixture.dwork)).cast(),
+            )
+        };
+        assert!(cancelled);
+        assert_eq!(fixture.ran.load(Relaxed), 0);
+
+        // Disabled work refuses re-enqueue and hands the Arc back cleanly.
+        assert!(workqueue::system_dfl()
+            .enqueue_delayed::<Arc<WorkCancelFixture>, 1>(fixture.clone(), delay)
+            .is_err());
+
+        // A second cancel on an idle disabled work must return false (no double drop).
+        // SAFETY: same as above.
+        let cancelled_again = unsafe {
+            cancel_arc_delayed_work(
+                owner,
+                DelayedWork::raw_as_work(core::ptr::addr_of!(fixture.dwork)).cast(),
+            )
+        };
+        assert!(!cancelled_again);
+        assert_eq!(drops.load(Relaxed), 0);
+
+        drop(fixture);
+        assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn cancelled_work_reclaims_arc_and_completed_work_does_not_double_drop() {
+        let queue = workqueue::OwnedQueue::new_ordered(c"sep_work_test").unwrap();
+
+        // Pending work cancelled behind an active barrier reclaims its Arc.
+        let blocker = BlockerWork::new().unwrap();
+        assert!(queue.enqueue::<Arc<BlockerWork>, 0>(blocker.clone()).is_ok());
+        blocker.wait_started();
+
+        let drops_pending = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let pending = WorkCancelFixture::new(drops_pending.clone()).unwrap();
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(pending.clone())
+            .is_ok());
+
+        let pending_owner = core::ptr::from_ref(&*pending);
+        // SAFETY: `pending` stays alive across the call and `work` is only
+        // enqueued with `Arc<WorkCancelFixture>`.
+        let cancelled = unsafe {
+            cancel_arc_work(
+                pending_owner,
+                Work::raw_get(core::ptr::addr_of!(pending.work)).cast(),
+            )
+        };
+        assert!(cancelled);
+        assert_eq!(pending.ran.load(Relaxed), 0);
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(pending.clone())
+            .is_err());
+
+        blocker.release();
+        queue.drain();
+
+        drop(pending);
+        assert_eq!(drops_pending.load(Relaxed), 1);
+
+        // Work that ran to completion already dropped its Arc in `run()`;
+        // cancelling afterwards must return false and not double-drop.
+        let drops_ran = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let ran = WorkCancelFixture::new(drops_ran.clone()).unwrap();
+        assert!(queue
+            .enqueue::<Arc<WorkCancelFixture>, 0>(ran.clone())
+            .is_ok());
+        queue.drain();
+        assert_eq!(ran.ran.load(Relaxed), 1);
+
+        let ran_owner = core::ptr::from_ref(&*ran);
+        // SAFETY: `ran` stays alive across the call.
+        let cancelled_after_run = unsafe {
+            cancel_arc_work(
+                ran_owner,
+                Work::raw_get(core::ptr::addr_of!(ran.work)).cast(),
+            )
+        };
+        assert!(!cancelled_after_run);
+        assert_eq!(drops_ran.load(Relaxed), 0);
+
+        drop(ran);
+        assert_eq!(drops_ran.load(Relaxed), 1);
+    }
+
+    struct DropCount(Arc<Atomic<u32>>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.store(self.0.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    #[pin_data]
+    struct SlotBox {
+        #[pin]
+        dev_slot: Mutex<Option<DropCount>>,
+        shutting_down: Atomic<bool>,
+    }
+
+    #[pin_data(PinnedDrop)]
+    struct CycleFixture {
+        drops: Arc<Atomic<u32>>,
+        #[pin]
+        mbox: Mutex<Option<Arc<CycleFixture>>>,
+    }
+
+    #[pinned_drop]
+    impl PinnedDrop for CycleFixture {
+        fn drop(self: Pin<&mut Self>) {
+            self.drops
+                .store(self.drops.load(Relaxed).wrapping_add(1), Relaxed);
+        }
+    }
+
+    impl CycleFixture {
+        fn new(drops: Arc<Atomic<u32>>) -> Result<Arc<Self>> {
+            Arc::pin_init(
+                pin_init!(Self {
+                    drops,
+                    mbox <- new_mutex!(None),
+                }),
+                GFP_KERNEL,
+            )
+        }
+
+        fn remove(&self) {
+            *self.mbox.lock() = None;
+        }
+    }
+
+    #[test]
+    fn publish_slot_rejects_after_shutdown_and_duplicate() {
+        let box_ = Arc::pin_init(
+            pin_init!(SlotBox {
+                dev_slot <- new_mutex!(None),
+                shutting_down: Atomic::new(false),
+            }),
+            GFP_KERNEL,
+        )
+        .unwrap();
+
+        let dropped = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let mut reg_calls = 0u32;
+
+        // First publish succeeds.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(true)
+        );
+        assert_eq!(reg_calls, 1);
+        assert!(box_.dev_slot.lock().is_some());
+
+        // Duplicate publish is a no-op without calling register again.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 1);
+
+        // Clear slot, then race shutdown flipping during registration:
+        // the newly registered device must be dropped immediately.
+        let prev = box_.dev_slot.lock().take();
+        drop(prev);
+        assert_eq!(dropped.load(Relaxed), 1);
+
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                box_.shutting_down.store(true, Relaxed);
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 2);
+        assert!(box_.dev_slot.lock().is_none());
+        assert_eq!(dropped.load(Relaxed), 2);
+
+        // Once shutting_down is set, publish does not even invoke register.
+        assert_eq!(
+            publish_slot(&box_.dev_slot, &box_.shutting_down, || {
+                reg_calls += 1;
+                Ok(DropCount(dropped.clone()))
+            }),
+            Ok(false)
+        );
+        assert_eq!(reg_calls, 2);
+        assert!(box_.dev_slot.lock().is_none());
+    }
+
+    #[test]
+    fn probe_guard_breaks_arc_cycle_on_attach_error_and_dismisses_on_ok() {
+        fn simulated_probe(
+            drops: Arc<Atomic<u32>>,
+            fail_attach: bool,
+        ) -> Result<Arc<CycleFixture>> {
+            let data = CycleFixture::new(drops)?;
+            *data.mbox.lock() = Some(data.clone());
+            let probe_guard = ScopeGuard::new_with_data(data.clone(), |d| d.remove());
+            if fail_attach {
+                return Err(EIO);
+            }
+            probe_guard.dismiss();
+            Ok(data)
+        }
+
+        // Attach failure must break the Arc <-> mailbox cycle via ScopeGuard.
+        let drops_err = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        assert_eq!(simulated_probe(drops_err.clone(), true).err(), Some(EIO));
+        assert_eq!(drops_err.load(Relaxed), 1);
+
+        // Attach success dismisses the guard; cycle stays intact until remove().
+        let drops_ok = Arc::new(Atomic::new(0), GFP_KERNEL).unwrap();
+        let live = simulated_probe(drops_ok.clone(), false).unwrap();
+        assert_eq!(drops_ok.load(Relaxed), 0);
+        live.remove();
+        drop(live);
+        assert_eq!(drops_ok.load(Relaxed), 1);
+    }
 }
