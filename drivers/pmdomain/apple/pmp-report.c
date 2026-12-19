@@ -3156,15 +3156,17 @@ static void apple_pmp_report_t6031_rollback(struct apple_pmp_report *rep, unsign
  * apple_pmp_report_t6031_gfx() - make a T6031-layout PMP report see the GPU
  * @enable: set the AGX request (with a clear-then-set edge), or clear it
  *
- * Where the DT has an apple,t6031-pmp-v2-report, the GPU is powered by its
- * PMGR domain alone, with no RTKit vote, and nothing else sets its PTD
- * request, so the PMP ignores the GPU's bandwidth demand and memory stays at
- * its idle floor. The request is the record named AGX in the soc-device table
- * of the report's apple,pmp supplier (ID 14, record 13, on J516C), found by
- * name since its index differs between tables. As on T6030, a request made
- * before the firmware runs is acknowledged without enabling bandwidth scaling,
- * so enabling clears and sets it again. A failed enable is rolled back to clear;
- * if that cannot be confirmed, the request state is reported unknown.
+ * Where the DT has an apple,t6031-pmp-v2-report or apple,t6034-pmp-v2-report
+ * (both M3 Max, with the same request, acknowledge and status apertures), the
+ * GPU is powered by its PMGR domain alone, with no RTKit vote, and nothing else
+ * sets its PTD request, so the PMP ignores the GPU's bandwidth demand and
+ * memory stays at its idle floor. The request is the record named AGX in the
+ * soc-device table of the report's apple,pmp supplier (ID 14, record 13, on
+ * J516C and J514M), found by name since its index differs between tables. As
+ * on T6030, a request made before the firmware runs is acknowledged without
+ * enabling bandwidth scaling, so enabling clears and sets it again. A failed
+ * enable is rolled back to clear; if that cannot be confirmed, the request
+ * state is reported unknown.
  *
  * Serialization: callers must not run this concurrently with itself; the one
  * caller is G15 probe, once its firmware runs. The RCU read lock keeps the
@@ -3189,7 +3191,8 @@ int apple_pmp_report_t6031_gfx(bool enable)
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->offsets != &apple_pmp_offsets_t6031)
+		if (rep->offsets != &apple_pmp_offsets_t6031 &&
+		    rep->offsets != &apple_pmp_offsets_t6034)
 			continue;
 		if (found)
 			goto out;
@@ -3198,7 +3201,8 @@ int apple_pmp_report_t6031_gfx(bool enable)
 	if (!found)
 		goto out;
 	pmp = of_parse_phandle(found->dev->of_node, "apple,pmp", 0);
-	if (pmp && of_device_is_compatible(pmp, "apple,t6031-pmp-v2"))
+	if (pmp && (of_device_is_compatible(pmp, "apple,t6031-pmp-v2") ||
+		    of_device_is_compatible(pmp, "apple,t6034-pmp-v2")))
 		table = of_get_property(pmp, "apple,tunable-soc-device", &len);
 	len = len > 0 ? len : 0;
 	bit = apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0");
