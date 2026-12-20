@@ -181,15 +181,7 @@ pub(crate) fn read(slot: Slot) -> Result<State> {
         head[OFF_STATE + 3],
     ]);
     if state == STATE_REFUSED {
-        let expected_crc = crc16_ccitt_false(&checksum_input(state, &[], &[0; UUID_LEN], &[])?);
-        let crc = u16::from_le_bytes([head[OFF_CRC], head[OFF_CRC + 1]]);
-        if size != HEADER as u64
-            || crc != expected_crc
-            || head[OFF_LEN..OFF_CRC].iter().any(|byte| *byte != 0)
-            || head[OFF_CRC + 2..].iter().any(|byte| *byte != 0)
-        {
-            return Err(EINVAL);
-        }
+        validate_refused_header(&head, size)?;
         return Ok(State::Absent(NoStoredKeyBag { slot }));
     }
     let Some(provenance) = UuidProvenance::from_state(state) else {
@@ -424,7 +416,27 @@ fn write_record(
         file.write_all((HEADER + wrapped.len()) as u64, secret)?;
     }
     file.write_all(0, &head)?;
-    file.sync()
+    file.sync()?;
+    if state == STATE_INTENT {
+        // CREATE_KEYBAG must not reach the enclave before the new file's
+        // name and intent survive a crash. Later commits reuse this inode.
+        file.sync_parent()?;
+    }
+    Ok(())
+}
+
+fn validate_refused_header(head: &[u8; HEADER], size: u64) -> Result<()> {
+    let expected_crc =
+        crc16_ccitt_false(&checksum_input(STATE_REFUSED, &[], &[0; UUID_LEN], &[])?);
+    let crc = u16::from_le_bytes([head[OFF_CRC], head[OFF_CRC + 1]]);
+    if size != HEADER as u64
+        || crc != expected_crc
+        || head[OFF_LEN..OFF_CRC].iter().any(|byte| *byte != 0)
+        || head[OFF_CRC + 2..].iter().any(|byte| *byte != 0)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 fn header(
@@ -510,6 +522,22 @@ mod tests {
         let mut version = good;
         version[OFF_VERSION] = 1;
         assert_eq!(decode_intent(&version), Err(ENOTSYNC));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_requires_the_complete_empty_refusal_record() -> Result<()> {
+        let head = header(STATE_REFUSED, &[], &[0; UUID_LEN], &[])?;
+        assert_eq!(validate_refused_header(&head, HEADER as u64), Ok(()));
+        assert_eq!(
+            validate_refused_header(&head, HEADER as u64 + 1),
+            Err(EINVAL)
+        );
+        for field in [OFF_LEN, OFF_CRC, OFF_CRC + 2, OFF_UUID, OFF_SECRET_LEN] {
+            let mut bad = head;
+            bad[field] ^= 1;
+            assert_eq!(validate_refused_header(&bad, HEADER as u64), Err(EINVAL));
+        }
         Ok(())
     }
 }
