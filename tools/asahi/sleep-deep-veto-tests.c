@@ -189,6 +189,7 @@ static void dpm_save_errno(int error)
 /* The sleep driver. */
 struct apple_sleep_soc {
 	bool apcie_ports_host;
+	bool require_enclave;
 };
 
 struct apple_sleep {
@@ -201,6 +202,7 @@ static struct apple_sleep *apple_sleep;
 static LIST_HEAD(sleep_deep_vetoes);
 static DEFINE_MUTEX(sleep_deep_veto_lock);
 static bool apcie_ports_host_owned;
+static bool enclave_bound;
 static unsigned int asked;
 
 /* A USB4 port. */
@@ -239,6 +241,84 @@ static int apple_pcie_tunnel_can_remove_orderly(struct device *dev, bool in_use_
 	return tunnel_removable;
 }
 
+/* The SEP PM shim around sep_pm_register(), sep_pm_unregister() and sep_pm_notify(). */
+#define NOTIFY_DONE 0x0000
+#define NOTIFY_OK 0x0001
+#define PM_HIBERNATION_PREPARE 0x0001
+#define PM_POST_HIBERNATION 0x0002
+#define PM_SUSPEND_PREPARE 0x0003
+#define PM_POST_SUSPEND 0x0004
+#define PM_RESTORE_PREPARE 0x0005
+#define PM_POST_RESTORE 0x0006
+
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *nb, unsigned long action, void *data);
+};
+
+static void (*sep_pm_event)(bool entering);
+static void (*sep_pm_hib)(int phase);
+static int (*sep_pm_sleep)(void);
+static void (*sep_pm_wake)(void);
+static bool (*sep_pm_told)(void);
+static void (*sep_pm_shutdown)(void);
+static struct notifier_block sep_pm_nb, sep_reboot_nb;
+static int pm_notifier_err, reboot_notifier_err;
+static bool pm_notifier_registered, reboot_notifier_registered;
+static bool hibernate_restored_cold, sep_diag_sleeping, last_sep_event;
+static int last_hib_phase = -1;
+
+static int register_pm_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_pm_nb && !pm_notifier_registered);
+	if (pm_notifier_err)
+		return pm_notifier_err;
+	pm_notifier_registered = true;
+	return 0;
+}
+
+static int unregister_pm_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_pm_nb && pm_notifier_registered);
+	pm_notifier_registered = false;
+	return 0;
+}
+
+static int register_reboot_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_reboot_nb && !reboot_notifier_registered);
+	if (reboot_notifier_err)
+		return reboot_notifier_err;
+	reboot_notifier_registered = true;
+	return 0;
+}
+
+static int unregister_reboot_notifier(struct notifier_block *nb)
+{
+	assert(nb == &sep_reboot_nb && reboot_notifier_registered);
+	reboot_notifier_registered = false;
+	return 0;
+}
+
+static bool pm_hibernate_restored_cold(void)
+{
+	return hibernate_restored_cold;
+}
+
+static void sep_diag_sleep(bool sleeping)
+{
+	sep_diag_sleeping = sleeping;
+}
+
+static void test_sep_event(bool entering)
+{
+	last_sep_event = entering;
+}
+
+static void test_sep_hib(int phase)
+{
+	last_hib_phase = phase;
+}
+
 /* ACTUAL_FUNCTIONS */
 
 static bool counted_vetoed(void)
@@ -273,6 +353,7 @@ static void sleep_as_at(suspend_state_t state, suspend_state_t expect, const cha
 int main(void)
 {
 	static const struct apple_sleep_soc t8132 = { .apcie_ports_host = true };
+	static const struct apple_sleep_soc t6040 = { .require_enclave = true };
 	static const struct apple_sleep_soc other = { 0 };
 	struct device sleep_dev = { .name = "23d2b0000.sleep" };
 	struct device pmp = { .name = "2a0000000.pmp" };
@@ -313,6 +394,52 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "orphaned PCIe ports: s2idle");
 	apple_sleep_apcie_ports_owned(true);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
+	s.soc = &other;
+
+	/* T6040/T6000 requiring apple_sep: fall back to s2idle while PM is unregistered. */
+	s.soc = &t6040;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unbound enclave: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));
+
+	pm_notifier_err = -ENOMEM;
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) ==
+	       -ENOMEM);
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "pm notifier register fail: s2idle");
+	pm_notifier_err = 0;
+
+	reboot_notifier_err = -ENOMEM;
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) ==
+	       -ENOMEM);
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "reboot notifier register fail: s2idle");
+	reboot_notifier_err = 0;
+
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) == 0);
+	assert(pm_notifier_registered && reboot_notifier_registered);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "registered enclave: deep");
+
+	hibernate_restored_cold = false;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 1 && !last_sep_event && !sep_diag_sleeping);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "in-place hibernate resume keeps enclave: deep");
+
+	hibernate_restored_cold = true;
+	last_hib_phase = -1;
+	assert(sep_pm_notify(&sep_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+	assert(last_hib_phase == 2 && !last_sep_event && !sep_diag_sleeping);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "cold hibernate restore vetoes: s2idle");
+	hibernate_restored_cold = false;
+
+	sep_pm_unregister();
+	assert(!pm_notifier_registered && !reboot_notifier_registered && !sep_pm_event);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "unregistered after cold restore: s2idle");
+
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "rebound enclave: deep");
+	sep_pm_unregister();
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "enclave unregistered again: s2idle");
 	s.soc = &other;
 
 	/* A USB4 port asks its PCIe tunnel each time. */

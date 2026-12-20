@@ -99,8 +99,11 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 		 * let go of the old session before the requests held over the sleep are released
 		 * to it. An in-place test_resume keeps the live enclave session intact.
 		 */
-		if (hib && pm_hibernate_restored_cold())
-			hib(2);
+		if (pm_hibernate_restored_cold()) {
+			apple_sleep_enclave_bound(false);
+			if (hib)
+				hib(2);
+		}
 		event(false);
 		sep_diag_sleep(false);
 		if (hib && !pm_hibernate_restored_cold())
@@ -658,6 +661,8 @@ int sep_pm_register(void *ptr, void (*event)(bool entering),
 		goto err_clear;
 	}
 
+	apple_sleep_enclave_bound(true);
+
 	return 0;
 
 err_clear:
@@ -673,6 +678,7 @@ err_clear:
 /* Returns only once no notifier call is still running. */
 void sep_pm_unregister(void)
 {
+	apple_sleep_enclave_bound(false);
 	unregister_reboot_notifier(&sep_reboot_nb);
 	unregister_pm_notifier(&sep_pm_nb);
 	WRITE_ONCE(sep_pm_event, NULL);

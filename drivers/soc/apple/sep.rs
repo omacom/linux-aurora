@@ -2068,6 +2068,13 @@ impl SepData {
     /// Prepare a firmware-driven suspend without sending SLEEP. The platform
     /// owns the irreversible request, after every returnable refusal.
     pub(crate) fn sleep_enter(&self) -> Result<()> {
+        if self.shutting_down.load(Relaxed) || !self.registered.load(Relaxed) {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sleep refused: the enclave session is no longer active\n"
+            );
+            return Err(ENODEV);
+        }
         // T6041: its sleep driver has no sleep core commit, so the enclave is told now.
         if !pm::platform_commit() {
             return self.sleep_enter_at_suspend();
