@@ -1104,6 +1104,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext0 0x17>;
 			apple,hdcp-channels = <7 8>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x2c000>;
 			apple,dcp-index = <0x01>;
 			apple,clock-ids;
@@ -3633,6 +3634,7 @@
 			mbox-names = "mbox";
 			iommus = <&dart_dcpext1 0x17>;
 			apple,hdcp-channels = <9 10>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			apple,bw-scratch = <&dcpext0_pmc 0x00 0x05 0x30000>;
 			apple,dcp-index = <0x02>;
 			apple,clock-ids;
@@ -4397,6 +4399,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@302340000} 0x17>;
 			apple,hdcp-channels = <11 12>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {
@@ -4477,6 +4480,7 @@
 			mbox-names = "mbox";
 			iommus = <&{/soc/iommu@306340000} 0x17>;
 			apple,hdcp-channels = <13 14>;
+			apple,iomfb-surfaces = <1 1 0 0>;
 			status = "disabled";
 
 			piodma {
