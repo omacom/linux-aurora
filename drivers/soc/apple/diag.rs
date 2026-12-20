@@ -16,7 +16,7 @@ use kernel::{
 use crate::{
     profile,
     registration,
-    xart_guard::MatchFacts, //
+    xart_guard::{KeybagEvidence, MatchFacts}, //
 };
 
 extern "C" {
@@ -51,8 +51,12 @@ extern "C" {
     fn sep_diag_set_touchid_absent();
     fn sep_diag_set_sensor_attach(state: c_int);
     fn sep_diag_set_restore(state: c_int);
-    fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, matching: c_int);
-    fn sep_diag_xart_guard_refused(matching: c_int);
+    fn sep_diag_set_xart_guard(level: c_uint, list_loaded: bool, pins: bool, matching: c_int);
+    fn sep_diag_set_matching(matching: c_int);
+    fn sep_diag_xart_guard_refused();
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn sep_diag_xart_guard_refusals() -> c_uint;
+    fn sep_diag_verified_match();
     fn sep_diag_set_trusted(state: c_int, status: c_int);
     #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
     fn sep_diag_set_trusted_atomic(
@@ -139,13 +143,16 @@ pub(crate) fn identity_source(source: IdentitySource) {
 /// Adds the `diag` group to the SEP device, with the facts fixed at probe. The
 /// group goes away when the driver unbinds.
 ///
-/// `guard` is the xART guard as the store opened it: its effective level and
-/// whether Linux's list loaded, or `None` when no guard runs.
+/// `guard` is the xART guard as the store opened it: its effective level,
+/// whether Linux's list loaded, and whether its pin policy is effective, or
+/// `None` when no guard runs. `keybag` describes the guard's evidence for
+/// the validated, persisted identity bag.
 pub(crate) fn register(
     dev: &device::Device<device::Bound>,
     profile: &profile::PlatformProfile,
     xart_writable: bool,
-    guard: Option<(u8, bool)>,
+    guard: Option<(u8, bool, bool)>,
+    keybag: KeybagEvidence,
     policy: Policy,
 ) -> Result {
     // Exhaustive, so a new bootstrap or key store fails to build here until
@@ -158,15 +165,17 @@ pub(crate) fn register(
         profile::KeyStore::Sepos13 { .. } => true,
         profile::KeyStore::Variant5 => false,
     };
-    // The facts `matching` is derived from, kept for the guard's refusals.
-    // Probe runs before the guard can refuse anything.
-    XART_WRITABLE.store(xart_writable, Relaxed);
-    let (level, list_loaded) = guard.unwrap_or((0, false));
-    GUARD_LEVEL.store(u32::from(level), Relaxed);
-    GUARD_LIST.store(list_loaded, Relaxed);
-    REFUSALS.store(0, Relaxed);
-    // SAFETY: no preconditions; stores three words.
-    unsafe { sep_diag_set_xart_guard(c_uint::from(level), list_loaded, matching() as c_int) };
+    COLD.store(cold, Relaxed);
+    let (level, list_loaded, pins) = guard.unwrap_or((0, false, false));
+    let matching = MatchFacts {
+        xart_writable,
+        cold,
+        keybag,
+        guard: guard.map(|(level, list_loaded, _)| (level, list_loaded)),
+    }
+    .matching();
+    // SAFETY: no preconditions; caches the probe's fixed facts.
+    unsafe { sep_diag_set_xart_guard(c_uint::from(level), list_loaded, pins, matching as c_int) };
 
     // SAFETY: the facts are fixed before the attribute group is published.
     unsafe {
@@ -196,16 +205,23 @@ pub(crate) fn register(
     kernel::error::to_result(ret)
 }
 
-pub(crate) fn xart_state(writable: bool, guard: Option<(u8, bool)>) {
-    XART_WRITABLE.store(writable, Relaxed);
-    let (level, loaded) = guard.unwrap_or((0, false));
-    GUARD_LEVEL.store(u32::from(level), Relaxed);
-    GUARD_LIST.store(loaded, Relaxed);
-    REFUSALS.store(0, Relaxed);
+pub(crate) fn xart_state(
+    writable: bool,
+    guard: Option<(u8, bool, bool)>,
+    keybag: KeybagEvidence,
+) {
+    let (level, loaded, pins) = guard.unwrap_or((0, false, false));
+    let matching = MatchFacts {
+        xart_writable: writable,
+        cold: COLD.load(Relaxed),
+        keybag,
+        guard: guard.map(|(level, loaded, _)| (level, loaded)),
+    }
+    .matching();
     // SAFETY: each setter only publishes diagnostic state.
     unsafe {
         sep_diag_set_xart(writable);
-        sep_diag_set_xart_guard(c_uint::from(level), loaded, matching() as c_int);
+        sep_diag_set_xart_guard(c_uint::from(level), loaded, pins, matching as c_int);
     }
 }
 
@@ -281,33 +297,24 @@ pub(crate) fn restore(state: Restore) {
     unsafe { sep_diag_set_restore(state as c_int) };
 }
 
-static XART_WRITABLE: Atomic<bool> = Atomic::new(false);
-static GUARD_LEVEL: Atomic<u32> = Atomic::new(0);
-static GUARD_LIST: Atomic<bool> = Atomic::new(false);
-static REFUSALS: Atomic<u32> = Atomic::new(0);
+static COLD: Atomic<bool> = Atomic::new(false);
 
-/// What a fingerprint match can expect of the xART guard, from the facts
-/// [`register`] stored and the refusals since.
-fn matching() -> crate::xart_guard::Matching {
-    let level = GUARD_LEVEL.load(Relaxed);
-    MatchFacts {
-        xart_writable: XART_WRITABLE.load(Relaxed),
-        guard: (level != 0).then(|| {
-            (
-                u8::try_from(level).unwrap_or(u8::MAX),
-                GUARD_LIST.load(Relaxed),
-            )
-        }),
-        refusals: REFUSALS.load(Relaxed),
-    }
-    .matching()
+/// The caller verified the guarded identity after the keybag commit.
+pub(crate) fn xart_guard_keybag_committed() {
+    // SAFETY: stores the base status. A refusal takes precedence at readout.
+    unsafe { sep_diag_set_matching(crate::xart_guard::Matching::Unverified as c_int) };
 }
 
 /// The xART guard refused one of the enclave's writes or deletes.
 pub(crate) fn xart_guard_refused() {
-    REFUSALS.fetch_add(1, Relaxed);
-    // SAFETY: no preconditions; updates two words.
-    unsafe { sep_diag_xart_guard_refused(matching() as c_int) };
+    // SAFETY: no preconditions; increments one counter.
+    unsafe { sep_diag_xart_guard_refused() };
+}
+
+/// The current userspace verification completed with a durably saved match.
+pub(crate) fn verified_match() {
+    // SAFETY: promotes the base status only for a legacy pin list.
+    unsafe { sep_diag_verified_match() };
 }
 
 /// What the next trusted-key seal or unseal can expect, as
@@ -347,7 +354,8 @@ pub(crate) fn clear_trusted_refusal() {
 /// Refusals counted since the last reset, for the tests.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) fn xart_guard_refusals_for_test() -> u32 {
-    REFUSALS.load(Relaxed)
+    // SAFETY: reads one atomic counter in the passive diag cache.
+    unsafe { sep_diag_xart_guard_refusals() }
 }
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]

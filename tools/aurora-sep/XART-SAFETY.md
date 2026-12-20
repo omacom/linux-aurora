@@ -95,7 +95,7 @@ another finger into an existing keybag does not create one.
 
 | Platform | Bootstrap | Keybag creation under level 1 |
 | --- | --- | --- |
-| M1 (T8103), M1 Pro/Max (T6000/T6001) | cold boot | Guard off by default. Rewrites one pre-Linux session record (T6000); on a T8103 J313, three SEP-xART lockers, after the create. `xart_guard=1 xart_guard_pins=1` pins them (run on a J313 only). |
+| M1 (T8103), M1 Pro/Max (T6000/T6001) | cold boot | Guard off by default. Rewrites pre-Linux session records on first setup (`J313`: two at `COPY_KEYBAG`, one at first activation; `J314s`/`J316s`/`J314c`/`J316c`: one during provisioning). `xart_guard=1 xart_guard_pins=1` pins each qualified board's measured allowance (`J293` reuses existing pins only). |
 | M2 (T8112) | warm attach | No xART writes (J413), so the guard does not affect it. |
 | M2 Pro/Max (T6020/T6021) | warm attach | Rewrites one existing kind-4 record (J414s, 2026-11-02); the keybag creation window lets it through. |
 | M3 (T8122) | warm attach | Untested. |
@@ -318,18 +318,20 @@ bag, as `install-aurora-sep.sh --reset-touchid` does.
 match can save its state. The driver's `diag` attributes (see
 `Documentation/ABI/testing/sysfs-driver-apple-sep`) report the guard's
 effective level (`xart_guard`), whether its list loaded
-(`xart_guard_list`), how many writes it refused (`xart_guard_refusals`),
+(`xart_guard_list`), whether board-bounded locker pinning is active
+(`xart_guard_pins`), how many writes it refused (`xart_guard_refusals`),
 and from those `matching`:
 
 | `matching` | When | `aurora-sep-ready` |
 | --- | --- | --- |
-| `usable` | xART writes enabled, no guard | ready |
-| `unverified` | guard on, list loaded, nothing refused yet | restored, matching UNVERIFIED (not called ready; exit 0) |
-| `blocked` | xART writes disabled, a refusal seen, or no list | NOT ready (exit 1), with the reason and the `xart_guard=0` opt-out |
+| `usable` | xART writes enabled with no guard, or a `legacy` install after a live verified match succeeded and persisted | ready |
+| `unverified` | guard on, list loaded, nothing refused yet (on a warm-attach Mac, or a cold-boot Mac whose keybag matches a guarded completion entry with pins active) | restored, matching UNVERIFIED (not called ready; exit 0) |
+| `legacy` | cold-boot Mac with `xart_guard_pins=1`, valid persisted keybag, and an earlier driver's pin list (`first setup used` + pins within the board's limit) | restored, matching UNVERIFIED until a live verify succeeds (exit 0) |
+| `blocked` | xART writes disabled, a refusal seen, no list, or cold-boot guard cannot confirm the keybag | NOT ready (exit 1), with the reason and the `xart_guard=0` opt-out |
 | absent | a kernel that does not report it | restored, matching UNVERIFIED (exit 0) |
 
-The diag ABI stays at version 2: these attributes were added to it, and a
-reader tests for them rather than for a version.
+The diag ABI is version 4 (`diag/abi`): `diag/xart_guard_pins` and the
+`legacy` `diag/matching` state were added on top of version 3 (`diag/policy`).
 
 An empty list next to an existing keybag is not taken as a sign that Touch
 ID was set up without the guard: a guarded keybag creation on an M2 wrote no
@@ -362,13 +364,16 @@ it:
 - A torn last entry, from a crash while appending, is ignored at the next
   probe and overwritten by the next new record.
 - On a cold-boot Mac set up with `xart_guard_pins=1`, the first entry is a
-  marker that says this install's first-setup window has been used, and up
-  to three more are pins: each names a shared SEP-xART locker the enclave
-  may rewrite. Neither lists a record as Linux's, and only the first three
-  pins count. A kernel without pinning counts them as unreadable entries
-  and ignores them, so it refuses the lockers as before. Resetting Touch ID
-  keeps the list, so a new keybag gets no window; deleting the file gives
-  the next create one.
+  marker that says this install's first-setup window has been spent (`cold
+  setup spent`, or `first setup used` on earlier drivers), followed by up to
+  the board's measured pin count (at most three distinct pins, `MAX_PINS`)
+  and, on completion, a tagged keybag UUID entry (`ENTRY_SETUP_UUID`). None
+  of those entries lists a record as Linux's. More than three distinct pins,
+  a duplicate completion entry, or any damaged complete 32-byte entry causes
+  the entire list to fail closed (`xart_guard_list=unavailable`). A kernel
+  without pinning skips tagged entries and refuses those lockers as before.
+  Resetting Touch ID keeps the list, so a new keybag gets no window;
+  deleting the file gives the next create one.
 
 The file holds only record kinds and session ids, no key material.
 
@@ -405,15 +410,27 @@ first activation rewrite three (below). T6001 and T6002 are untested.
 
 A cold-boot Mac has had two choices: no Touch ID, or the guard off, which
 lets the enclave rewrite or delete any session record on the Mac. Its first
-setup needs far less: one new record, the shared roots, and a few existing
-SEP-xART lockers (kind 4) that the enclave reads at every attach. With
-`xart_guard=1 xart_guard_pins=1` the owner accepts exactly those lockers, up
-to three, and keeps the guard on for everything else. The M1 profiles
-default to no guard, so `xart_guard=1` has to be set as well; the parameter
-does nothing at level 0 or 2, or on a warm-attach Mac. `modinfo -p
-apple_sep` lists `xart_guard_pins` on a kernel with this rule; the first
-draft (`xart_guard_pin`) pinned one locker at the create and did not work on
-a J313.
+setup needs far less: one new record, the shared roots, and a board-bounded
+number of existing SEP-xART lockers (kind 4) that the enclave reads at every
+attach. With `xart_guard=1 xart_guard_pins=1` the owner accepts only that
+board's measured allowance and keeps the guard on for everything else. The M1
+profiles default to no guard, so `xart_guard=1` has to be set as well; the
+parameter does nothing at level 0 or 2, on a warm-attach Mac, or for any
+value other than `1`.
+
+On-disk loaders check `modinfo -F xart_guard_pins_abi apple_sep` (`1`) and,
+on 14-inch M1 Max (`J314c`), `modinfo -F xart_guard_pins_j314c apple_sep`
+(`1`). At runtime, `diag/xart_guard_pins` reports `1` when the guard is at
+level 1, the list loaded within the board's pin limit, and `xart_guard_pins=1`
+enables pins on this board.
+
+| Board | SoC | Provisioning pins | First-activation pins | Notes |
+| --- | --- | ---: | ---: | --- |
+| `apple,j313` (M1 Air) | T8103 | 2 | 1 | Two at `COPY_KEYBAG`, one during first activation after `LOAD_KEYBAG` |
+| `apple,j314s` / `apple,j316s` (14"/16" M1 Pro) | T6000 | 1 | 0 | One during provisioning |
+| `apple,j314c` / `apple,j316c` (14"/16" M1 Max) | T6001 | 1 | 0 | One during provisioning; confirmed on 14" (`J314c`) and 16" (`J316c`) with cold reboot and suspend/resume |
+| `apple,j293` (13" M1 MBP) | T8103 | 0 | 0 | Reuses previously recorded pins (up to 3); admits no new pins |
+| Any other cold-boot board | — | 0 | 0 | Refused (`Setup::Refuse`) |
 
 ### MacBook Air M1 (J313), 2026-11-19
 
@@ -429,64 +446,60 @@ and no list:
   provisioning failed. With it held through provisioning, the second was
   refused. With two pins, the third was refused during the first
   activation, and the enclave answered nothing more that boot.
-- So the window runs from the create to the return of the first activation,
-  and pins up to three lockers. With that: `identity keybag provisioned`,
-  three pins, no refusal, enrol, 3 of 3 matches, then after a reboot the
-  enrolment restored and 2 of 2 matches with no refusal. The owner reports
-  macOS Touch ID still works afterwards.
+- With two provisioning pins and one first-activation pin: `identity keybag
+  provisioned`, three pins, no refusal, enrol, 3 of 3 matches, then after a
+  reboot the enrolment restored and 2 of 2 matches with no refusal. The owner
+  reports macOS Touch ID still works afterwards.
 
-On an M1 Pro (J316s), 2026-11-20, the same kernel pinned one locker and
-then held it across a reboot, but enrolment did not get past the first
-capture, so the first activation's rewrites were not reached there.
+### 14-inch and 16-inch M1 Max (`J314c` / `J316c`), 2026-12
+
+- `J314c` (14-inch M1 Max, `apple,t6001`): guarded setups on 7.3.0.aurora10
+  (FileVault off) and 7.3.0.aurora11 (FileVault on) each pinned one locker
+  during provisioning with zero guard refusals, matched before and across
+  multiple reboots, and left macOS working after four macOS boots.
+- `J316c` (16-inch M1 Max, `apple,t6001`): guarded setup on 7.3.0.aurora11
+  with `xart_guard=1 xart_guard_pins=1` completed enrollment, verification,
+  cold-reboot Catacomb restore, PAM (`sudo`, polkit, lock screen), and
+  `s2idle` suspend/resume cleanly.
 
 ### The rule
 
-- The install's first setup gets a window of its own, which cold-boot Macs
-  otherwise never get. It opens for the first `CREATE_KEYBAG` of an install
-  whose list is loaded and empty, and stays open until the first activation
-  (`activate_touchid`) returns. Any failed step of provisioning before that
-  (including an unconfirmed `UNLOAD_KEYBAG`) closes it, as does a
-  `/dev/sep-bio` that cannot be published or a device tree with no
-  fingerprint sensor. Before it opens, the driver writes a
-  marker as the list's first entry and flushes it, so it opens once per
-  install; this happens before the unfinished-create intent records the
-  list's length (see "An unfinished keybag create").
-- In the window the guard passes rewrites of existing kind-4 lockers, up to
-  three, and only of lockers the enclave read since the store opened (the
-  driver notes each `OP_SESSION_READ` after reply delivery, and replays
-  initrd-delivered reads across `finish_attach`). The locker's previous value
-  is saved in `/var/lib/aurora-sep-xart-policy-previous.bin` first, as for
-  the per-boot windows, and then a pin naming it is appended to the list and
-  flushed, before the write reaches the gigalocker. If either cannot be made
-  durable, the rewrite is refused.
-- From then on the enclave may rewrite a pinned locker, on any boot where
-  the parameters are set and the enclave has read the locker. Those later
-  rewrites save nothing. A pinned locker is never deleted and never listed
-  as Linux's, even if it was absent at probe or an older kernel without
-  pinning also recorded an owned entry for the same UUID (pins take
-  precedence over owned entries in either order). A pin counts only from a
-  list that loaded whole.
-- The pins come before the per-boot windows. While the first-setup window
-  is open, a locker the enclave read is pinned even where a per-boot window
-  would have let it through once (on a J316s, the create's locker). Under
-  `xart_guard=1 xart_guard_pins=1`, upstream's one-boot `KeybagSetup` window
-  does not add extra unpinned rewrites past three pins or bypass a spent
-  pinning window; any other rewrite `KeybagCreate`, the boot policy window,
-  `/dev/sep-pnon`, or a one-time allowance covers still goes through, saved
-  and not pinned. A rewrite whose pin cannot be recorded is refused, even if
-  a window would have covered it.
-- Without the parameter, or at another level, the pins stay in the list and
-  are not honoured, so the Mac is back to refusing those lockers.
-- If nothing opens `/dev/sep-bio` in the boot that created the keybag, the
-  window stays open until the boot ends. Anything the enclave does in
-  between, such as a trusted-key unlock or ref-key creation, can use up a
-  pin if it rewrites a read locker; on the J313 every rewrite seen fell in
-  provisioning or the first activation. Closing the window still uses it
-  up: the marker stays in the list. That includes a failed intent write
-  just after the window opens. Once it has closed with pins free,
-  the first eight refusals in a boot of a read locker log a reset hint:
-  `install-aurora-sep.sh --reset-touchid --force`, then remove the list,
-  which the reset keeps.
+- The install's first setup gets a board-bounded window only on boards with a
+  nonzero provisioning allowance (`J313`, `J314s`, `J316s`, `J314c`, `J316c`),
+  at level 1, when the list is loaded and empty. Before it opens, the driver
+  writes a cold-setup marker (`cold setup spent`) as entry 0 and flushes it,
+  before the unfinished-create intent counts the list. The keybag-create
+  intent also flushes its parent directory before `CREATE_KEYBAG` is sent.
+- Admission stops as soon as `COPY_KEYBAG` returns (`end_copy`). Once the
+  host keybag is committed, the driver appends a completion entry naming that
+  keybag's UUID (`ENTRY_SETUP_UUID`) and moves `diag/matching` from `blocked`
+  to `unverified` (unless any refusal has occurred, which always overrides
+  `diag/matching` to `blocked` at readout).
+- Only `J313` (with `UNLOAD_KEYBAG` confirmed and both provisioning pins
+  recorded) arms a dormant same-boot allowance for its first activation of
+  that exact keybag UUID (`begin_activation`), admitting at most one
+  additional read locker and closing immediately after that pin or on any
+  exit from `activate_touchid`. No new locker can be pinned in the interval
+  between provisioning and activation or on a later boot.
+- Each pinned locker must have been read since the store opened (including
+  initrd-delivered reads replayed across `finish_attach`). Its previous value
+  is saved in `/var/lib/aurora-sep-xart-policy-previous.bin` first, and then
+  the pin entry is appended and flushed before the write reaches the
+  gigalocker. If either fails, the rewrite is refused.
+- On load, any damaged complete 32-byte entry, duplicate keybag completion
+  entry, or pin count above `MAX_PINS` discards the entire list (fail-closed)
+  so a corrupt pin cannot hide behind a later commit. Short torn tail bytes
+  from an interrupted final append remain overwritten by the next append (and
+  disqualify legacy matching evidence).
+- Legacy pin lists written by earlier drivers (starting with `first setup
+  used` plus 1+ valid pins within the board's pin limit and no torn tail)
+  report `diag/matching` as `legacy` when paired with a valid persisted
+  keybag; a real verification whose post-match state persists durably
+  promotes `diag/matching` to `usable` for that boot.
+- On cold-boot boards (`Setup != Windows`), upstream's per-boot
+  `KeybagCreate` and `KeybagSetup` windows never bypass the board-bounded pin
+  policy. Without `xart_guard_pins=1`, at another level, or on an over-budget
+  pin list, saved pins stay protected and are never adopted or deleted.
 
 A first setup that crashed after the create was sent leaves an intent that
 counts the marker. The next boot may send the create again, but without a

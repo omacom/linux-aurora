@@ -365,10 +365,11 @@ def status(live=True):
                                    "unproven": "fingerprints listed but not proven: matching refused",
                                    "refused": "stored enrolment refused by the enclave: enrol again"}.get(restore, ""))
     if match is not None:
-        r.add({"usable": PASS, "unverified": PASS, "blocked": FAIL}.get(match, WARN),
+        r.add({"usable": PASS, "unverified": PASS, "legacy": PASS, "blocked": FAIL}.get(match, WARN),
               "matching", match,
               {"usable": "a match can save its state",
                "unverified": "the xART guard runs and has refused nothing",
+               "legacy": "legacy pins exist; verify a finger to confirm matching this boot",
                "blocked": "a match cannot save its state; see XART-SAFETY.md"}.get(match, ""))
 
     refusals = d("xart_guard_refusals")

@@ -223,6 +223,7 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_MATCHING_USABLE	1
 #define SEP_DIAG_MATCHING_UNVERIFIED	2
 #define SEP_DIAG_MATCHING_BLOCKED	3
+#define SEP_DIAG_MATCHING_LEGACY	4
 
 /* Mirrored by diag.rs (OsIdentity). */
 #define SEP_DIAG_OS_IDENTITY_UNKNOWN		0
@@ -298,8 +299,11 @@ void sep_diag_set_touchid_absent(void);
 void sep_diag_set_sensor_attach(int state);
 void sep_diag_set_restore(int state);
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
-			     int matching);
-void sep_diag_xart_guard_refused(int matching);
+			     bool pins, int matching);
+void sep_diag_set_matching(int matching);
+void sep_diag_xart_guard_refused(void);
+unsigned int sep_diag_xart_guard_refusals(void);
+void sep_diag_verified_match(void);
 void sep_diag_set_trusted(int state, int status);
 void sep_diag_set_trusted_atomic(atomic_t *word, int state, int status);
 void sep_diag_clear_trusted_refusal(void);
