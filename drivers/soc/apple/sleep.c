@@ -1615,6 +1615,25 @@ void apple_sleep_apcie_ports_owned(bool owned)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_apcie_ports_owned);
 
+/* Kept out of struct apple_sleep so apple_sep and apple-sleep may probe in either order. */
+static bool enclave_bound;
+
+static bool sleep_enclave_missing_for(const struct apple_sleep_soc *soc, bool bound)
+{
+	return soc->require_enclave && !bound;
+}
+
+static bool sleep_enclave_missing(const struct apple_sleep *s)
+{
+	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound));
+}
+
+void apple_sleep_enclave_bound(bool bound)
+{
+	WRITE_ONCE(enclave_bound, bound);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_bound);
+
 /*
  * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
  * struct apple_sleep so that driver may probe before this one.
@@ -1665,6 +1684,12 @@ static bool apple_sleep_deep_vetoed(void)
 	/* The same check as .begin's, which stays for a host that leaves after this one. */
 	if (sleep_apcie_ports_orphaned(s)) {
 		dev_info(s->dev, "deep sleep vetoed: no host sets the PCIe ports up again after one\n");
+		return true;
+	}
+
+	/* SEP must take a sleep request on this SoC: unbound, .enter would refuse. */
+	if (sleep_enclave_missing(s)) {
+		dev_info(s->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
 		return true;
 	}
 
@@ -8500,6 +8525,12 @@ static int apple_sleep_begin(suspend_state_t state)
 	if (sleep_apcie_ports_orphaned(apple_sleep)) {
 		dev_err(apple_sleep->dev, "refused: no host sets the PCIe ports up again after a deep sleep\n");
 		return -EBUSY;
+	}
+
+	/* Catch a concurrent SEP unbind before suspending devices; .enter keeps its check too. */
+	if (sleep_enclave_missing(apple_sleep)) {
+		dev_err(apple_sleep->dev, "refused: apple_sep PM is not registered\n");
+		return -ENODEV;
 	}
 
 	apple_sleep->dry_run = apple_sleep->untested && !READ_ONCE(sleep_untested_commit);

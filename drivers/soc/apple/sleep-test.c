@@ -2785,6 +2785,16 @@ static void apple_sleep_test_engine_reset_power(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ps[0], 0x0000000fU);
 }
 
+static void apple_sleep_test_t6040_require_enclave(struct kunit *test)
+{
+	struct apple_sleep_soc optional_enclave = {};
+
+	KUNIT_EXPECT_TRUE(test, t6040_sleep_soc.require_enclave);
+	KUNIT_EXPECT_TRUE(test, sleep_enclave_missing_for(&t6040_sleep_soc, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&t6040_sleep_soc, true));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, false));
+	KUNIT_EXPECT_FALSE(test, sleep_enclave_missing_for(&optional_enclave, true));
+}
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -2830,6 +2840,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
+	KUNIT_CASE(apple_sleep_test_t6040_require_enclave),
 	{}
 };
 
