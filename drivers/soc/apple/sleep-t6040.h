@@ -2437,6 +2437,7 @@ static const struct apple_sleep_soc t6040_sleep_soc = {
 	},
 	.early_context = true,
 	.own_wake = true,
+	.require_enclave = true,
 	.ops = &t6040_sleep_ops,
 	.cpu_cluster_affinity = 1,
 	.cpu_clusters = 3,

@@ -246,6 +246,12 @@ int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void
 int apple_sleep_enclave_register(struct device *dev, int (*stop)(void *data), void *data);
 void apple_sleep_enclave_unregister(struct device *dev);
 
+/*
+ * Whether apple_sep has a live PM registration for this boot: a SoC with
+ * require_enclave vetoes deep sleep to s2idle while no enclave driver is bound.
+ */
+void apple_sleep_enclave_bound(bool bound);
+
 /* Its driver has quiesced it for that last step, or has taken it back. */
 void apple_sleep_coproc_set_ready(struct device *dev, bool ready);
 /* Already stopped and powered down (e.g. runtime-suspended): skip commit MMIO. */
@@ -630,6 +636,10 @@ static inline int apple_sleep_enclave_stop_all(void)
 static inline bool apple_sleep_enclave_registered(void)
 {
 	return false;
+}
+
+static inline void apple_sleep_enclave_bound(bool bound)
+{
 }
 
 static inline int apple_sleep_coprocs_stop_all(void)
