@@ -606,6 +606,7 @@ const PHASE_READY: u32 = 1;
 struct SepData {
     dev: kernel::device::Device, phase: AtomicU32, control: Lock<Control>, mbox: Lock<Option<Mbox>>,
     gate: Cell<pm::SleepGate>, sleep_rx_held: Flag, endpoint: Cell<bool>, control_wq: Wq,
+    shutting_down: AtomicBool, registered: AtomicBool,
     // T6041's suspend-time path (no sleep core commit); never taken here.
     sleep_at_suspend: AtomicBool,
 }
@@ -615,6 +616,7 @@ impl SepData {
             control: Lock(RefCell::new(Control { busy: false, wake_ok: true })),
             mbox: Lock(RefCell::new(Some(Mbox))), gate: Cell::new(pm::SleepGate::Open),
             sleep_rx_held: Flag(Cell::new(false)), endpoint: Cell::new(true), control_wq: Wq,
+            shutting_down: AtomicBool::new(false), registered: AtomicBool::new(true),
             sleep_at_suspend: AtomicBool::new(false) }
     }
     fn endpoint_present(&self, _: u32) -> bool { self.endpoint.get() }
@@ -726,6 +728,22 @@ fn failed_real_wake_stays_lost_and_refuses_new_firmware_sleep() {
     s.sleep_rx_held.0.set(true); assert_eq!(s.sleep_enter(),Err(EIO));
     s.sleep_exit(); assert!(events().is_empty()); assert!(s.sleep_rx_held.0.get());
     assert_eq!(count(5),0); assert_eq!(count(0),0);
+}
+#[test]
+fn inactive_session_refuses_sleep() {
+    reset();
+    let s = SepData::new();
+    s.shutting_down.store(true, Relaxed);
+    assert_eq!(s.sleep_enter(), Err(ENODEV));
+    assert!(events().is_empty());
+    assert_eq!(s.gate.get(), pm::SleepGate::Open);
+
+    reset();
+    let s = SepData::new();
+    s.registered.store(false, Relaxed);
+    assert_eq!(s.sleep_enter(), Err(ENODEV));
+    assert!(events().is_empty());
+    assert_eq!(s.gate.get(), pm::SleepGate::Open);
 }
 #[test]
 fn lost_and_gate_permissions_are_preserved() {
