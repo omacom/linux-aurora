@@ -21,7 +21,7 @@ series_check = "kernel-makefile"
 [upstream]
 repo = "https://github.com/aurora-silicon/linux.git"
 ref = "rtb-1"
-intake = "87d21ba70286a32ecef3ab0d64bebcfa9a997ac1"
+intake = "eaa4888ea110be7d054c0d8c04de44b90971fc0d"
 
 [inputs]
 repo = "https://github.com/omacom/linux-aurora.git"
@@ -79,4 +79,91 @@ commit = "ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"
 commits = ["ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"]
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
 upstream = "cherry-picked from 2de980335244 onto rtb-1 e5ad5200035c; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#6639"
+commit = "15db2712c31b113506827883618b37e2b884d262"
+commits = ["15db2712c31b113506827883618b37e2b884d262"]
+why = "M4 (T8132): keep active ps_dpa_p power domain on during s2idle (merged on aurora-silicon/linux main, not on rtb-1)"
+note = "clean cherry-pick of merged main commit 15db2712c31b onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6644"
+commit = "2f192e11bafbfdc96aa7ebb3264996cdd18b6601"
+commits = ["2f192e11bafbfdc96aa7ebb3264996cdd18b6601"]
+why = "M1 (T8103) on 13.5 OS firmware: preserve only writable PMS SRAM __DATA so PMP does not fail after the first deep sleep (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commit 2f192e11bafb onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6454"
+commit = "af47488f5e61fa29f0fc09c397820ebbd952b5e2"
+commits = ["af47488f5e61fa29f0fc09c397820ebbd952b5e2"]
+why = "M1 Pro (T6000): set require_enclave so deep sleep refuses without apple_sep bound (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commit af47488f5e61 onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6616"
+commit = "e84205e73e2ec9c913c9ce250af129b71655c580"
+commits = ["e84205e73e2ec9c913c9ce250af129b71655c580"]
+why = "M1 (T8103): ungate auto-PM domains before SIO engine reset across deep sleep (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commit e84205e73e2e onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6683"
+commit = "c8931c967eccb85693622601eff68d7877f32b5e"
+commits = ["a339783c60489bbec69e6e91dc7584ca975c4b40", "04c33074a08844674cdc377ffeda4fb3d0fd4a12", "c8931c967eccb85693622601eff68d7877f32b5e"]
+why = "M1 (T8103): restore CLPC static low-power ceilings after suspend resume and enable standalone T8103 CLPC power profiles (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commits a339783c6048..c8931c967ecc onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6907"
+commit = "c0088c71b1d7f296a3536b226684ea20a1645f73"
+commits = ["9357a7a2a0ec9e5007355d4ddb4ff5e8bed18bea", "c0088c71b1d7f296a3536b226684ea20a1645f73"]
+why = "SEP: fix cancelled work leak, remove teardown order, and probe attach rollback (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commits 9357a7a2a0ec..c0088c71b1d7 onto rtb-1 eaa4888ea110; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6702"
+commit = "2db231b77267ef5136f223b6d781ace001dc6c85"
+commits = ["2db231b77267ef5136f223b6d781ace001dc6c85"]
+why = "M2 (T8112): bring cold PCIe ports up in noirq resume after deep sleep so Wi-Fi and Bluetooth return after wake (merged on main, not on rtb-1)"
+note = "clean backport of 85b74eef1db6 (merge 2153ddc3a0c2) onto rtb-1 eaa4888ea110 (comment-only context resolution in pcie-apple.c); drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6935"
+commit = "baf0b9e5977927d8cd8f7477a02a1a607dc0c659"
+commits = ["baf0b9e5977927d8cd8f7477a02a1a607dc0c659"]
+deps = ["aurora-silicon/linux#6702"]
+why = "M1 (T8103): restore s2idle_hold_domain, oe_fabric_tunable, and M1 tunnel restart for T8103 PCIe-C (merged on main, not on rtb-1)"
+note = "clean cherry-pick of merged main commit baf0b9e59779 onto rtb-1 eaa4888ea110 after #6702; drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6716"
+commit = "2246f65565115551bea822df3fc6d01165b4f361"
+commits = ["2246f65565115551bea822df3fc6d01165b4f361"]
+deps = ["aurora-silicon/linux#6935"]
+why = "M1/M2 (T8103/T8112): use legacy +0x8c PME_Turn_Off register so PCIe quiesce enters L2 cleanly during deep sleep (merged on main, not on rtb-1)"
+note = "backport of 275d33b079e9 onto rtb-1 eaa4888ea110 (drops unrelated main-only KUnit cases from pcie-apple-test.c context); drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6884"
+commit = "552ee1c59b66b5cc6ed5b0b949650dd86d309514"
+commits = ["552ee1c59b66b5cc6ed5b0b949650dd86d309514"]
+why = "Apple sleep/SEP: fix of_iomap and of_node leaks and unrefcounted g->np across suspend/probe paths (merged on main, not on rtb-1)"
+note = "backport of 8f2538202703 onto rtb-1 eaa4888ea110 (drops main-only ave_pd KUnit cases, keeps <kunit/device.h> and sleep.kunitconfig CONFIG_OF_DYNAMIC/CONFIG_OF_OVERLAY); drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#6746"
+commit = "cc8e4b9233c2a5e1437a79180a01009c58ad43b6"
+commits = ["c9f8500a424871e7831298ac8fb100d6b6c32d7c", "07849633b10cd3811a1965ae13d46162fe6982b1", "0c064d73e183be21b30b2afc047867098187952a", "b5eb001b125421354a66da76fc2dbd86a93fb851", "54e75d0921efe3a73e7222128e6b40efe2066d3a", "5cbd3ba4711514bc1b9a61b6313963b8ec2874ba", "10df9301c75bea518cae0db2719b53c47f959cc6", "cc8e4b9233c2a5e1437a79180a01009c58ad43b6"]
+why = "M4 (T8132) laptops: map apple,dapf-ranges and pass through narrowed live MTP DARTs across committed deep sleep (merged on main, not on rtb-1)"
+note = "backport of 8-commit series d2fdd1ed61e8..1ae41875d6f5 onto rtb-1 eaa4888ea110 (drops unrelated main-only apple_dart_mtp_streams_valid and restore_resume_pending context); drops once backported to rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#7043"
+commit = "eadb835e3c4c8171b8100934961879fee55e9886"
+commits = ["eadb835e3c4c8171b8100934961879fee55e9886"]
+deps = ["aurora-silicon/linux#6616"]
+why = "M4 Pro (T6040): set require_enclave and veto deep sleep cleanly to s2idle before freeze whenever apple_sep PM is unregistered"
+note = "backport of aurora-silicon/linux#7043 (9f280f15e3e4) onto rtb-1 eaa4888ea110 (drops unrelated main-only mbox_lost test context); drops once merged and backported to rtb-1"
 
