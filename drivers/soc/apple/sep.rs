@@ -1477,6 +1477,7 @@ impl SepData {
         let xart_setup = xart_guard::setup(
             profile.bootstrap == profile::Bootstrap::Boot,
             module_parameters::xart_guard_pins.value(),
+            profile::machine_has,
         );
         let store = match xart_store::Store::open_owner(xart_writes, xart_start) {
             Ok(mut store) => {
@@ -3884,6 +3885,7 @@ impl SepData {
                         xart_guard::setup(
                             self.profile.bootstrap == profile::Bootstrap::Boot,
                             module_parameters::xart_guard_pins.value(),
+                            profile::machine_has,
                         ),
                     )?;
                 }
@@ -3909,18 +3911,26 @@ impl SepData {
                 drop(store);
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
-                diag::xart_state(false, None);
+                diag::xart_state(false, None, xart_guard::KeybagEvidence::Unknown);
                 self.xars_attach();
                 return Err(e);
             }
         };
         let writable = new.writes_enabled();
         let guard = new.guard_state();
+        let keybag = if matches!(guard, Some((_, _, true))) {
+            match keybag::read(keybag::Slot::Identity) {
+                Ok(keybag::State::Present(bag)) => new.keybag_evidence(bag.uuid()),
+                _ => xart_guard::KeybagEvidence::Unknown,
+            }
+        } else {
+            xart_guard::KeybagEvidence::Unknown
+        };
         *store = Some(new);
+        diag::xart_state(writable, guard, keybag);
         drop(store);
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
-        diag::xart_state(writable, guard);
         self.xars_attach();
         self.keystore_only.store(false, Relaxed);
         *cached = None;
@@ -4541,6 +4551,17 @@ impl platform::Driver for SepDriver {
         // As soon as the fixed facts are known, so a tool can watch the attach
         // from "pending" on. Diagnostics are not worth failing the probe for.
         let guard = data.with_store(|store| store.guard_state()).flatten();
+        let keybag = if matches!(guard, Some((_, _, true))) {
+            match keybag::read(keybag::Slot::Identity) {
+                Ok(keybag::State::Present(bag)) => {
+                    data.with_store(|store| store.keybag_evidence(bag.uuid()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+        .unwrap_or_default();
         let policy = diag::Policy {
             trusted_keys: module_parameters::trusted_keys.value() != 0,
             filevault_api: module_parameters::filevault_api.value() != 0,
@@ -4549,7 +4570,14 @@ impl platform::Driver for SepDriver {
             identity_override: module_parameters::os_uuid_hi.value() != 0
                 || module_parameters::os_uuid_lo.value() != 0,
         };
-        if let Err(e) = diag::register(dev, data.profile, data.xart_writable(), guard, policy) {
+        if let Err(e) = diag::register(
+            dev,
+            data.profile,
+            data.xart_writable(),
+            guard,
+            keybag,
+            policy,
+        ) {
             dev_warn_ratelimited!(dev, "diag: could not add the sysfs attributes ({:?})\n", e);
         }
 
@@ -4681,7 +4709,10 @@ module! {
         },
         xart_guard_pins: u8 {
             default: 0,
-            description: "On a Mac that cold-boots its SEP (M1 family; run on a J313 only), with xart_guard=1 set explicitly (M1 defaults to 0): 1 lets the enclave rewrite the SEP-xART lockers from before Linux (up to three, read this boot) that this install's first Touch ID setup rewrites, from the keybag creation to the first activation, then and afterwards, while every other record stays guarded; 0: no persistent pin allowance (first setup uses the upstream one-boot setup window only; any saved pins grant no rewrite permission, though they still block adoption and take precedence over ownership entries)",
+            description: "At xart_guard=1, allow rewrites of previously read SEP-xART lockers \
+                          pinned by this install. J314s/J316s/J314c/J316c may pin one during \
+                          provisioning. J313 may pin two during provisioning and one during its \
+                          first activation. J293 may reuse existing pins. 0 disables pins.",
         },
         os_uuid_hi: u64 {
             default: 0,

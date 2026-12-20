@@ -24,6 +24,7 @@ APPLE = ROOT / 'drivers/soc/apple'
 SCRIPT = Path(__file__).resolve().parents[1] / 'aurora-sep-ready'
 
 HEADERS = {
+    'linux/module.h': '#define MODULE_INFO(tag, value)\n',
     'linux/types.h': r'''
 #include <stdbool.h>
 #include <stddef.h>
@@ -56,6 +57,12 @@ static inline bool atomic_try_cmpxchg(atomic_t *v, int *old, int new_)
 }
 #define atomic_inc(v) __atomic_add_fetch(&(v)->counter, 1, __ATOMIC_SEQ_CST)
 #define atomic_inc_return(v) atomic_inc(v)
+static inline void atomic_add_unless(atomic_t *v, int add, int unless)
+{
+	int old = atomic_read(v);
+	while (old != unless && !atomic_try_cmpxchg(v, &old, (int)((unsigned int)old + add)))
+		;
+}
 #define atomic_xchg(v, i) __atomic_exchange_n(&(v)->counter, (i), __ATOMIC_SEQ_CST)
 typedef struct { int64_t counter; } atomic64_t;
 #define atomic64_read(v) __atomic_load_n(&(v)->counter, __ATOMIC_SEQ_CST)
@@ -243,7 +250,7 @@ static void dump(const char *dir)
 {
 	static const char *names[] = { "abi", "touchid", "sensor", "sensor_attach",
 				       "restore", "keybag", "keystore", "boot", "xart",
-				       "xart_guard", "xart_guard_list",
+				       "xart_guard", "xart_guard_list", "xart_guard_pins",
 				       "xart_guard_refusals", "matching", NULL };
 	char path[4096];
 
@@ -269,14 +276,15 @@ int main(int argc, char **argv)
 	unsigned int bind, stale;
 
 	/* The Neo: warm attach, xART writable, no guard. */
-	sep_diag_set_xart_guard(0, false, SEP_DIAG_MATCHING_USABLE);
+	sep_diag_set_xart_guard(0, false, false, SEP_DIAG_MATCHING_USABLE);
 	sep_diag_register(&dev, "T8140/J700", 10, false, false, true);
-	/* The guard's attributes were added within version 2. */
-	expect("probe", "abi", "3");
+	/* Version 4 adds xart_guard_pins and distinguishes legacy pins. */
+	expect("probe", "abi", "4");
 	expect("probe", "sensor", "unbound");
 	expect("probe", "touchid", "unknown");
 	expect("probe", "xart_guard", "0");
 	expect("probe", "xart_guard_list", "none");
+	expect("probe", "xart_guard_pins", "0");
 	expect("probe", "xart_guard_refusals", "0");
 	expect("probe", "matching", "usable");
 
@@ -362,20 +370,29 @@ static const char *attr(const char *name)
 	return "absent";
 }
 
-/* argv: level list matching-at-probe refusals matching-after-refusal */
+/* argv: level list pins matching-at-probe refusals commit verify [reopen_matching] */
 int main(int argc, char **argv)
 {
 	struct device dev = { 0 };
-	int refusals = atoi(argv[4]);
+	int refusals = atoi(argv[5]);
+	int commit = atoi(argv[6]);
+	int verify = atoi(argv[7]);
 
-	sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]));
+	sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
 	sep_diag_register(&dev, "TEST", 4, false, false, true);
 	while (refusals--)
-		sep_diag_xart_guard_refused(atoi(argv[5]));
+		sep_diag_xart_guard_refused();
+	if (argc > 8)
+		sep_diag_set_xart_guard(atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[8]));
+	if (commit)
+		sep_diag_set_matching(SEP_DIAG_MATCHING_UNVERIFIED);
+	if (verify)
+		sep_diag_verified_match();
 	/* attr() returns one static buffer: print each before the next. */
 	printf("%s ", attr("abi"));
 	printf("%s ", attr("xart_guard"));
 	printf("%s ", attr("xart_guard_list"));
+	printf("%s ", attr("xart_guard_pins"));
 	printf("%s ", attr("xart_guard_refusals"));
 	printf("%s\n", attr("matching"));
 	return 0;
@@ -409,17 +426,24 @@ class DiagSensorTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('cc'), 'needs a C compiler')
     def test_matching_follows_the_guard(self):
-        usable, unverified, blocked = 1, 2, 3  # SEP_DIAG_MATCHING_* in shim.h
+        usable, unverified, blocked, legacy = 1, 2, 3, 4  # SEP_DIAG_MATCHING_* in shim.h
         cases = [
-            # level, list, matching at probe, refusals, matching after them
-            ((0, 0, usable, 0, 0), '3 0 none 0 usable'),            # Neo, M1 Pro (pinned 0)
-            ((1, 1, unverified, 0, 0), '3 1 loaded 0 unverified'),  # M2 under the guard
-            ((1, 1, unverified, 2, blocked), '3 1 loaded 2 blocked'),  # ... after refusals
-            ((2, 1, unverified, 0, 0), '3 2 loaded 0 unverified'),
-            ((1, 0, blocked, 0, 0), '3 1 unavailable 0 blocked'),   # no list
-            ((1, 1, blocked, 0, 0), '3 1 loaded 0 blocked'),        # cold boot, level 1
-            ((0, 0, 0, 0, 0), '3 0 none 0 unknown'),                # never set
-            ((0, 0, 7, 0, 0), '3 0 none 0 unknown'),                # out of range
+            # level, list, pins, matching at probe, refusals, commit, verify
+            ((0, 0, 0, usable, 0, 0, 0), '4 0 none 0 0 usable'),               # Neo, M1 Pro (pinned 0)
+            ((1, 1, 0, unverified, 0, 0, 0), '4 1 loaded 0 0 unverified'),     # M2 under the guard
+            ((1, 1, 0, unverified, 2, 0, 0), '4 1 loaded 0 2 blocked'),        # ... after refusals
+            ((1, 1, 1, blocked, 0, 1, 0), '4 1 loaded 1 0 unverified'),        # cold boot after guarded commit
+            ((1, 1, 1, blocked, 1, 1, 0), '4 1 loaded 1 1 blocked'),           # refusal overrides later commit
+            ((1, 1, 1, legacy, 0, 0, 0), '4 1 loaded 1 0 legacy'),             # legacy pin list at probe
+            ((1, 1, 1, legacy, 0, 0, 1), '4 1 loaded 1 0 usable'),             # legacy promoted after live match
+            ((1, 1, 1, legacy, 1, 0, 1), '4 1 loaded 1 1 blocked'),            # refusal overrides legacy match
+            ((1, 1, 1, blocked, 1, 0, 0, unverified), '4 1 loaded 1 1 blocked'),  # reopen keeps prior refusals
+            ((1, 1, 1, unverified, 0, 0, 1), '4 1 loaded 1 0 unverified'),     # verified_match only promotes legacy
+            ((2, 1, 0, unverified, 0, 0, 0), '4 2 loaded 0 0 unverified'),
+            ((1, 0, 0, blocked, 0, 0, 0), '4 1 unavailable 0 0 blocked'),      # no list
+            ((1, 1, 0, blocked, 0, 0, 0), '4 1 loaded 0 0 blocked'),           # cold boot, level 1
+            ((0, 0, 0, 0, 0, 0, 0), '4 0 none 0 0 unknown'),                   # never set
+            ((0, 0, 0, 7, 0, 0, 0), '4 0 none 0 0 unknown'),                   # out of range
         ]
         with tempfile.TemporaryDirectory() as directory:
             harness = self.build(Path(directory), GUARD_HARNESS, 'guard')

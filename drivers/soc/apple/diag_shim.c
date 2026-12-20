@@ -22,14 +22,20 @@
 #include <linux/kernfs.h>
 #include <linux/ktime.h>
 #include <linux/minmax.h>
+#include <linux/module.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 
 #include "shim.h"
 
+/* Loaders check the on-disk driver before enabling writes. */
+MODULE_INFO(xart_guard_pins_abi, "1");
+/* Older ABI 1 images do not grant a setup pin on the 14-inch M1 Max. */
+MODULE_INFO(xart_guard_pins_j314c, "1");
+
 /* The contract version; see Documentation/ABI/testing/sysfs-driver-apple-sep. */
-#define SEP_DIAG_ABI			3
+#define SEP_DIAG_ABI			4
 
 #define SEP_DIAG_ATTACH_PENDING		0
 #define SEP_DIAG_ATTACH_ATTACHED	1
@@ -83,6 +89,7 @@ static struct {
 	/* The xART guard's effective level (0: none runs), and its list. */
 	unsigned int xart_guard;
 	bool xart_guard_list;
+	bool xart_guard_pins;
 
 	atomic_t attach;
 	atomic_t endpoints;
@@ -447,6 +454,13 @@ static ssize_t xart_guard_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(xart_guard);
 
+static ssize_t xart_guard_pins_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sep_diag.xart_guard_pins));
+}
+static DEVICE_ATTR_RO(xart_guard_pins);
+
 static ssize_t xart_guard_list_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
@@ -476,12 +490,19 @@ static ssize_t matching_show(struct device *dev, struct device_attribute *attr,
 {
 	const char *state;
 
+	/* Once the guard refuses, a later keybag commit cannot clear it. */
+	if (atomic_read(&sep_diag.xart_refusals))
+		return sysfs_emit(buf, "blocked\n");
+
 	switch (atomic_read(&sep_diag.matching)) {
 	case SEP_DIAG_MATCHING_USABLE:
 		state = "usable";
 		break;
 	case SEP_DIAG_MATCHING_UNVERIFIED:
 		state = "unverified";
+		break;
+	case SEP_DIAG_MATCHING_LEGACY:
+		state = "legacy";
 		break;
 	case SEP_DIAG_MATCHING_BLOCKED:
 		state = "blocked";
@@ -852,6 +873,7 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_restore.attr,
 	&dev_attr_xart_guard.attr,
 	&dev_attr_xart_guard_list.attr,
+	&dev_attr_xart_guard_pins.attr,
 	&dev_attr_xart_guard_refusals.attr,
 	&dev_attr_matching.attr,
 	&dev_attr_attach_ms.attr,
@@ -907,6 +929,7 @@ int sep_diag_register(struct device *dev, const char *profile,
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
 	/* So do the failure counts: they are documented as counts since probe. */
 	sep_diag_bind_counts_reset(&sep_diag.bind);
+	atomic_set(&sep_diag.xart_refusals, 0);
 	/* And the attach and bring-up times and the key store's state. */
 	atomic64_set(&sep_diag.attach_ns, 0);
 	atomic64_set(&sep_diag.ready_ns, 0);
@@ -1170,16 +1193,31 @@ void sep_diag_set_restore(int state)
 }
 
 /*
- * Called at probe, before sep_diag_register() adds the group. matching is
- * derived in xart_guard.rs (MatchFacts), which has KUnit tests for each case.
+ * Called at probe (before sep_diag_register() resets bind-scoped counts and
+ * adds the group) and on writable reopen (finish_attach()), where refusals
+ * already seen in this bind must stay visible. matching is derived in
+ * xart_guard.rs (MatchFacts), which has KUnit tests for each case.
  */
 void sep_diag_set_xart_guard(unsigned int level, bool list_loaded,
-			     int matching)
+			     bool pins, int matching)
 {
 	WRITE_ONCE(sep_diag.xart_guard, level);
 	WRITE_ONCE(sep_diag.xart_guard_list, list_loaded);
-	atomic_set(&sep_diag.xart_refusals, 0);
+	WRITE_ONCE(sep_diag.xart_guard_pins, pins);
 	atomic_set(&sep_diag.matching, matching);
+}
+
+/* A guarded keybag was committed after probe. */
+void sep_diag_set_matching(int matching)
+{
+	atomic_set(&sep_diag.matching, matching);
+}
+
+/* A legacy installation can prove present-day usability by a real verify. */
+void sep_diag_verified_match(void)
+{
+	atomic_cmpxchg(&sep_diag.matching, SEP_DIAG_MATCHING_LEGACY,
+		       SEP_DIAG_MATCHING_USABLE);
 }
 
 void sep_diag_set_trusted_atomic(atomic_t *word, int state, int status)
@@ -1216,11 +1254,14 @@ void sep_diag_clear_trusted_refusal(void)
 	sep_diag_clear_trusted_refusal_atomic(&sep_diag.trusted);
 }
 
-/* With matching as the refusal leaves it. */
-void sep_diag_xart_guard_refused(int matching)
+void sep_diag_xart_guard_refused(void)
 {
-	atomic_inc(&sep_diag.xart_refusals);
-	atomic_set(&sep_diag.matching, matching);
+	atomic_add_unless(&sep_diag.xart_refusals, 1, -1);
+}
+
+unsigned int sep_diag_xart_guard_refusals(void)
+{
+	return (unsigned int)atomic_read(&sep_diag.xart_refusals);
 }
 
 /*

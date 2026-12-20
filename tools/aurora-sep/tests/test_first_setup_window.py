@@ -47,9 +47,11 @@ class FirstSetupWindowTest(unittest.TestCase):
             "intent.sending()",
             "crate::xart_guard::KeybagSetupWindow::open()",
             "self.sks_req_copy_keybag(handle)",
+            "pin_window.end_copy()",
+            "let committed =",
+            "if let Err(e) = committed",
             "self.sks_req_unload_keybag(handle)",
-            "if unloaded {",
-            "pin_window.leave_open_for_activation()",
+            "pin_window.provisioned(",
             '"sks: identity keybag provisioned\\n"',
         ]
         places = [self.provision.find(step) for step in steps]
@@ -63,24 +65,42 @@ class FirstSetupWindowTest(unittest.TestCase):
         self.assertEqual(
             sum((APPLE / f).read_text().count("store.open_first_setup()")
                 for f in ("sks.rs", "sbio.rs", "sep.rs", "refkey.rs")), 1)
+        # Keybag intent syncs its parent directory before CREATE_KEYBAG is sent.
+        keybag = (APPLE / "keybag.rs").read_text()
+        record = function(keybag, "write_record")
+        syncs = [
+            "file.write_all(0, &head)?",
+            "file.sync()?",
+            "if state == STATE_INTENT",
+            "file.sync_parent()?",
+        ]
+        self.assertEqual([record.index(s) for s in syncs], sorted(record.index(s) for s in syncs))
 
     def test_the_holder_shuts_the_window_on_drop(self):
         holder = self.sks[self.sks.index("impl Drop for SetupWindow"):]
         holder = function(holder, "drop")
         self.assertIn("if self.open", holder)
         self.assertIn("store.close_first_setup()", holder)
-        hand_over = function(self.sks, "leave_open_for_activation")
-        self.assertIn("self.open = false", hand_over)
+        provisioned = function(self.sks, "provisioned")
+        self.assertLess(
+            provisioned.index("store.commit_keybag(uuid, arm_activation)"),
+            provisioned.index("diag::xart_guard_keybag_committed()"),
+        )
+        self.assertIn("self.open = false", provisioned)
 
     def test_the_first_activation_holds_the_window_to_its_return(self):
-        hold = self.activate.find(
-            "let _window = crate::sks::SetupWindow::for_activation(self);")
-        self.assertNotEqual(hold, -1)
-        # After the early returns of a started or failed activation, before
-        # the first fallible step.
-        self.assertLess(self.activate.find("self.touchid_failed.load(Relaxed)"), hold)
-        self.assertLess(hold, self.activate.find("store::Store::open()"))
-        self.assertLess(hold, self.activate.find("self.sks_recover("))
+        steps = [
+            "let _window = crate::sks::SetupWindow::for_activation(self);",
+            "store::Store::open()",
+            "keybag::read(keybag::Slot::Identity)",
+            "store.begin_activation(stored.uuid())",
+            "self.sks_recover(&stored)",
+        ]
+        places = [self.activate.find(step) for step in steps]
+        self.assertNotIn(-1, places, steps)
+        self.assertEqual(places, sorted(places), steps)
+        # After the early returns of a started or failed activation.
+        self.assertLess(self.activate.find("self.touchid_failed.load(Relaxed)"), places[0])
         self.assertNotIn("drop(_window)", self.activate)
         self.assertNotIn("close_first_setup", self.activate)
 

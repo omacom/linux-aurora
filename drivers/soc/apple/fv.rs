@@ -1063,7 +1063,7 @@ impl SepData {
     /// the enclave has started the change, so refuse the call before it.
     fn volume_key_change_allowed(&self) -> Result<()> {
         let guard = self.with_store(|store| store.guard_state()).flatten();
-        if guard.is_some_and(|(level, _)| level >= 2) {
+        if guard.is_some_and(|(level, _, _)| level >= 2) {
             return Err(EPERM);
         }
         Ok(())

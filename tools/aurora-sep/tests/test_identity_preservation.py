@@ -344,7 +344,7 @@ class Preservation(unittest.TestCase):
         text=(ROOT/'keybag.rs').read_text()
         method=body(text,'pub(crate) fn read(slot:')
         crc=body((ROOT/'store.rs').read_text(),'pub(crate) const fn crc16_ccitt_false(')
-        checksum=body(text,'fn checksum_input(')
+        checksum=body(text,'fn checksum_input(')+'\n'+body(text,'fn validate_refused_header(')
         make=lambda m:KEYBAG.replace('METHOD',m).replace('CHECKSUM',checksum).replace('@@CRC@@',crc)
         self.run_rust(make(method))
         start=method.index('    if state == STATE_REFUSED {')

@@ -20,15 +20,18 @@ impl<'a> KeybagCreateIntent<'a> {
         slot: keybag::Slot,
         unfinished: crate::xart_guard::Unfinished,
     ) -> Option<Self> {
+        // On a failed pre-send write or directory sync the drop guard can
+        // still mark the attempt refused: no create was sent.
+        let intent = Self {
+            dev,
+            slot,
+            sent: false,
+        };
         if let Err(e) = keybag::write_intent(slot, unfinished) {
             dev_err_ratelimited!(dev, "sks: cannot persist keybag-create intent: {:?}\n", e);
             return None;
         }
-        Some(Self {
-            dev,
-            slot,
-            sent: false,
-        })
+        Some(intent)
     }
 
     fn sending(&mut self) {
@@ -60,15 +63,35 @@ pub(crate) struct SetupWindow<'a> {
 }
 
 impl<'a> SetupWindow<'a> {
-    /// The first activation's hold on a window provisioning may have left
-    /// open; closing a shut window does nothing.
+    /// Discard the one-shot activation allowance on every return, including
+    /// failures before the keybag is loaded.
     pub(crate) fn for_activation(sep: &'a SepData) -> Self {
         SetupWindow { sep, open: true }
     }
 
-    /// Hands the window to the first activation.
-    fn leave_open_for_activation(mut self) {
-        self.open = false;
+    /// Stop admitting provisioning pins as soon as COPY_KEYBAG returns.
+    fn end_copy(&self) {
+        if self.open {
+            self.sep.with_store(|store| store.end_copy());
+        }
+    }
+
+    /// The keybag has been committed. Record its UUID in the guard list and
+    /// keep J313's dormant allowance for activation of that same bag when
+    /// `arm_activation` holds. All other boards have finished.
+    fn provisioned(mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<()> {
+        if self.open {
+            if self
+                .sep
+                .with_store(|store| store.commit_keybag(uuid, arm_activation))
+                .transpose()?
+                == Some(true)
+            {
+                crate::diag::xart_guard_keybag_committed();
+            }
+            self.open = false;
+        }
+        Ok(())
     }
 }
 
@@ -880,6 +903,7 @@ impl SepData {
             dev_err_ratelimited!(self.dev, "sks: COPY_KEYBAG of the new identity keybag got no reply\n");
             return false;
         };
+        pin_window.end_copy();
         let Some(wrapped) = self.wrapped_from_copy_reply(&out, c"new identity keybag") else {
             dev_err_ratelimited!(
                 self.dev,
@@ -903,16 +927,19 @@ impl SepData {
         if let Some(window) = setup_window.as_mut() {
             window.arm_first_activation();
         }
-        // On a J313 the third locker is rewritten during the first
-        // activation, so a pinning window stays open until it returns once
-        // provisioning (including UNLOAD_KEYBAG) has finished cleanly.
-        if unloaded {
-            pin_window.leave_open_for_activation();
-        } else {
+        if !unloaded {
             dev_warn_ratelimited!(
                 self.dev,
-                "sks: UNLOAD_KEYBAG of the new identity keybag did not succeed; closing the xART guard's first-setup window\n"
+                "sks: UNLOAD_KEYBAG of the new identity keybag did not succeed; not arming the first-activation pin window\n"
             );
+        }
+        if let Err(e) = pin_window.provisioned(bag_uuid.as_ref().unwrap_or(&uuid), unloaded) {
+            dev_err_ratelimited!(
+                self.dev,
+                "sks: could not record guarded keybag commit ({:?})\n",
+                e
+            );
+            return false;
         }
         dev_info_ratelimited!(self.dev, "sks: identity keybag provisioned\n");
         true

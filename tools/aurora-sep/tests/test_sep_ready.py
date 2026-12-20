@@ -136,14 +136,27 @@ class SepReadyTest(unittest.TestCase):
         self.assertEqual(rc, 0, log)
         self.assert_unverified(log)
 
+    def test_legacy_pins_offer_enrollment_or_verification_without_claiming_a_match(self):
+        self.attached(matching="legacy", xart="enabled", xart_guard="1",
+                      xart_guard_list="loaded", xart_guard_refusals="0", boot="cold")
+        rc, log = self.run_ready()
+        self.assertEqual(rc, 0, log)
+        self.assert_unverified(log)
+        self.assertIn("Verify an enrolled finger", log)
+        self.attached(restore="empty", matching="legacy")
+        rc, log = self.run_ready()
+        self.assertEqual(rc, 0, log)
+        self.assertIn("can enroll a fingerprint", log)
+        self.assertIn("UNVERIFIED until a live verify succeeds", log)
+
     def test_blocked_without_a_known_reason(self):
-        # An older kernel reports a guarded cold-boot Mac as blocked.
+        # A cold-boot Mac without a confirmed guarded keybag or legacy pins.
         self.attached(matching="blocked", xart="enabled", xart_guard="1",
                       xart_guard_list="loaded", xart_guard_refusals="0", boot="cold")
         rc, log = self.run_ready()
         self.assertEqual(rc, 1, log)
         self.assert_blocked(log, "the enrolled fingerprints are restored",
-                            "refuses a match's write")
+                            "cold-boot guard cannot confirm")
 
     def test_refusals_block_matching(self):
         self.attached(matching="blocked", xart="enabled", xart_guard="1",

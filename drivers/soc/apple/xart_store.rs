@@ -542,6 +542,32 @@ impl Store {
         }
     }
 
+    pub(crate) fn end_copy(&mut self) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.end_copy();
+        }
+    }
+
+    pub(crate) fn commit_keybag(&mut self, uuid: &[u8; 16], arm_activation: bool) -> Result<bool> {
+        self.guard
+            .as_mut()
+            .map_or(Ok(false), |guard| guard.commit_keybag(uuid, arm_activation))
+    }
+
+    pub(crate) fn begin_activation(&mut self, uuid: &[u8; 16]) {
+        if let Some(guard) = self.guard.as_mut() {
+            guard.begin_activation(uuid);
+        }
+    }
+
+    /// What the guard can establish about the validated, persisted identity bag.
+    pub(crate) fn keybag_evidence(&self, uuid: &[u8; 16]) -> crate::xart_guard::KeybagEvidence {
+        self.guard
+            .as_ref()
+            .map(|guard| guard.keybag_evidence(uuid))
+            .unwrap_or_default()
+    }
+
     /// Entries in the guard's list now, or `None` without a guarded list.
     pub(crate) fn guard_listed_now(&self) -> Option<u64> {
         self.guard.as_ref().and_then(|guard| guard.listed_now())
@@ -552,12 +578,16 @@ impl Store {
         self.guard.as_ref().and_then(|guard| guard.listed_at_load())
     }
 
-    /// The guard's effective level and whether its list was loaded, or
-    /// `None` when no guard runs.
-    pub(crate) fn guard_state(&self) -> Option<(u8, bool)> {
-        self.guard
-            .as_ref()
-            .map(|guard| (guard.effective_level(), guard.list_loaded()))
+    /// The guard's effective level, whether its list was loaded, and whether
+    /// its pin policy is effective, or `None` when no guard runs.
+    pub(crate) fn guard_state(&self) -> Option<(u8, bool, bool)> {
+        self.guard.as_ref().map(|guard| {
+            (
+                guard.effective_level(),
+                guard.list_loaded(),
+                guard.pins_enabled(),
+            )
+        })
     }
 
     /// Byte offset of the APFS-resolved gigalocker extent in the container.
