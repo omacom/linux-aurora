@@ -122,7 +122,13 @@ int main(void)
 {
 	struct device_node sleep_np = { .name = "sleep", .available = true };
 	struct device dev = { .of_node = &sleep_np };
-	struct apple_sleep_soc t8112_soc = { .ndisp = 1, .display_legacy_no_wake = true };
+	struct apple_sleep_soc legacy_soc = { .ndisp = 1, .display_legacy_no_wake = true };
+	struct apple_sleep_soc t8112_soc = {
+		.ndisp = 1,
+		.display_power_dt = true,
+		.display_legacy_no_wake = true,
+		.display_13_5_wake = true,
+	};
 	struct apple_sleep_soc t8103_soc = {
 		.ndisp = 1,
 		.display_power_dt = true,
@@ -206,7 +212,47 @@ int main(void)
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
 
-	/* T8112 laptop on 13.5 stub: both display and GPU remain demoted to s2idle. */
+	/* T8112 laptop on 13.5.0 stub with apple,display-power: deep sleep stays default. */
+	disp = (struct device_node){
+		.name = "dcp", .available = true, .has_display_power = true,
+		.has_fw_compat = true, .fw_compat = { 13, 5, 0 },
+	};
+	s = (struct apple_sleep){
+		.soc = &t8112_soc, .dev = &dev, .display = { { .np = &disp } },
+	};
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
+	/* T8112 on 13.5.0 without apple,display-power (stale DTB): demoted to s2idle. */
+	disp.has_display_power = false;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 1);
+	assert(warn_count == 1);
+
+	/* T8112 on 12.3.0 stub: no 12.3 DCP wake path, demoted to s2idle. */
+	disp.has_display_power = true;
+	disp.fw_compat[0] = 12;
+	disp.fw_compat[1] = 3;
+	disp.fw_compat[2] = 0;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 1);
+	assert(warn_count == 1);
+
+	/* T8112 laptop on 27.2 stub with apple,display-power: deep sleep stays default. */
+	disp.fw_compat[0] = 27;
+	disp.fw_compat[1] = 2;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
+	/* T8112 desktop (internal DCP disabled): deep sleep stays default. */
+	disp.available = false;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
+	/* Unqualified legacy SoC on 13.5 stub: both display and GPU demote to s2idle. */
 	disp = (struct device_node){
 		.name = "dcp", .available = true,
 		.has_fw_compat = true, .fw_compat = { 13, 5, 0 },
@@ -216,26 +262,26 @@ int main(void)
 		.has_fw_compat = true, .fw_compat = { 13, 5, 0 },
 	};
 	s = (struct apple_sleep){
-		.soc = &t8112_soc, .dev = &dev, .display = { { .np = &disp } }, .gpu_np = &gpu,
+		.soc = &legacy_soc, .dev = &dev, .display = { { .np = &disp } }, .gpu_np = &gpu,
 	};
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 2);
 	assert(warn_count == 2);
 
-	/* T8112 desktop on 13.5 stub (internal DCP disabled): legacy GPU still demotes default. */
+	/* Unqualified desktop on 13.5 stub (DCP disabled): legacy GPU still demotes default. */
 	disp.available = false;
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 1);
 	assert(warn_count == 1);
 
-	/* T8112 laptop on 13.5 stub with GPU disabled: legacy display still demotes default. */
+	/* Unqualified laptop on 13.5 stub (GPU disabled): legacy display still demotes default. */
 	disp.available = true;
 	gpu.available = false;
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 1);
 	assert(warn_count == 1);
 
-	/* T8112 laptop on 27.2 stub: both display and GPU support deep sleep. */
+	/* Unqualified laptop on 27.2 stub: both display and GPU support deep sleep. */
 	disp.available = true;
 	disp.fw_compat[0] = 27;
 	disp.fw_compat[1] = 2;
@@ -246,7 +292,7 @@ int main(void)
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
 
-	/* T8112 desktop on 27.2 stub (internal DCP disabled): deep sleep stays default. */
+	/* Unqualified desktop on 27.2 stub (internal DCP disabled): deep sleep stays default. */
 	disp.available = false;
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 0);
@@ -267,6 +313,7 @@ int main(void)
 	/* Newer SoC (no gpu_np tracked, 27.0 display): unaffected. */
 	s.soc = &t8112_soc;
 	disp.available = true;
+	disp.has_display_power = true;
 	disp.fw_compat[0] = 27;
 	disp.fw_compat[1] = 0;
 	s.gpu_np = NULL;
