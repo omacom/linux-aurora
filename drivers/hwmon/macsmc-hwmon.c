@@ -96,6 +96,10 @@ struct macsmc_hwmon_sensor {
 	bool die_warned;
 	/* Watched while a fan is in manual mode (apple,fan-guard-keys). */
 	bool guard;
+	/* Latched once this guard sensor has produced a valid in-range reading. */
+	bool guard_seen;
+	/* One-shot log guard while a never-valid guard sensor is skipped. */
+	bool guard_warned;
 	/* Readings below no_data_below are powered-down placeholders, not temperatures. */
 	bool has_no_data_below;
 	s32 no_data_below;
@@ -128,6 +132,8 @@ struct macsmc_hwmon_fan {
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
 	unsigned int gpu_permille;
+	/* SMC target/speed floor captured before taking manual control. */
+	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
 	unsigned long lease_until;
 	/* Held at its maximum by the fan guard until it is cool again. */
@@ -191,6 +197,9 @@ struct macsmc_hwmon_fans {
 	bool guard_hot;
 	/* Thermal demand is independent of GPU activity and userspace leases. */
 	unsigned long cooling_state;
+	/* Filtered temperature for active fan cooling (smooths brief rise spikes). */
+	bool temp_valid;
+	int temp_mc;
 	/* Apply thermal requests, enforce the guard and expire leases. */
 	struct delayed_work watch;
 };
@@ -517,6 +526,7 @@ static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
 	fan->release_pending = false;
 	fan->kernel = false;
 	fan->guard_held = false;
+	fan->smc_floor = 0;
 	hwmon->fan.manual--;
 }
 
@@ -870,6 +880,8 @@ static long macsmc_hwmon_guard_release(const struct macsmc_hwmon *hwmon)
  */
 static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
 {
+	bool found = false;
+	int first_err = 0;
 	long value;
 	u32 i;
 	int ret;
@@ -884,16 +896,36 @@ static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
 		if (!sensor->guard)
 			continue;
 		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
-		if (ret)
-			return ret;
-		/* A powered-down sensor reads a placeholder, not a temperature. */
-		if (sensor->has_no_data_below && value < sensor->no_data_below)
+		if (!ret) {
+			/* A powered-down sensor reads a placeholder, not a temperature. */
+			if (sensor->has_no_data_below && value < sensor->no_data_below)
+				continue;
+			if (value < MACSMC_DIE_MIN_MC || value > MACSMC_DIE_MAX_MC)
+				ret = -ERANGE;
+		}
+		if (ret) {
+			if (sensor->guard_seen)
+				return ret;
+			if (!first_err)
+				first_err = ret;
+			if (hwmon->dev && !sensor->guard_warned) {
+				sensor->guard_warned = true;
+				dev_info(hwmon->dev,
+					 "fan guard key %c%c%c%c unavailable (%d); skipping until valid\n",
+					 sensor->macsmc_key >> 24,
+					 (sensor->macsmc_key >> 16) & 0xff,
+					 (sensor->macsmc_key >> 8) & 0xff,
+					 sensor->macsmc_key & 0xff, ret);
+			}
 			continue;
-		if (value < -40000 || value > 150000)
-			return -ERANGE;
+		}
+		sensor->guard_seen = true;
+		found = true;
 		*hottest = max(*hottest, value);
 	}
-	return *hottest == LONG_MIN ? -ENODATA : 0;
+	if (!found)
+		return first_err ? first_err : -ENODATA;
+	return 0;
 }
 
 /*
@@ -1020,14 +1052,28 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	if (ret)
 		return ret;
 
-	target = min + (max - min) * demand / 1000;
+	/*
+	 * Capture the SMC target before taking manual control so kernel
+	 * cooling never slows a fan below what the SMC requested (e.g. for
+	 * charging, PSU, SSD or case thermals).
+	 */
+	if (!fan->manual) {
+		long smc_set = 0;
+
+		fan->smc_floor = 0;
+		if (!macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &smc_set) && smc_set > 0)
+			fan->smc_floor = clamp(smc_set, 0L, max);
+	}
+
+	target = max_t(long, min + (max - min) * demand / 1000, fan->smc_floor);
+	target = clamp(target, min, max);
 	/* Verify live mode before suppressing a write after firmware reclaim. */
 	ret = macsmc_hwmon_fan_manual(hwmon, fan, hwmon->fan.cooling_state != 0);
 	if (!ret && fan->kernel &&
 	    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
 	    (now == target || (abs(now - target) < (long)step &&
-			       now >= min + (max - min) * hwmon->fan.cooling_state /
-				      MACSMC_FAN_STATES)))
+			       now >= max_t(long, min + (max - min) * hwmon->fan.cooling_state /
+					    MACSMC_FAN_STATES, fan->smc_floor))))
 		return target;
 	if (!ret) {
 		fan->kernel = true;
@@ -1038,6 +1084,8 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 		dev_warn_ratelimited(hwmon->dev, "%s: kernel fan request refused (%d)\n",
 				     fan->label, ret);
 		macsmc_hwmon_fan_auto(hwmon, fan);
+		if (!fan->manual)
+			fan->smc_floor = 0;
 		return ret;
 	}
 	return target;
@@ -2522,6 +2570,20 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 		if (pmp && !apple_pmp_telemetry_get_hotspot(pmp, &hottest))
 			*temp = max_t(long, *temp, hottest);
 	}
+
+	/*
+	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
+	 * do not ramp fans abruptly, while sustained loads converge and >= 95 C
+	 * responds immediately.
+	 */
+	guard(mutex)(&hwmon->fan.lock);
+	if (!hwmon->fan.temp_valid || *temp >= 95000 ||
+	    *temp <= hwmon->fan.temp_mc || *temp - hwmon->fan.temp_mc <= 500)
+		hwmon->fan.temp_mc = *temp;
+	else
+		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
+	hwmon->fan.temp_valid = true;
+	*temp = hwmon->fan.temp_mc;
 	return 0;
 }
 
@@ -2618,7 +2680,7 @@ static struct thermal_zone_device *macsmc_fan_register(struct macsmc_hwmon *hwmo
 
 	tz = thermal_zone_device_register_with_trips("macsmc_fans", trips,
 						     ARRAY_SIZE(trips), hwmon,
-						     &macsmc_fan_zone_ops, &params, 0, 1000);
+						     &macsmc_fan_zone_ops, &params, 0, 3000);
 	if (IS_ERR(tz))
 		return tz;
 	ret = devm_add_action_or_reset(hwmon->dev, macsmc_hwmon_die_unregister, tz);
@@ -3469,6 +3531,7 @@ static int macsmc_hwmon_resume(struct device *dev)
 
 	guard(mutex)(&hwmon->fan.lock);
 	hwmon->fan.stopped = false;
+	hwmon->fan.temp_valid = false;
 	return 0;
 }
 

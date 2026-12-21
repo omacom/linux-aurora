@@ -2293,14 +2293,29 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	tz = macsmc_fan_register(&t->hwmon);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, tz);
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	/* Initial cool baseline at 50 C, then a single 80 C spike stays at 0. */
+	t->temp[0] = t->temp[1] = 0x42480000; /* 50 C */
+	fan_test_sample(test, tz, 0, 0x42480000, 0);
+	fan_test_sample(test, tz, 0, FAN_TEST_T80, 0);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	/* Sustained 65 C from cool baseline settles past the first trip. */
+	t->hwmon.fan.temp_valid = false;
 	fan_test_sample(test, tz, 0, 0x42820000, 1); /* 65 C */
 	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F1350);
 	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F2500);
 	writes = t->target_writes;
 	fan_test_sample(test, tz, 0, FAN_TEST_T60, 1);
 	KUNIT_EXPECT_EQ(test, t->target_writes, writes);
-	fan_test_sample(test, tz, 1, FAN_TEST_T80, 6);
+	/* Sustained 80 C ramps smoothly and converges to state 6. */
+	for (int step = 0; step < 12; step++) {
+		t->temp[1] = FAN_TEST_T80;
+		t->hwmon.die_cache_valid = false;
+		thermal_zone_device_update(tz, THERMAL_EVENT_UNSPECIFIED);
+		fan_test_watch(t);
+	}
+	KUNIT_EXPECT_EQ(test, t->hwmon.fan.cooling_state, 6);
 	KUNIT_EXPECT_GT(test, t->target[1], FAN_TEST_F3000);
+	/* >= 95 C bypasses rise smoothing and jumps straight to full speed. */
 	fan_test_sample(test, tz, 1, FAN_TEST_T95, 10);
 	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
 	KUNIT_EXPECT_EQ(test, t->target[1], FAN_TEST_F5777);
@@ -2385,6 +2400,70 @@ static void macsmc_fan_test_cooling_guard_pm(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
 	macsmc_hwmon_fans_teardown(&t->hwmon);
 	fan_test_released(test, t);
+}
+
+/*
+ * Binned SKUs can carry fused-off guard sensors that never return a valid
+ * reading: skip them while other guard sensors work, but fail closed once a
+ * working guard sensor breaks.
+ */
+static void macsmc_fan_test_guard_skips_never_valid(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct thermal_cooling_device cdev = { .devdata = &t->hwmon };
+
+	fan_test_cooling_init(test, t);
+	t->fail_read_key = SMC_KEY(TCMb);
+	t->temp[1] = FAN_TEST_T60;
+
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 4), 0);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].kernel);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F1350);
+
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(t->hwmon.dev, 500, 0), 0);
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+
+	/* Once the working guard sensor fails, the guard must fail closed. */
+	t->temp_fails = true;
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	/* Recovery once the working sensor returns cool below release threshold. */
+	t->temp_fails = false;
+	fan_test_watch(t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(t->hwmon.dev, 0, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 0), 0);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
+/* Kernel takeover must never slow a fan below the SMC auto target/speed. */
+static void macsmc_fan_test_cooling_smc_floor(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct thermal_cooling_device cdev = { .devdata = &t->hwmon };
+
+	fan_test_cooling_init(test, t);
+	t->target[0] = FAN_TEST_F3000;
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 1), 0);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
+	KUNIT_EXPECT_LT(test, t->target[1], FAN_TEST_F2500);
+
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 10), 0);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 0), 0);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->fans[0].smc_floor, 0);
 }
 #endif
 
@@ -2988,6 +3067,8 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),
 	KUNIT_CASE(macsmc_fan_test_cooling_guard_pm),
+	KUNIT_CASE(macsmc_fan_test_guard_skips_never_valid),
+	KUNIT_CASE(macsmc_fan_test_cooling_smc_floor),
 #endif
 	KUNIT_CASE(macsmc_fan_test_restore_cancels_watch),
 	KUNIT_CASE(macsmc_fan_test_params_clamped),
