@@ -8,7 +8,7 @@
  * the same 13 smc-pmu event_name-bitN entries (identical bit numbers and string
  * lengths), the same two cd3217 port controllers (hpm0, hpm1), and the same
  * 24e400000.mtp block. Board-specific deep-sleep readiness (apple,sleep-tested)
- * remains per-board in the *-fw27.dts files.
+ * remains per-board (t8112-j413.dts for J413, *-fw27.dts for J415 and J493).
  */
 
 /* The SMC's wake reasons (ADT smc-pmu, event_name-bitN) */
