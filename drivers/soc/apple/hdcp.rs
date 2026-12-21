@@ -1008,12 +1008,25 @@ impl Transport for Mailbox<'_> {
 
     fn on_quarantine(&self, slot: u8, command: Command) {
         self.0.hdcp_quarantined.store(true, Release);
+        diag::hdcp(diag::Hdcp::Quarantined);
         dev_err_ratelimited!(
             self.0.dev,
             "hdcp: no reply to command {:#04x} on channel {}; endpoint quarantined until reset\n",
             spec_of(command).id,
             slot
         );
+    }
+}
+
+/// Maps endpoint offer and quarantine state to the `diag/hdcp` state.
+/// Quarantine wins over a later discovery refresh.
+pub(crate) fn hdcp_diag_state(offered: bool, quarantined: bool) -> diag::Hdcp {
+    if quarantined {
+        diag::Hdcp::Quarantined
+    } else if offered {
+        diag::Hdcp::Ready
+    } else {
+        diag::Hdcp::Absent
     }
 }
 
@@ -1034,6 +1047,21 @@ impl SepData {
         self.endpoint_present(EP_HDCP)
             && self.hdcp_named.load(Relaxed)
             && ool_sizes(self.hdcp_layout.load(Relaxed)).is_some()
+    }
+
+    /// Reports the endpoint once bring-up has ended. Sends nothing; buffers
+    /// register lazily on the first display session.
+    pub(crate) fn hdcp_attach(&self) {
+        let offered = self.hdcp_offered();
+        let quarantined = self.hdcp_quarantined.load(Acquire);
+        if !quarantined && !offered && self.endpoint_present(EP_HDCP) {
+            dev_dbg!(
+                self.dev,
+                "hdcp: the endpoint advertises layout {:#010x}; left alone\n",
+                self.hdcp_layout.load(Relaxed)
+            );
+        }
+        diag::hdcp(hdcp_diag_state(offered, quarantined));
     }
 
     fn hdcp_ready_state(&self) -> Result {
@@ -1991,5 +2019,13 @@ mod tests {
                 assert!(a.id != b.id && a.command != b.command);
             }
         }
+    }
+
+    #[test]
+    fn diag_state_reports_offer_and_quarantine() {
+        assert_eq!(hdcp_diag_state(false, false), diag::Hdcp::Absent);
+        assert_eq!(hdcp_diag_state(true, false), diag::Hdcp::Ready);
+        assert_eq!(hdcp_diag_state(false, true), diag::Hdcp::Quarantined);
+        assert_eq!(hdcp_diag_state(true, true), diag::Hdcp::Quarantined);
     }
 }

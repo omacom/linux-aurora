@@ -8,6 +8,9 @@
 #include <linux/mm_granule.h>
 
 struct mm_subpage_owner;
+#ifdef CONFIG_MM_SUBPAGE_PMD
+void mm_subpage_deposit(struct mm_subpage_owner *first, pgtable_t table);
+#endif
 struct rmap_walk_control;
 struct anon_vma;
 

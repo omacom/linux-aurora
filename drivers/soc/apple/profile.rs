@@ -485,6 +485,22 @@ pub(crate) const T6030: PlatformProfile = PlatformProfile {
     ..T8122
 };
 
+/// MacBook Pro 14" and 16" M3 Max (J514c, J516c on T6031; J514m, J516m on
+/// T6034). The M3 Max ADT records a pre-booted SEP (`iop-sep,ascwrap-v6`)
+/// behind a DART at `0x388ac0000` with the BIT(40) alias (`0x10000004000`,
+/// `0x3ff00000`) and the R3 Mesa sensor (`sensor-id` 0x3352) on spi2 at
+/// `0x391108000`, 8 MHz, chip select 0, powered by NUB GPIO 53 with
+/// data-ready on AP GPIO 34. T6034 includes `t6031.dtsi` and shares the
+/// same SEP, DART, SPI2 bus and sensor wiring.
+pub(crate) const T6031: PlatformProfile = PlatformProfile {
+    name: "T6031",
+    sensor: SensorProfile {
+        controller_base: 0x3_9110_8000,
+        ..T8122.sensor
+    },
+    ..T8122
+};
+
 /// MacBook Pro 16" M4 Pro (J616s). The J616s ADT (26.6.2, 25G83) records a
 /// pre-booted SEP (`sepfw-load-at-boot`), an `iop-sep,ascwrap-v6` SEP whose
 /// DART aperture starts at the BIT(40) alias (`vm-base` 0x10000004000), and
@@ -822,6 +838,9 @@ fn select(
     if has(b"apple,t6030") {
         return Ok(&T6030);
     }
+    if has(b"apple,t6031") || has(b"apple,t6034") {
+        return Ok(&T6031);
+    }
     if has(b"apple,t6040") {
         return Ok(&T6040);
     }
@@ -976,6 +995,12 @@ mod tests {
         assert_eq!(picked(&[b"apple,j514s", b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,j516s", b"apple,t6030"]), Some(T6030.name));
         assert_eq!(picked(&[b"apple,t6030"]), Some(T6030.name));
+        assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,j516c", b"apple,t6031"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,t6031"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,j514m", b"apple,t6034"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,j516m", b"apple,t6034"]), Some(T6031.name));
+        assert_eq!(picked(&[b"apple,t6034"]), Some(T6031.name));
         assert_eq!(picked(&[b"apple,j616s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j614s", b"apple,t6040"]), Some(T6040.name));
         assert_eq!(picked(&[b"apple,j773s", b"apple,t6040"]), Some(T6040.name));
@@ -1004,7 +1029,7 @@ mod tests {
     #[test]
     fn unprofiled_socs_are_refused() {
         assert_eq!(picked(&[b"apple,j375d", b"apple,t6002"]), None);
-        assert_eq!(picked(&[b"apple,j514c", b"apple,t6031"]), None);
+        assert_eq!(picked(&[b"apple,j575d", b"apple,t6032"]), None);
         assert_eq!(picked(&[]), None);
     }
 
@@ -1016,7 +1041,7 @@ mod tests {
     /// profile naming one of the known Mesa revisions.
     #[test]
     fn every_touch_id_mac_gets_a_sensor_the_shared_path_decodes() {
-        let macs: [&[&[u8]]; 27] = [
+        let macs: [&[&[u8]]; 31] = [
             &[b"apple,j313", b"apple,t8103"],
             &[b"apple,j316s", b"apple,t6000"],
             &[b"apple,j316c", b"apple,t6001"],
@@ -1027,6 +1052,10 @@ mod tests {
             &[b"apple,j613", b"apple,t8122"],
             &[b"apple,j615", b"apple,t8122"],
             &[b"apple,j514s", b"apple,t6030"],
+            &[b"apple,j514c", b"apple,t6031"],
+            &[b"apple,j516c", b"apple,t6031"],
+            &[b"apple,j514m", b"apple,t6034"],
+            &[b"apple,j516m", b"apple,t6034"],
             &[b"apple,j614s", b"apple,t6040"],
             &[b"apple,j616s", b"apple,t6040"],
             &[b"apple,j616c", b"apple,t6041"],

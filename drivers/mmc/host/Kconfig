@@ -107,6 +107,18 @@ config MMC_SDHCI_UHS2
 
 	  If you have a controller with this feature, say Y or M here.
 
+config MMC_SDHCI_UHS2_KUNIT_TEST
+	bool "KUnit tests for SDHCI UHS-II resume" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && MMC_SDHCI_UHS2 && PM_SLEEP
+	depends on MMC_SDHCI_IO_ACCESSORS
+	select IRQ_SIM
+	default KUNIT_ALL_TESTS
+	help
+	  Test interrupt handling and card detection after system sleep on
+	  UHS-II hosts such as the GL9755. A simulated IRQ and register
+	  callbacks replace the controller and card. Check data error recovery
+	  for UHS-II media and the fallback path for legacy SD cards.
+
 config MMC_SDHCI_PCI_GLI_PWRSEQ_KUNIT_TEST
 	tristate "KUnit tests for GL9755 board power sequencing" if !KUNIT_ALL_TESTS
 	depends on KUNIT

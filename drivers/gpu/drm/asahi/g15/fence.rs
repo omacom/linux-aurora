@@ -40,11 +40,91 @@ impl FenceOps for JobFenceOps {
     }
 }
 
-/// An accepted fence of a timeline that has not signalled yet.
-struct Pending {
-    fence: UserFence<JobFenceOps>,
+/// An accepted fence of a timeline.
+struct Entry {
+    /// The fence, until it signals.
+    fence: Option<UserFence<JobFenceOps>>,
     /// The result, once the job completed.
     result: Option<Result>,
+}
+
+/// The accepted fences of a timeline, oldest first, by consecutive ticket.
+struct Pending {
+    /// Entries from ticket `first` on; the `head` oldest have signalled.
+    entries: KVec<Entry>,
+    head: usize,
+    first: u64,
+}
+
+impl Pending {
+    /// Drops the signalled prefix so its slots can be reused without growing the buffer.
+    fn compact(&mut self) {
+        if self.head > 0 {
+            self.first += self.head as u64;
+            drop(self.entries.drain(..self.head));
+            self.head = 0;
+        }
+    }
+
+    /// Reserves room for one more entry, reclaiming a signalled prefix if growth fails.
+    fn reserve_one(&mut self) -> Result {
+        if self.entries.reserve(1, GFP_KERNEL).is_err() {
+            if self.head == 0 {
+                return Err(ENOMEM);
+            }
+            self.compact();
+            self.entries.reserve(1, GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+
+    /// Appends the newest fence within the reserved capacity and returns its ticket.
+    fn push(&mut self, fence: UserFence<JobFenceOps>) -> Result<u64> {
+        let ticket = self.first + self.entries.len() as u64;
+        self.entries
+            .push_within_capacity(Entry {
+                fence: Some(fence),
+                result: None,
+            })
+            .map_err(|_| ENOMEM)?;
+        Ok(ticket)
+    }
+
+    /// Records the first result of `ticket` and signals every completed fence at the head, in
+    /// order. Signalled entries are dropped once they are at least half of the vector, so a
+    /// drain of D fences moves fewer than D entries in total.
+    fn complete(&mut self, ticket: u64, result: Result) {
+        let Some(index) = ticket
+            .checked_sub(self.first)
+            .and_then(|index| usize::try_from(index).ok())
+            .filter(|&index| index >= self.head)
+        else {
+            // Already signalled.
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if entry.result.is_some() {
+            return;
+        }
+        entry.result = Some(result);
+        for entry in &mut self.entries[self.head..] {
+            let Some(result) = entry.result else {
+                break;
+            };
+            if let Some(fence) = entry.fence.take() {
+                if let Err(error) = result {
+                    fence.set_error(error);
+                }
+                fence.signal();
+            }
+            self.head += 1;
+        }
+        if self.head * 2 >= self.entries.len() {
+            self.compact();
+        }
+    }
 }
 
 /// The fence timeline of one logical queue.
@@ -56,7 +136,7 @@ pub(crate) struct Timeline {
     errors: FenceContexts,
     /// Accepted fences that have not signalled, oldest first.
     #[pin]
-    pending: Mutex<KVec<Pending>>,
+    pending: Mutex<Pending>,
     /// Pre-signalled ENOMEM fence for a refused submission when no error fence can be allocated.
     allocation_failure: Fence,
 }
@@ -69,7 +149,14 @@ impl Timeline {
             try_pin_init!(Self {
                 jobs: FenceContexts::new(1, c_str!("aurora_g15_queue"), TIMELINE_KEY)?,
                 errors,
-                pending <- new_mutex!(KVec::new(), "g15::Timeline::pending"),
+                pending <- new_mutex!(
+                    Pending {
+                        entries: KVec::new(),
+                        head: 0,
+                        first: 0,
+                    },
+                    "g15::Timeline::pending"
+                ),
                 allocation_failure,
             }),
             GFP_KERNEL,
@@ -80,46 +167,19 @@ impl Timeline {
     /// caller holds the queue (SUBMIT is serialized per queue).
     pub(crate) fn next(self: &Arc<Self>) -> Result<JobFence> {
         let mut pending = self.pending.lock();
-        pending.reserve(1, GFP_KERNEL)?;
+        pending.reserve_one()?;
         let fence: UserFence<JobFenceOps> = self.jobs.new_fence(0, JobFenceOps)?.into();
-        pending
-            .push_within_capacity(Pending {
-                fence: fence.clone(),
-                result: None,
-            })
-            .map_err(|_| ENOMEM)?;
+        let ticket = pending.push(fence.clone())?;
         Ok(JobFence {
             fence,
+            ticket,
             timeline: self.clone(),
         })
     }
 
-    /// Records the result of `fence` and signals every completed fence at the head, in order.
-    fn complete(&self, fence: &UserFence<JobFenceOps>, result: Result) {
-        let mut pending = self.pending.lock();
-        let Some(entry) = pending
-            .iter_mut()
-            .find(|entry| entry.fence.raw() == fence.raw())
-        else {
-            // Already signalled.
-            return;
-        };
-        if entry.result.is_some() {
-            return;
-        }
-        entry.result = Some(result);
-        let mut signalled = 0;
-        for entry in pending.iter() {
-            let Some(result) = entry.result else {
-                break;
-            };
-            if let Err(error) = result {
-                entry.fence.set_error(error);
-            }
-            entry.fence.signal();
-            signalled += 1;
-        }
-        drop(pending.drain(..signalled));
+    /// Records the result of `ticket` and signals every completed fence at the head, in order.
+    fn complete(&self, ticket: u64, result: Result) {
+        self.pending.lock().complete(ticket, result);
     }
 
     /// A signalled fence carrying `error`, for the output syncs of a refused submission.
@@ -140,6 +200,8 @@ fn error_fence(contexts: &FenceContexts, error: Error) -> Result<Fence> {
 /// The hardware fence of one job.
 pub(crate) struct JobFence {
     fence: UserFence<JobFenceOps>,
+    /// The position of the fence on its timeline.
+    ticket: u64,
     timeline: Arc<Timeline>,
 }
 
@@ -147,7 +209,7 @@ impl JobFence {
     /// Signals the fence, with an error on failure, after every earlier fence of the queue. Only
     /// the first call has an effect.
     pub(crate) fn signal(&self, result: Result) {
-        self.timeline.complete(&self.fence, result);
+        self.timeline.complete(self.ticket, result);
     }
 
     /// A reference to the fence.
@@ -160,7 +222,7 @@ impl Drop for JobFence {
     fn drop(&mut self) {
         // Every fence of a timeline must complete, or no later fence of the queue would signal.
         // A no-op for a completed fence (a job that was never accepted, or a bug, is cancelled).
-        self.timeline.complete(&self.fence, Err(ECANCELED));
+        self.timeline.complete(self.ticket, Err(ECANCELED));
     }
 }
 

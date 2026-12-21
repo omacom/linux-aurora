@@ -3467,7 +3467,8 @@ static unsigned long get_pte_pfn(pte_t pte, struct vm_area_struct *vma, unsigned
 static unsigned long get_pmd_pfn(pmd_t pmd, struct vm_area_struct *vma, unsigned long addr,
 				 struct pglist_data *pgdat)
 {
-	unsigned long pfn = pmd_pfn(pmd);
+	unsigned long pfn = subpage_pmd_mm(vma->vm_mm) ?
+			    page_to_pfn(pmd_page(pmd)) : pmd_pfn(pmd);
 
 	VM_WARN_ON_ONCE(addr < vma->vm_start || addr >= vma->vm_end);
 

@@ -40,7 +40,7 @@ def admission_tests(root, source):
     macro_rules! resource_exhausted { ($s:literal)=>{ENOSPC}; }
     type KVec<T> = Vec<T>; struct InFlight;
     mod cfg {\n'''+constants+'}\n'+limits+'\n'
-    methods=['const fn new','fn owns_live','fn has_live_owner','fn live_owners','fn live_siblings','fn reclaimable_siblings_in','fn reclaimable_siblings(','fn promotes_reclaimable_sibling','fn can_lease_slot','fn exhausted','fn owner_quarantine','fn refusal','fn advance','fn set_owner','fn take_idle','fn acquire(','fn acquire_for','fn unavailable_released','fn total_pair_demand','fn pair_demand','fn usable','fn claim_sibling','fn can_reassign_unused_spare','fn reassign_unused_spare','fn release_unused_sibling','fn reclaim_sibling','fn warmable_sibling','fn borrow_warm_sibling','fn cancel_empty_slot','fn release(']
+    methods=['const fn new','fn owns_live','fn has_live_owner','fn live_owners','fn live_siblings','fn reclaimable_siblings_in','fn reclaimable_siblings(','fn promotes_reclaimable_sibling','fn can_lease_slot','fn exhausted','fn owner_quarantine','fn refusal','fn advance','fn set_owner','fn take_idle','fn acquire(','fn acquire_for(','fn acquire_for_burst(','fn unavailable_released','fn total_pair_demand','fn pair_demand','fn usable','fn claim_sibling','fn can_reassign_unused_spare','fn reassign_unused_spare','fn release_unused_sibling','fn reclaim_sibling','fn warmable_sibling','fn borrow_warm_sibling','fn cancel_empty_slot','fn release(']
     code=header+item('struct State')+'\nimpl State {\n'+re.search(r'    const MASK: u64 = .*;',s).group(0)+'\n'+'\n'.join(item(n) for n in methods)+'\n}\n'+'''
     // A queue holds g17::pairs::per_owner() pairs (Backend::pairs): one, or
     // RENDER_PAIRS_MAX on G17D. Both admissions run.
@@ -328,14 +328,16 @@ def watchdog_publication_guard_tests(source):
 
 def shared_alias_tests(root, source):
     s=(source/'g17/object.rs').read_text()
-    at=s.index('    pub(crate) fn lower_with_aliases(');begin=s.index('{',at);end=begin+1;depth=1
-    while depth:
-        depth+=(s[end]=='{')-(s[end]=='}');end+=1
-    method=s[at:end]
+    def lift(signature):
+        at=s.index(signature);begin=s.index('{',at);end=begin+1;depth=1
+        while depth:
+            depth+=(s[end]=='{')-(s[end]=='}');end+=1
+        return s[at:end]
+    method=lift('    fn lower_hole(')+'\n'+lift('    pub(crate) fn lower_with_aliases(')
     fixture=root/'shared-alias-controls.rs'
     fixture.write_text('''#![allow(dead_code)]
 use std::{cell::RefCell,rc::Rc,ops::Range};
-type Result<T> = std::result::Result<T,i32>;type Error=i32;
+type Result<T=()> = std::result::Result<T,i32>;type Error=i32;
 const EINVAL:i32=-22;const EOVERFLOW:i32=-75;const ENOSPC:i32=-28;const EIO:i32=-5;
 mod g17 {pub mod capacity {pub enum Site {LowerVa, AliasVa} pub fn refused(_: Site)->i32 {-28}}}
 mod hw {pub mod t8140 {pub mod dynamic {pub const LOWER:std::ops::Range<u64>=0..256;}}}
@@ -344,6 +346,12 @@ mod mmu {pub const UAT_PGSZ:usize=16;pub type Prot=u8;pub type Vm=super::Vm;pub 
 #[derive(Clone)] struct Region {vm:usize,start:u64,size:u64,object:u64}
 #[derive(Default)] struct State {regions:Vec<Region>,allocations:u64,attempts:usize,fault:Option<usize>}
 struct Vm {id:usize,state:Rc<RefCell<State>>}
+impl Vm {fn has_hole(&self,size:u64,align:u64,range:Range<u64>)->bool {
+ let mut used:Vec<_>=self.state.borrow().regions.iter().filter(|r|r.vm==self.id).cloned().collect();used.sort_by_key(|r|r.start);
+ let mut cursor=range.start;
+ for r in used {if r.start>cursor&&cursor.div_ceil(align)*align+size<=r.start.min(range.end) {return true} cursor=cursor.max(r.start+r.size);}
+ cursor<range.end&&cursor.div_ceil(align)*align+size<=range.end
+}}
 struct Uat {lower:Vm}
 impl Uat {fn kernel_lower_vm(&self)->&Vm {&self.lower} fn kernel_lower_dynamic_range(&self)->Range<u64> {hw::t8140::dynamic::LOWER}}
 struct Device {state:Rc<RefCell<State>>}
@@ -415,7 +423,7 @@ fn case(obstacles:&[(usize,u64,u64)],fault:Option<usize>,size:usize,expected:std
   _=>panic!("unexpected common-address placement result"),
  }
  assert_eq!(state.borrow().regions.len(),obstacles.len(),"failed attempts leak no reservations or aliases");
- assert_eq!(state.borrow().allocations,if size==0||size%16!=0 {0}else{1},"all retries reuse one backing");
+ assert_eq!(state.borrow().allocations,if size==0||size%16!=0||attempts==0 {0}else{1},"all retries reuse one backing; a full canonical window allocates none");
  assert_eq!(state.borrow().attempts,attempts);
 }
 fn exhaustive_common_holes() {
@@ -441,7 +449,9 @@ fn exhaustive_common_holes() {
    },
    Err(error)=>{assert_eq!(error,ENOSPC);assert!(!available,"allocator skipped a common hole");},
   }
-  assert_eq!(state.borrow().allocations,1);assert_eq!(state.borrow().regions.len(),original);
+  let canonical_hole=(0..4).any(|page|canonical&(7<<page)==0);
+  assert_eq!(state.borrow().allocations,canonical_hole as u64,"backing only when the canonical window has a hole");
+  assert_eq!(state.borrow().regions.len(),original);
  }}}
  println!("shared aliases: all262144 three-VM occupancy combinations match the independent common-hole oracle");
 }
@@ -456,7 +466,8 @@ fn main() {
  case(&[],Some(1),64,Err(EIO),1);
  case(&[],Some(2),64,Err(EIO),1);
  case(&[],Some(0),64,Err(EIO),1);
- case(&[],None,256,Err(ENOSPC),1);
+ case(&[],None,256,Err(ENOSPC),0);
+ case(&[(0,0,208)],None,64,Err(ENOSPC),0);
  case(&[],None,0,Err(EINVAL),0);
  case(&[],None,15,Err(EINVAL),0);
  // Lowest-first places in the early canonical hole without colliding with a late client obstacle,
@@ -465,7 +476,7 @@ fn main() {
  case(&[(0,128,16),(2,0,128)],None,64,Ok(144),2);
  case(&[(1,0,256)],None,64,Err(ENOSPC),1);
  case(&[(0,128,128),(2,0,128)],None,64,Err(ENOSPC),2);
- println!("shared aliases: 17 lowest-first, collision, rollback, lifetime, backing-reuse, guard and error controls pass");
+ println!("shared aliases: 18 lowest-first, collision, rollback, lifetime, backing-reuse, guard and error controls pass");
  exhaustive_common_holes();
 }
 ''')

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Generate the GPU InitData interface tables from drivers/gpu/drm/asahi/gpu-fw-facts.json.
 
-Each fact entry (firmware build, GPU) gives the 24-entry InitData allocation
+Each fact entry (firmware build, GPU) gives the InitData allocation
 size table (indexed like the driver's ALLOC_* constants), the root version
 word and the main secondary kind. A GPU whose InitData the kext builds from
 fixed structures rather than an allocation table (`"model": "struct"`, the M3
@@ -61,6 +61,7 @@ BINDINGS = [
     # M3 (G15, struct model): the root version word of the 27.2 InitData layouts.
     ('g16/fw/initdata.rs', 'G15G_26B123', 'layout-version', '26B123', 'G15G', 'word'),
     ('g16/fw/initdata.rs', 'G15S_26B123', 'layout-version', '26B123', 'G15S', 'word'),
+    ('g16/fw/initdata.rs', 'G15C_26B123', 'layout-version', '26B123', 'G15C', 'word'),
     # M4 (G16G, T8132, struct model): the root version word of the 27.2 InitData layout.
     ('g16/fw/initdata.rs', 'V26B123', 'layout-version', '26B123', 'G16G', 'word'),
     # 26.6 (25G76; 25G83 is the same interface): the T8132 layout J713 ran on 26.6.2.
@@ -93,7 +94,6 @@ BINDINGS = [
 # Known, deliberate differences between a GPU's facts and the table the driver gives it.
 NOTES = {
     ('26B123', 'G17G'): 'runs the common 26B123 table (G18G); its own POLICY is smaller (driver over-allocates)',
-    ('26B123', 'G15C'): 'T6031/T6034 27.2 start not written yet (g16 t6031 LAYOUT has no InitData)',
     ('25G76', 'G17X'): 'no 26.x M5 path: T6050 shipped with 27.0',
     ('26A428', 'G16X'): 'the M4 Pro/Max paths are 26.6 (25G83) and 27.2 (26B123); no 27.0 path',
     ('26A428', 'G17G'): 'the J813 paths are 26.6 (25G76) and 27.2 (26B123, common table); no 27.0 path',
@@ -101,21 +101,28 @@ NOTES = {
 }
 
 
-# Deliberate over-allocations: (build, GPU, allocation index name) where a bound
-# table may give more than the fact (never less), and why. Every other entry of
-# the table must equal the fact.
-ALLOWANCES = {
-    ('26B123', 'G17P', 'POLICY'): 'the G17P build sizes its policy at 0x71c8; the driver allocates the '
-                                  'common table\'s 0x7860, the extent it encodes',
-}
+# The driver's shared graph encodes the entire common policy. Its extent
+# comes from the common layout in the same build, even for a shorter image.
+# (build, GPU) -> GPU supplying the common layout
+SHARED_POLICY = {('26B123', 'G17P'): 'G18G'}
 
 
-def allowed(index, build, gpu, have, want):
-    """Whether a table that differs from the facts differs only by allowed over-allocations."""
-    if not isinstance(want, list) or len(have) != len(want):
-        return False
-    return all(h == w or ((build, gpu, index[i]) in ALLOWANCES and h > w)
-               for i, (h, w) in enumerate(zip(have, want)))
+def driver_sizes(index, build, chips, gpu):
+    """Resolve the driver's allocation table without changing the image facts."""
+    sizes = chips[gpu]['sizes']
+    common = SHARED_POLICY.get((build, gpu))
+    if common is None:
+        return sizes
+    slot = index.index('POLICY')
+    shared = chips.get(common, {}).get('sizes')
+    if not sizes or not shared or slot >= min(len(sizes), len(shared)):
+        raise ValueError(f'{build} {gpu}: missing POLICY size for {gpu} or {common}')
+    if sizes[slot] > shared[slot]:
+        raise ValueError(f'{build} {gpu}: POLICY exceeds the shared {common} layout')
+    result = sizes.copy()
+    result[slot] = shared[slot]
+    return result
+
 
 def num(v):
     return int(v.replace('_', ''), 16) if isinstance(v, str) else v
@@ -147,14 +154,15 @@ def load(path):
     return index, builds, aliases
 
 
-def emit(builds):
+def emit(index, builds):
     out = []
     for build, chips in builds.items():
         for gpu, e in sorted(chips.items()):
             p = f'FWABI_{gpu}_{build}'
-            if e['sizes'] is not None:
-                body = ', '.join(f'{s:#06x}' for s in e['sizes'])
-                out.append(f"pub(crate) const {p}_ALLOCATION_SIZES: [usize; {len(e['sizes'])}] = [{body}];")
+            sizes = driver_sizes(index, build, chips, gpu)
+            if sizes is not None:
+                body = ', '.join(f'{s:#06x}' for s in sizes)
+                out.append(f"pub(crate) const {p}_ALLOCATION_SIZES: [usize; {len(sizes)}] = [{body}];")
             out.append(f"pub(crate) const {p}_VERSION_WORD: u64 = {e['word']:#018x};")
             if e['kind'] is not None:
                 out.append(f"pub(crate) const {p}_MAIN_SECONDARY_KIND: u32 = {e['kind']:#x};")
@@ -195,13 +203,23 @@ def check(index, builds, root):
         if have is None:
             errors.append(f'{path}: {name} not found')
             continue
-        e = builds[build][gpu]
+        e = builds.get(build, {}).get(gpu)
+        if e is None:
+            errors.append(f'{path}: {name}: missing facts for {build} {gpu}')
+            continue
         if fact != 'word' and e['sizes'] is None:
             errors.append(f'{path}: {name}: {build} {gpu} is a struct-model GPU, it has no {fact} fact')
             continue
-        want = e['sizes'][index.index(fact)] if fact in index else e[fact]
+        if fact == 'sizes':
+            try:
+                want = driver_sizes(index, build, builds[build], gpu)
+            except ValueError as err:
+                errors.append(f'{path}: {name}: {err}')
+                continue
+        else:
+            want = e['sizes'][index.index(fact)] if fact in index else e[fact]
         used.add((build, gpu))
-        if have != want and not allowed(index, build, gpu, have, want):
+        if have != want:
             show = (lambda v: [hex(x) for x in v]) if isinstance(want, list) else hex
             errors.append(f'{path}: {name} = {show(have)} != facts {build} {gpu} {fact} {show(want)}')
     return errors, used
@@ -215,7 +233,10 @@ def main():
     a = ap.parse_args()
     index, builds, aliases = load(a.facts)
     if not a.check:
-        sys.stdout.write(emit(builds))
+        try:
+            sys.stdout.write(emit(index, builds))
+        except ValueError as err:
+            ap.error(str(err))
         return 0
     errors, used = check(index, builds, Path(a.check))
     for e in errors:
@@ -227,8 +248,9 @@ def main():
             for gpu in sorted(chips):
                 state = 'checked' if (build, gpu) in used else 'NOT IN DRIVER'
                 note = NOTES.get((build, gpu))
-                over = [f'{n} {why}' for (b, g, n), why in ALLOWANCES.items() if (b, g) == (build, gpu)]
-                note = '; '.join(filter(None, [note] + [f'allowed over-allocation: {o}' for o in over])) or None
+                common = SHARED_POLICY.get((build, gpu))
+                if common:
+                    note = f'uses the shared {common} POLICY extent'
                 print(f'{build} {gpu}: {state}' + (f' ({note})' if note else ''))
     print(f'{len(BINDINGS) - len(errors)}/{len(BINDINGS)} bindings equal the facts')
     return 1 if errors else 0

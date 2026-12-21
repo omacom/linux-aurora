@@ -29,8 +29,8 @@
  * the DART and OE fabric tunables are not carried here. aura fills
  * apple,tunable-{rc,fabric,debug} through the usb4-N-pcie alias, the root
  * port's apple,tunable, and apple,tunable-pcie-adapter through
- * usb4-N-pcie-adapter. The board enables the routers
- * (t6032-usb4-routers.dtsi); the tunnels stay disabled, owned by their router.
+ * usb4-N-pcie-adapter. Each router populates its tunnel children once the
+ * port is ready, with the DART first.
  */
 
 / {
@@ -56,7 +56,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_0_pcie_dart: ultra_dart_apciec00: iommu@721008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -126,6 +125,17 @@
 						<0 0 0 4 &usb4_0_pcie_port 0 0 0 3>;
 			};
 		};
+
+		ultra_apciec0_piodma: dma@722000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x7 0x22000000 0x0 0x4000>,
+			      <0x7 0x22004000 0x0 0x4000>,
+			      <0x7 0x22008000 0x0 0x4000>,
+			      <0x7 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec00 15>;
+		};
 	};
 
 	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
@@ -135,7 +145,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_1_pcie_dart: ultra_dart_apciec10: iommu@b21008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -205,6 +214,17 @@
 						<0 0 0 4 &usb4_1_pcie_port 0 0 0 3>;
 			};
 		};
+
+		ultra_apciec1_piodma: dma@b22000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xb 0x22000000 0x0 0x4000>,
+			      <0xb 0x22004000 0x0 0x4000>,
+			      <0xb 0x22008000 0x0 0x4000>,
+			      <0xb 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec10 15>;
+		};
 	};
 
 	usb4_2_pcie_tunnel: usb4-pcie-tunnel-2 {
@@ -214,7 +234,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_2_pcie_dart: ultra_dart_apciec20: iommu@f21008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -284,6 +303,17 @@
 						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
 			};
 		};
+
+		ultra_apciec2_piodma: dma@f22000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xf 0x22000000 0x0 0x4000>,
+			      <0xf 0x22004000 0x0 0x4000>,
+			      <0xf 0x22008000 0x0 0x4000>,
+			      <0xf 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec20 15>;
+		};
 	};
 
 	usb4_3_pcie_tunnel: usb4-pcie-tunnel-3 {
@@ -293,7 +323,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_3_pcie_dart: ultra_dart_apciec30: iommu@1321008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -363,6 +392,17 @@
 						<0 0 0 4 &usb4_3_pcie_port 0 0 0 3>;
 			};
 		};
+
+		ultra_apciec3_piodma: dma@1322000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x13 0x22000000 0x0 0x4000>,
+			      <0x13 0x22004000 0x0 0x4000>,
+			      <0x13 0x22008000 0x0 0x4000>,
+			      <0x13 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1433 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec30 15>;
+		};
 	};
 
 	usb4_0_pcie_tunnel_die1: usb4-pcie-tunnel-4 {
@@ -372,7 +412,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_0_pcie_dart_die1: ultra_dart_apciec40: iommu@2721008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -442,6 +481,17 @@
 						<0 0 0 4 &usb4_0_pcie_port_die1 0 0 0 3>;
 			};
 		};
+
+		ultra_apciec4_piodma: dma@2722000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x27 0x22000000 0x0 0x4000>,
+			      <0x27 0x22004000 0x0 0x4000>,
+			      <0x27 0x22008000 0x0 0x4000>,
+			      <0x27 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1 1349 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec40 15>;
+		};
 	};
 
 	usb4_1_pcie_tunnel_die1: usb4-pcie-tunnel-5 {
@@ -451,7 +501,6 @@
 		nonposted-mmio;
 		/* Preserve the SoC DMA window after moving the virtual container. */
 		dma-ranges = <0 0 0 0 0xffffffff 0xffffc000>;
-		status = "disabled";
 
 		usb4_1_pcie_dart_die1: ultra_dart_apciec50: iommu@2b21008000 {
 			compatible = "apple,t6031-dart", "apple,t8110-dart";
@@ -520,6 +569,17 @@
 						<0 0 0 3 &usb4_1_pcie_port_die1 0 0 0 2>,
 						<0 0 0 4 &usb4_1_pcie_port_die1 0 0 0 3>;
 			};
+		};
+
+		ultra_apciec5_piodma: dma@2b22000000 {
+			compatible = "apple,t6032-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x2b 0x22000000 0x0 0x4000>,
+			      <0x2b 0x22004000 0x0 0x4000>,
+			      <0x2b 0x22008000 0x0 0x4000>,
+			      <0x2b 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1 1377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&ultra_dart_apciec50 15>;
 		};
 	};
 };

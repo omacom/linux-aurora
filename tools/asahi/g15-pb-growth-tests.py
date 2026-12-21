@@ -2121,7 +2121,7 @@ def main():
                 item(pgtable, '    pub(crate) const fn from_pte(pte: u64) -> Self {') + '\n' +
                 item(pgtable, '    pub(crate) const fn is_cached_noncoherent(&self) -> bool {') +
                 '\n    pub fn ap_is_gpu(&self) -> bool { self.ap == AP_GPU }\n}\n')
-        init = item(pools, '    fn init(&mut self) -> Result {')
+        init = item(pools, '    fn init(&mut self, initial: u32) -> Result {')
         for line in LEDGER_RESET:
             if init.count(line) != 1:
                 raise SystemExit('Pools::init() does not hold: ' + line)

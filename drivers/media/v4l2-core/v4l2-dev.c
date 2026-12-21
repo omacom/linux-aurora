@@ -1096,6 +1096,7 @@ int __video_register_device(struct video_device *vdev,
 	/* Register the release callback that will be called when the last
 	   reference to the device goes away. */
 	vdev->dev.release = v4l2_device_release;
+	device_enable_async_suspend(&vdev->dev);
 
 	if (nr != -1 && nr != vdev->num && warn_if_nr_in_use)
 		pr_warn("%s: requested %s%d, got %s\n", __func__,

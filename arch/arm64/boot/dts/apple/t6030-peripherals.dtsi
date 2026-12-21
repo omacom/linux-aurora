@@ -183,18 +183,6 @@
 		interrupts = <AIC_IRQ 1124 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1136 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_1_pcie_dart 15>;
-		status = "disabled";
-	};
-
 	atc1_dpin0: displayport@b01e50000 {
 		compatible = "apple,t6030-dpin", "apple,dpin";
 		reg = <0xb 0x01e50000 0x0 0x4000>;
@@ -207,18 +195,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1182 IRQ_TYPE_LEVEL_HIGH>;
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1194 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_2_pcie_dart 15>;
-		status = "disabled";
 	};
 
 	atc2_dpin0: displayport@f01e50000 {
@@ -617,5 +593,31 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&usb4_0_pcie_dart 15>;
+	};
+};
+
+&usb4_1_pcie_tunnel {
+	apciec1_piodma: dma@b22000000 {
+		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
+		reg = <0xb 0x22000000 0x0 0x4000>,
+		      <0xb 0x22004000 0x0 0x4000>,
+		      <0xb 0x22008000 0x0 0x4000>,
+		      <0xb 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1136 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&usb4_1_pcie_dart 15>;
+	};
+};
+
+&usb4_2_pcie_tunnel {
+	apciec2_piodma: dma@f22000000 {
+		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
+		reg = <0xf 0x22000000 0x0 0x4000>,
+		      <0xf 0x22004000 0x0 0x4000>,
+		      <0xf 0x22008000 0x0 0x4000>,
+		      <0xf 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1194 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&usb4_2_pcie_dart 15>;
 	};
 };

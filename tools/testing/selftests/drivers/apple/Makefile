@@ -19,7 +19,7 @@ TEST_PROGS := macsmc-j713.py atc-t8132-usb3.py atc-sleep-pd.py pmgr-inherited.py
 	      sn201202x-transport.py bcm4377-dma-window.py bcm4377-radio-sids.py \
 	      bcm4377-state-wait.py bcm4377-rti-address.py aop-als.py aop-las.py \
 	      aop-motion.py aop-devmotion.py aop-temp.py centauri-t6050-probe.py dart-s2idle-retention.py \
-	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py
+	      sep-ioctl-fuzz.py dwc3-sleep-gadget.py pci-resume.py
 TEST_FILES := j813-peripherals.sh
 
 include ../../lib.mk

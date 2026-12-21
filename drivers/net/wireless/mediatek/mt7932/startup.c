@@ -349,7 +349,7 @@ void mt_reg_apply_deferred_locked(struct mt7932 *m)
 	m->reg_desired = m->reg_deferred;
 	m->reg_generation++;
 	WRITE_ONCE(m->reg_pending, true);
-	if (READ_ONCE(m->interface_registered))
+	if (!m->idle.requested && READ_ONCE(m->interface_registered))
 		schedule_work(&m->startup_work);
 }
 
@@ -358,7 +358,8 @@ void mt_retry_missing_policy(struct mt7932 *m)
 	unsigned long flags;
 
 	spin_lock_irqsave(&m->response_lock, flags);
-	if (m->reg_retryable && m->reg_pending && m->interface_registered &&
+	if (!m->idle.requested && m->reg_retryable && m->reg_pending &&
+	    m->interface_registered &&
 	    !m->stopping && !m->policy_failed && !m->link_failed && !m->cal_state.error) {
 		m->reg_retryable = false;
 		m->reg_generation++;
@@ -562,7 +563,8 @@ static void mt_startup_work(struct work_struct *work)
 		generation = m->reg_generation;
 		*reg = m->reg_desired;
 		/* Stopped for a sleep, the restart runs this generation again. */
-		if (m->stopping || READ_ONCE(m->hif_suspended) || generation == m->reg_attempted) {
+		if (m->stopping || READ_ONCE(m->hif_suspended) || m->idle.requested ||
+		    generation == m->reg_attempted) {
 			spin_unlock_irqrestore(&m->response_lock, flags);
 			kfree(reg);
 			return;
@@ -764,6 +766,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			mt_channel(m, i)->flags |= IEEE80211_CHAN_DISABLED;
 		return;
 	}
+	m->idle.match_enabled = false;
 	m->reg_desired = reg;
 	m->six_ap_valid = false;
 	m->reg_deferral = false;
@@ -788,7 +791,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			complete(&m->discovery_done);
 		}
 	}
-	if (READ_ONCE(m->interface_registered))
+	if (!m->idle.requested && READ_ONCE(m->interface_registered))
 		schedule_work(&m->startup_work);
 	spin_unlock_irqrestore(&m->response_lock, irqflags);
 	dev_dbg(&m->pdev->dev, "REGULATORY_REQUEST: %c%c initiator=%u generation=%u\n",
@@ -854,6 +857,7 @@ int mt_register_regulatory_gate(struct mt7932 *m)
 	m->wiphy->max_scan_ie_len = 600;
 #ifdef CONFIG_PM
 	m->wiphy->wowlan = &mt_wowlan_support;
+	device_wakeup_enable(&m->pdev->dev);
 #endif
 	m->wiphy->reg_notifier = mt_regulatory_notify;
 	/* World roaming may relax NO_IR after observing an AP beacon without

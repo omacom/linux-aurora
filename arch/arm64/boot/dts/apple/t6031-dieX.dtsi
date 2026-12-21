@@ -621,6 +621,7 @@
 		orientation-switch;
 		mode-switch;
 		power-domains = <&DIE_NODE(ps_atc0_usb)>;
+		apple,idle-power-off;
 	};
 
 	DIE_NODE(usb4_1_mbox): mailbox@b01108000 {
@@ -789,6 +790,7 @@
 		orientation-switch;
 		mode-switch;
 		power-domains = <&DIE_NODE(ps_atc1_usb)>;
+		apple,idle-power-off;
 	};
 
 	DIE_NODE(usb4_2_mbox): mailbox@f01108000 {
@@ -957,5 +959,6 @@
 		orientation-switch;
 		mode-switch;
 		power-domains = <&DIE_NODE(ps_atc2_usb)>;
+		apple,idle-power-off;
 	};
 };

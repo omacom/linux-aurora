@@ -335,6 +335,265 @@ const struct device_type tb_domain_type = {
 	.release = tb_domain_release,
 };
 
+struct tb_standby_host {
+	struct device dev;
+	struct tb_standby_host_info info;
+	char *vendor_name;
+	char *device_name;
+};
+
+struct tb_standby_domain {
+	struct device dev;
+	struct tb_standby_host *host;
+	int index;
+	enum tb_security_level security_level;
+	bool iommu_dma_protection;
+	bool deauthorization;
+};
+
+#define TB_STANDBY_DOM_ATTR(_name, _fmt, _expr)					\
+static ssize_t standby_##_name##_show(struct device *dev,			\
+				      struct device_attribute *attr, char *buf)	\
+{										\
+	const struct tb_standby_domain *obj =					\
+		container_of(dev, struct tb_standby_domain, dev);		\
+										\
+	return sysfs_emit(buf, _fmt, (_expr));					\
+}										\
+static struct device_attribute dev_attr_standby_##_name =			\
+	__ATTR(_name, 0444, standby_##_name##_show, NULL)
+
+#define TB_STANDBY_HOST_ATTR(_name, _fmt, _expr)				\
+static ssize_t standby_##_name##_show(struct device *dev,			\
+				      struct device_attribute *attr, char *buf)	\
+{										\
+	const struct tb_standby_host *obj =					\
+		container_of(dev, struct tb_standby_host, dev);			\
+										\
+	return sysfs_emit(buf, _fmt, (_expr));					\
+}										\
+static struct device_attribute dev_attr_standby_##_name =			\
+	__ATTR(_name, 0444, standby_##_name##_show, NULL)
+
+TB_STANDBY_DOM_ATTR(deauthorization, "%d\n",
+		    (obj->security_level == TB_SECURITY_USER ||
+		     obj->security_level == TB_SECURITY_SECURE) &&
+		    obj->deauthorization);
+TB_STANDBY_DOM_ATTR(iommu_dma_protection, "%d\n", obj->iommu_dma_protection);
+TB_STANDBY_DOM_ATTR(security, "%s\n",
+		    obj->security_level < ARRAY_SIZE(tb_security_names) ?
+		    tb_security_names[obj->security_level] : "unknown");
+
+static struct attribute *standby_domain_attrs[] = {
+	&dev_attr_standby_deauthorization.attr,
+	&dev_attr_standby_iommu_dma_protection.attr,
+	&dev_attr_standby_security.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(standby_domain);
+
+static void tb_standby_domain_release(struct device *dev)
+{
+	struct tb_standby_domain *sd = container_of(dev, struct tb_standby_domain, dev);
+
+	ida_free(&tb_domain_ida, sd->index);
+	kfree(sd);
+}
+
+static const struct device_type tb_standby_domain_type = {
+	.name = "thunderbolt_domain",
+	.release = tb_standby_domain_release,
+};
+
+static ssize_t standby_authorized_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+
+static struct device_attribute dev_attr_standby_authorized =
+	__ATTR(authorized, 0444, standby_authorized_show, NULL);
+TB_STANDBY_HOST_ATTR(device, "%#x\n", obj->info.device);
+TB_STANDBY_HOST_ATTR(device_name, "%s\n", obj->device_name ?: "");
+TB_STANDBY_HOST_ATTR(generation, "%u\n", obj->info.generation);
+TB_STANDBY_HOST_ATTR(unique_id, "%pUb\n", &obj->info.uuid);
+TB_STANDBY_HOST_ATTR(vendor, "%#x\n", obj->info.vendor);
+TB_STANDBY_HOST_ATTR(vendor_name, "%s\n", obj->vendor_name ?: "");
+
+static struct attribute *standby_host_attrs[] = {
+	&dev_attr_standby_authorized.attr,
+	&dev_attr_standby_device.attr,
+	&dev_attr_standby_device_name.attr,
+	&dev_attr_standby_generation.attr,
+	&dev_attr_standby_unique_id.attr,
+	&dev_attr_standby_vendor.attr,
+	&dev_attr_standby_vendor_name.attr,
+	NULL,
+};
+
+static umode_t standby_host_attr_is_visible(struct kobject *kobj,
+					    struct attribute *attr, int n)
+{
+	const struct tb_standby_host *sh =
+		container_of(kobj_to_dev(kobj), struct tb_standby_host, dev);
+
+	if (attr == &dev_attr_standby_authorized.attr &&
+	    (sh->info.security_level == TB_SECURITY_NOPCIE ||
+	     sh->info.security_level == TB_SECURITY_DPONLY))
+		return 0;
+	if (attr == &dev_attr_standby_device.attr && !sh->info.device)
+		return 0;
+	if (attr == &dev_attr_standby_device_name.attr && !sh->device_name)
+		return 0;
+	if (attr == &dev_attr_standby_vendor.attr && !sh->info.vendor)
+		return 0;
+	if (attr == &dev_attr_standby_vendor_name.attr && !sh->vendor_name)
+		return 0;
+	return attr->mode;
+}
+
+static const struct attribute_group standby_host_attr_group = {
+	.is_visible = standby_host_attr_is_visible,
+	.attrs = standby_host_attrs,
+};
+
+static const struct attribute_group *standby_host_attr_groups[] = {
+	&standby_host_attr_group,
+	NULL,
+};
+
+static int tb_standby_host_uevent(const struct device *dev,
+				  struct kobj_uevent_env *env)
+{
+	const struct tb_standby_host *sh = container_of(dev, struct tb_standby_host, dev);
+
+	if (sh->info.generation >= 4 && sh->info.usb4_major &&
+	    add_uevent_var(env, "USB4_VERSION=%u.%u",
+			   sh->info.usb4_major, sh->info.usb4_minor))
+		return -ENOMEM;
+
+	return add_uevent_var(env, "USB4_TYPE=host") ? -ENOMEM : 0;
+}
+
+static void tb_standby_host_release(struct device *dev)
+{
+	struct tb_standby_host *sh = container_of(dev, struct tb_standby_host, dev);
+
+	kfree(sh->vendor_name);
+	kfree(sh->device_name);
+	kfree(sh);
+}
+
+static const struct device_type tb_standby_host_type = {
+	.name = "thunderbolt_device",
+	.release = tb_standby_host_release,
+	.uevent = tb_standby_host_uevent,
+};
+
+/**
+ * tb_standby_domain_add() - Register a standby Thunderbolt domain and host
+ * @parent: Parent controller device
+ * @info: Host router identification and domain security properties
+ *
+ * Exposes a domain and its host router on the thunderbolt bus while an
+ * on-demand host controller keeps its NHI powered off so boltd and desktop
+ * tools see the platform security level when no cable is attached.
+ *
+ * Return: Pointer to &struct tb_standby_domain or an ERR_PTR().
+ */
+struct tb_standby_domain *
+tb_standby_domain_add(struct device *parent,
+		      const struct tb_standby_host_info *info)
+{
+	struct tb_standby_domain *sd;
+	struct tb_standby_host *sh;
+	int ret;
+
+	sd = kzalloc_obj(*sd);
+	if (!sd)
+		return ERR_PTR(-ENOMEM);
+
+	sd->index = ida_alloc(&tb_domain_ida, GFP_KERNEL);
+	if (sd->index < 0) {
+		ret = sd->index;
+		kfree(sd);
+		return ERR_PTR(ret);
+	}
+
+	sd->security_level = info->security_level;
+	sd->iommu_dma_protection = info->iommu_dma_protection;
+	sd->deauthorization = info->deauthorization;
+	sd->dev.parent = parent;
+	sd->dev.bus = &tb_bus_type;
+	sd->dev.type = &tb_standby_domain_type;
+	sd->dev.groups = standby_domain_groups;
+	dev_set_name(&sd->dev, "domain%d", sd->index);
+	device_initialize(&sd->dev);
+
+	sh = kzalloc_obj(*sh);
+	if (!sh) {
+		put_device(&sd->dev);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	sh->info = *info;
+	sh->info.vendor_name = NULL;
+	sh->info.device_name = NULL;
+	if (info->vendor_name) {
+		sh->vendor_name = kstrdup(info->vendor_name, GFP_KERNEL);
+		if (!sh->vendor_name)
+			goto err_sh;
+	}
+	if (info->device_name) {
+		sh->device_name = kstrdup(info->device_name, GFP_KERNEL);
+		if (!sh->device_name)
+			goto err_sh;
+	}
+
+	sh->dev.parent = &sd->dev;
+	sh->dev.bus = &tb_bus_type;
+	sh->dev.type = &tb_standby_host_type;
+	sh->dev.groups = standby_host_attr_groups;
+	dev_set_name(&sh->dev, "%d-0", sd->index);
+	device_initialize(&sh->dev);
+
+	ret = device_add(&sd->dev);
+	if (ret) {
+		put_device(&sh->dev);
+		put_device(&sd->dev);
+		return ERR_PTR(ret);
+	}
+	device_enable_async_suspend(&sd->dev);
+
+	ret = device_add(&sh->dev);
+	if (ret) {
+		put_device(&sh->dev);
+		device_unregister(&sd->dev);
+		return ERR_PTR(ret);
+	}
+	device_enable_async_suspend(&sh->dev);
+
+	sd->host = sh;
+	return sd;
+
+err_sh:
+	kfree(sh->vendor_name);
+	kfree(sh);
+	put_device(&sd->dev);
+	return ERR_PTR(-ENOMEM);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_standby_domain_add, "thunderbolt_apple");
+
+void tb_standby_domain_remove(struct tb_standby_domain *sd)
+{
+	if (!sd)
+		return;
+
+	device_unregister(&sd->host->dev);
+	device_unregister(&sd->dev);
+}
+EXPORT_SYMBOL_FOR_MODULES(tb_standby_domain_remove, "thunderbolt_apple");
+
 VISIBLE_IF_KUNIT bool tb_domain_event_cb(void *data, enum tb_cfg_pkg_type type,
 					 const void *buf, size_t size)
 {
@@ -466,6 +725,7 @@ int tb_domain_add(struct tb *tb, bool reset)
 	ret = device_add(&tb->dev);
 	if (ret)
 		goto err_ctl_stop;
+	device_enable_async_suspend(&tb->dev);
 
 	/* Start the domain */
 	if (tb->cm_ops->start) {

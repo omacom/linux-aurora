@@ -17,11 +17,20 @@ sleep = (root / "drivers/soc/apple/sleep.c").read_text()
 t8103 = (root / "drivers/soc/apple/sleep-t8103.h").read_text()
 t8112 = (root / "drivers/soc/apple/sleep-t8112.h").read_text()
 
-# Both T8103 and T8112 record their GPU DT node for apple_sleep_undescribed().
-assert "s->gpu_np = np;" in t8103
+# T8103 supports legacy GPU and 13.5.0 DCP S2R (gated on apple,display-power);
+# T8112 still demotes legacy GPU (< 27) and DCP (< 14) stubs to s2idle.
+assert "s->gpu_np = np;" not in t8103
+assert ".display_power_dt = true," in t8103
+assert ".display_legacy_no_wake = true," in t8103
+assert ".display_13_5_wake = true," in t8103
 assert "s->gpu_np = np;" in t8112
+assert ".display_legacy_no_wake = true," in t8112
+assert ".display_13_5_wake = true," not in t8112
 
-actual = [function(sleep, "apple_sleep_undescribed")]
+actual = [
+    function(sleep, "sleep_dcp_is_13_5"),
+    function(sleep, "apple_sleep_undescribed"),
+]
 fixture = Path(__file__).with_suffix(".c").read_text()
 
 with tempfile.TemporaryDirectory(prefix="sleep-legacy-fw-") as tmp:

@@ -296,6 +296,17 @@ impl G18GraphicsJob {
         Ok([self.signals.read_u32(va::GRAPHICS_SIGNALS+0x4000+9*4)?,
             self.signals.read_u32(va::GRAPHICS_SIGNALS+0x4000+10*4)?])
     }
+    /// Read the four firmware-written hardware stage timestamps
+    /// `[ta_start, ta_end, frag_start, frag_end]` from `GRAPHICS_SIGNALS + 0xc000..0xc020`.
+    pub(crate) fn stage_timestamps(&mut self) -> Result<[u64; 4]> {
+        fence(Ordering::Acquire);
+        Ok([
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc000)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc008)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc010)?,
+            self.signals.read_u64(va::GRAPHICS_SIGNALS + 0xc018)?,
+        ])
+    }
     /// A firmware recovery ended this frame after its queues consumed it, so
     /// no stage will write its stamps. Publish them from the host; a stage
     /// that already wrote its own must have written exactly `stamp`.

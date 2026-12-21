@@ -462,6 +462,23 @@ int main(void)
 	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
 	assert(!locked);
 
+	/* T6031 keeps SLC on across s2idle, and flushes/re-enables across deep sleep. */
+	probe();
+	m.retained = apple_mcc_t6031_hw.retained;
+	m.amcc_planes = apple_mcc_t6031_hw.amcc_planes;
+	m.slc_status_on = apple_mcc_t6031_hw.slc_status_on;
+	m.s2idle_slc_off = apple_mcc_t6031_hw.s2idle_slc_off;
+	assert(m.retained && m.amcc_planes == 4 && m.slc_status_on == 0x18c0 && !m.s2idle_slc_off);
+	suspend_via_fw = false;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && alloc_on && m.enabled && !m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	suspend_via_fw = true;
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(apple_mcc_suspend_noirq(&pdev) == 0 && !alloc_on && m.sleep_disabled && !m.s2idle_disabled);
+	assert(apple_mcc_resume_noirq(&pdev) == 0 && alloc_on && m.enabled);
+	assert(!locked);
+
 	/* Non-retained controller keeps SLC allocation on across s2idle. */
 	probe();
 	m.retained = apple_mcc_t8140_hw.retained;

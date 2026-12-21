@@ -19,7 +19,9 @@ obj-$(CONFIG_AMCC_PPC440SPE_ADMA) += ppc4xx/
 obj-$(CONFIG_APPLE_ADMAC) += apple-admac.o
 obj-$(CONFIG_APPLE_PIODMA) += apple-piodma.o
 obj-$(CONFIG_APPLE_SIO) += apple-sio.o
-obj-$(CONFIG_APPLE_SIO_KUNIT_TEST) += apple-sio-probe-test.dtbo.o
+ifneq ($(filter y,$(CONFIG_APPLE_SIO_KUNIT_TEST) $(CONFIG_APPLE_SIO_T6041_KUNIT_TEST)),)
+obj-$(CONFIG_OF_OVERLAY) += apple-sio-probe-test.dtbo.o
+endif
 obj-$(CONFIG_APPLE_SIO_T6030_KUNIT_TEST) += apple-sio-t6030-test.dtbo.o
 obj-$(CONFIG_ARM_DMA350) += arm-dma350.o
 obj-$(CONFIG_AT_HDMAC) += at_hdmac.o

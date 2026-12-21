@@ -4,9 +4,12 @@
 
 The program is loaded once. Each --case names the input files, one per
 input surface in the order H16_LOAD reports, and optionally the expected
-output. Before every run the output buffer is poisoned. With --expect the
+output. Before every run the output buffer is poisoned. With :EXPECTED the
 output must match within --max-ulp on every element the expected file
-covers, except elements it sets to 0xffff (padding lanes). With --out-dir each case's last output is saved as output_NN.bin.
+covers on the first and last runs, except 0xffff (padding lanes).
+--strict requires exact surface lengths, one output, all inputs and a
+full FP16 reference. Every run must have finite results on all unmasked
+lanes and at least one such lane. --out-dir saves the last output per case.
 
   ane-run.py --hwx program.hwx --case in.bin:expected.bin --runs 20
   ane-run.py --hwx program.hwx --case a.bin,b.bin --out-dir out
@@ -102,15 +105,22 @@ def ulp_key(h):
     return 0x8000 - (h & 0x7fff) if h & 0x8000 else 0x8000 + h
 
 
-def compare(got, want):
+def compare(got, want, strict=False):
     """Exact count, compared count and the largest ulp distance.
 
     Expected elements equal to 0xffff, a NaN pattern, mark padding lanes of
     the surface layout and are not compared.
     """
+    if strict and (not want or len(want) % 2 or len(got) != len(want)):
+        raise ValueError(f"expected {len(want)} bytes, got {len(got)}, need full FP16 surface")
     n = min(len(got), len(want)) // 2
     pairs = [(x, y) for x, y in zip(struct.unpack(f"<{n}H", got[:2 * n]),
                                     struct.unpack(f"<{n}H", want[:2 * n])) if y != 0xffff]
+    if strict:
+        if not pairs:
+            raise ValueError("reference contains only padding")
+        if any((v & 0x7c00) == 0x7c00 for pair in pairs for v in pair):
+            raise ValueError("non-finite result or reference on an unmasked lane")
     exact = sum(1 for x, y in pairs if x == y)
     worst = max((abs(ulp_key(x) - ulp_key(y)) for x, y in pairs), default=0)
     return exact, len(pairs), worst
@@ -135,7 +145,11 @@ def main():
     parser.add_argument("--max-ulp", type=int, default=0)
     parser.add_argument("--out-dir", type=pathlib.Path)
     parser.add_argument("--device", help="accel node; default: the first ABI 3 node")
+    parser.add_argument("--strict", action="store_true", help="verify every full surface")
     args = parser.parse_args()
+    if args.strict and (args.runs < 1 or args.max_ulp < 0 or not args.case):
+        print("FAIL: strict mode needs cases, positive runs and nonnegative tolerance")
+        return KSFT_FAIL
 
     hwx = args.hwx.read_bytes()
     if args.sections:
@@ -159,6 +173,16 @@ def main():
         return KSFT_SKIP
     print(f"device {path}, H{chip}")
 
+    try:
+        return run_cases(args, hwx, sections, fd)
+    except (ValueError, OSError) as e:
+        print(f"FAIL: {e}")
+        return KSFT_FAIL
+    finally:
+        os.close(fd)
+
+
+def run_cases(args, hwx, sections, fd):
     keep = []
     hwx_buf = ctypes.create_string_buffer(hwx, len(hwx))
     table = bytearray()
@@ -182,6 +206,9 @@ def main():
     directions = fields[11:15][:count]
     print(f"loaded in {(time.monotonic() - start) * 1e3:.1f} ms: {count} surfaces, "
           f"sizes {list(sizes)}, directions {list(directions)}")
+    if args.strict and (count != len(sizes) or directions.count(2) != 1 or
+                        directions.count(1) != count - 1 or not all(sizes)):
+        raise ValueError("need exactly one output and valid input surfaces")
     buffers = [ctypes.create_string_buffer(size) for size in sizes]
     output = directions.index(2)
     table = b"".join(BUFFER.pack(ctypes.addressof(b), s) for b, s in zip(buffers, sizes))
@@ -195,12 +222,17 @@ def main():
     for n, case in enumerate(args.case or [""]):
         inputs, expect = parse_case(case)
         slots = [i for i, d in enumerate(directions) if d == 1]
-        if inputs and len(inputs) != len(slots):
+        if args.strict and expect is None:
+            raise ValueError(f"case {n}: missing reference")
+        if (inputs or args.strict) and len(inputs) != len(slots):
             print(f"case {n}: FAIL: {len(inputs)} input files for {len(slots)} inputs")
             result = KSFT_FAIL
             break
         for i, f in zip(slots, inputs):
-            data = f.read_bytes()[:sizes[i]]
+            data = f.read_bytes()
+            if args.strict and len(data) != sizes[i]:
+                raise ValueError(f"{f}: got {len(data)} bytes, expected {sizes[i]}")
+            data = data[:sizes[i]]
             ctypes.memset(buffers[i], 0, sizes[i])
             ctypes.memmove(buffers[i], data, len(data))
         want = expect.read_bytes() if expect else None
@@ -214,11 +246,17 @@ def main():
                 result = KSFT_FAIL
                 break
             times.append(time.monotonic_ns() - start)
-            if want is not None and run in (0, args.runs - 1):
-                exact, total, worst = compare(buffers[output].raw, want)
-                print(f"case {n} run {run}: {exact}/{total} exact, max {worst} ulp")
+            if want is not None and (args.strict or run in (0, args.runs - 1)):
+                try:
+                    exact, total, worst = compare(buffers[output].raw, want, args.strict)
+                except ValueError as e:
+                    raise ValueError(f"case {n} run {run}: {e}") from e
+                scope = "" if args.strict else "prefix comparison, "
+                print(f"case {n} run {run}: {scope}{exact}/{total} exact, max {worst} ulp")
                 if worst > args.max_ulp:
                     result = KSFT_FAIL
+                    if args.strict:
+                        break
         if result != KSFT_PASS:
             break
         if args.out_dir:
@@ -229,7 +267,6 @@ def main():
         print(f"host latency over {len(times)} runs: p50 {p(0.5):.1f} us, "
               f"p90 {p(0.9):.1f} us, p99 {p(0.99):.1f} us, "
               f"mean {statistics.mean(times) / 1e3:.1f} us")
-    os.close(fd)
     print("PASS" if result == KSFT_PASS else "FAIL")
     return result
 

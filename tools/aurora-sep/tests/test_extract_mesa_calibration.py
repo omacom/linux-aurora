@@ -3,10 +3,12 @@
 import importlib.util
 import contextlib
 import io
+import os
 from pathlib import Path
 import stat
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -420,7 +422,8 @@ class CalibrationExtractorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "isc.img"
             source.write_bytes(image)
-            return extractor.scan_apfs_input(source), extractor.scan_input(source)
+            with source.open("rb") as opened:
+                return extractor.scan_apfs_input(opened.fileno()), extractor.scan_input(source)
 
     def test_reassembles_fragmented_fscl_record_from_apfs_container(self):
         # The FSCl comb record spans 2 non-contiguous physical blocks, so raw
@@ -434,6 +437,23 @@ class CalibrationExtractorTests(unittest.TestCase):
         record = synthetic_record()
         found = [(7 * 4096, record)]
         self.assertEqual(self.scan_image(apfs_image(record, extents=(7,))), (found, found))
+
+    def test_linear_and_apfs_scans_use_the_same_open_file(self):
+        record = fragmented_record()
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "isc.img"
+            source.write_bytes(apfs_image(record))
+            decoy = Path(directory) / "decoy"
+            decoy.touch()
+            scan = extractor.find_calibrations
+
+            def replace_during_scan(data):
+                if decoy.exists():
+                    decoy.replace(source)
+                return scan(data)
+
+            with patch.object(extractor, "find_calibrations", replace_during_scan):
+                self.assertEqual(extractor.scan_input(source), [(7 * 4096, record)])
 
     def test_apfs_record_does_not_hide_a_different_linear_one(self):
         # An unindexed FSC2 next to an indexed FSCl stays ambiguous.
@@ -534,7 +554,7 @@ class CalibrationExtractorTests(unittest.TestCase):
                         if not (plat / "driver").exists():
                             (plat / "driver").symlink_to(drv)
                 (dev_dir / "uevent").write_text(
-                    f"DEVNAME={name}\nDEVTYPE={devtype}\n"
+                    f"DEVNAME={name}\nDEVTYPE={devtype}\nMAJOR=259\nMINOR=1\n"
                     f"PARTNAME={extractor.ISC_PARTITION_NAME}\n"
                 )
                 (sys_block / name).symlink_to(dev_dir)
@@ -559,7 +579,7 @@ class CalibrationExtractorTests(unittest.TestCase):
             by_partlabel.mkdir(parents=True)
             (by_partlabel / extractor.ISC_PARTITION_NAME).symlink_to(usb)
 
-            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [])
+            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), {})
 
             ans = add_part(
                 "nvme0n1p1",
@@ -567,7 +587,26 @@ class CalibrationExtractorTests(unittest.TestCase):
                 "platform/soc/27bcc0000.nvme",
                 "nvme-apple",
             )
-            self.assertEqual(extractor.discover_isc_inputs(sys_block, dev_root), [ans])
+            inputs = extractor.discover_isc_inputs(sys_block, dev_root)
+            self.assertEqual(inputs, {ans: (259, 1)})
+            uevent = sys_block / ans.name / "uevent"
+            uevent.write_text(uevent.read_text().replace("MAJOR=259\n", ""))
+            with self.assertRaisesRegex(RuntimeError, "device number"):
+                extractor.discover_isc_inputs(sys_block, dev_root)
+
+    def test_auto_scan_checks_the_opened_device_but_explicit_dumps_still_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "isc"
+            record = synthetic_record()
+            path.write_bytes(record)
+            self.assertEqual(extractor.scan_input(path), [(0, record)])
+            with self.assertRaisesRegex(RuntimeError, "internal block device"):
+                extractor.scan_input(path, (259, 1))
+            block = SimpleNamespace(st_mode=stat.S_IFBLK, st_rdev=os.makedev(259, 1))
+            with patch.object(extractor.os, "fstat", return_value=block):
+                with self.assertRaisesRegex(RuntimeError, "internal block device"):
+                    extractor.scan_input(path, (8, 1))
+                self.assertEqual(extractor.scan_input(path, (259, 1)), [(0, record)])
 
 
 if __name__ == "__main__":

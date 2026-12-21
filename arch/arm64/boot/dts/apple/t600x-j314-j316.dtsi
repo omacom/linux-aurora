@@ -299,16 +299,16 @@
 	status = "okay";
 };
 
-&ps_atc0_common {
-	apple,always-on;
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc1_common {
-	apple,always-on;
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc2_common {
-	apple,always-on;
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
 };
 
 &usb4_0_acio {
@@ -670,69 +670,6 @@
 #endif
 
 /* USB controllers */
-&dwc3_0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_0_hs: endpoint {
-				remote-endpoint = <&typec0_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_0_ss: endpoint {
-				remote-endpoint = <&atcphy0_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_1_hs: endpoint {
-				remote-endpoint = <&typec1_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_1_ss: endpoint {
-				remote-endpoint = <&atcphy1_usb3>;
-			};
-		};
-	};
-};
-
-&dwc3_2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			dwc3_2_hs: endpoint {
-				remote-endpoint = <&typec2_connector_hs>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			dwc3_2_ss: endpoint {
-				remote-endpoint = <&atcphy2_usb3>;
-			};
-		};
-	};
-};
-
 /*
  * ps_atc3_usb_aon power-domain is always-on to keep dwc3 working over suspend.
  * atc3 is used exclusively for the DP-to-HDMI so do not keep this always on.
@@ -771,66 +708,15 @@
 
 /* Type-C PHYs */
 &atcphy0 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy0_typec_lanes: endpoint {
-				remote-endpoint = <&typec0_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy0_usb3: endpoint {
-				remote-endpoint = <&dwc3_0_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy1 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy1_typec_lanes: endpoint {
-				remote-endpoint = <&typec1_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy1_usb3: endpoint {
-				remote-endpoint = <&dwc3_1_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy2 {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@0 {
-			reg = <0>;
-			atcphy2_typec_lanes: endpoint {
-				remote-endpoint = <&typec2_connector_ss>;
-			};
-		};
-
-		port@1 {
-			reg = <1>;
-			atcphy2_usb3: endpoint {
-				remote-endpoint = <&dwc3_2_ss>;
-			};
-		};
-	};
+	apple,idle-power-off;
 };
 
 &atcphy3 {
@@ -859,6 +745,10 @@
        status = "okay";
 };
 
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+};
 
 &aop {
 	status = "okay";
@@ -958,69 +848,6 @@
 };
 
 /* USB4 */
-&usb4_0_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_0_acio_tbt: endpoint {
-				remote-endpoint = <&typec0_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_1_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_1_acio_tbt: endpoint {
-				remote-endpoint = <&typec1_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
-&usb4_2_acio {
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		/* 1: USB4 port */
-		port@1 {
-			reg = <1>;
-			usb4_2_acio_tbt: endpoint {
-				remote-endpoint = <&typec2_con_tbt>;
-			};
-		};
-
-		/* 2: unused(?) USB4 port */
-		/* 3: PCIe */
-		/* 4: USB3 */
-		/* 5: DP0 */
-		/* 6: DP1 */
-	};
-};
-
 /* ATC3 is used for DP-to-HDMI only and has no USB4 host router */
 /delete-node/ &usb4_3_acio;
 /delete-node/ &usb4_3_mbox;
@@ -1658,6 +1485,14 @@
 	apple,platform-id = <3>;
 };
 
+/* The SMC PMU's event names (J314s/J316s/J314c/J316c ADTs, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 10 11 12 14 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "charger", "codec", "wifibt",
+				  "trackpadkeyboard", "sdconn", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+};
+
 &pmp_report_isp_sys {
 	status = "okay";
 };
@@ -1665,3 +1500,6 @@
 #ifdef APPLE_T600X_NON_ULTRA
 #include "t600x-j314-j316-control.dtsi"
 #endif
+
+#include "apple-typec-ports-01.dtsi"
+#include "apple-typec-port-2.dtsi"

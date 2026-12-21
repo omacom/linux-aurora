@@ -74,7 +74,7 @@
 		clock-names = "clock-154", "firmware-0", "firmware-1";
 		apple,bw-scratch = <&pmgr_dcpext0 0 5 0>;
 		apple,bw-doorbell = <&pmgr_dcpext0 1 6>;
-		apple,iomfb-surfaces = <0 0 1 0>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,dcp-index = <1>;
 		apple,connector-type = "USB-C";
 		apple,typec-dptx-phys = <0>;
@@ -142,7 +142,7 @@
 		clock-names = "clock-154", "firmware-0", "firmware-1";
 		apple,bw-scratch = <&pmgr_dcpext1 0 5 0>;
 		apple,bw-doorbell = <&pmgr_dcpext1 1 6>;
-		apple,iomfb-surfaces = <0 0 1 0>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,dcp-index = <2>;
 		apple,connector-type = "USB-C";
 		apple,typec-dptx-phys = <1>;

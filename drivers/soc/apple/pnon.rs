@@ -183,25 +183,27 @@ pub(crate) enum Outcome {
     Reply { result: u32 },
 }
 
-/// The operations root may send through `/dev/sep-pnon`, each answered with
-/// result 0 by an enclave when Linux sent it: the nonce reads, the pairing
-/// check, a local-policy nonce transaction (begin, reset; the commit is
-/// checked on its own, see [`commit_frame_ok`]), creating the paired recovery
-/// policy of a new volume group, re-signing an existing policy under the
-/// proposed nonce, the policy check before a commit, and a named digest of a
-/// policy.
-pub(crate) const USER_OPS: [u32; 15] = [
+/// The operations root may send through `/dev/sep-pnon`: the nonce, OIC, and
+/// booted-LocalPolicy reads, the pairing check, a local-policy nonce
+/// transaction (begin, reset; the commit is checked on its own, see
+/// [`commit_frame_ok`]), creating the paired recovery and main LocalPolicies
+/// of a new volume group, re-signing an existing policy under the proposed
+/// nonce, the policy check before a commit, and a named digest of a policy.
+pub(crate) const USER_OPS: [u32; 18] = [
     0x0b,
     0x0d,
     0x0e,
     0x0f,
     0x10,
+    OP_READ_OIC,
     0x2d,
-    0x3e, // nonce and state reads
+    OP_READ_BOOTED_POLICY,
+    0x3e, // nonce, OIC, booted LocalPolicy, and state reads
     0x44, // is this recovery policy paired to this main policy
     OP_BEGIN_LOCAL,
     OP_RESET_LOCAL,
     0x52, // create the paired recovery policy of a volume group
+    0x4e, // create the main LocalPolicy of a volume group
     0x13, // re-sign one policy under the proposed local nonce
     0x50, // check a policy against its manifest
     0x3d, // a named digest of a policy
@@ -210,6 +212,10 @@ pub(crate) const USER_OPS: [u32; 15] = [
 pub(crate) const OP_BEGIN_LOCAL: u32 = 0x02;
 pub(crate) const OP_COMMIT_LOCAL: u32 = 0x03;
 pub(crate) const OP_RESET_LOCAL: u32 = 0x04;
+/// Read-only query returning the enclave's Owner Identity Certificate chain.
+pub(crate) const OP_READ_OIC: u32 = 0x26;
+/// Read-only query returning the booted LocalPolicy IM4M.
+pub(crate) const OP_READ_BOOTED_POLICY: u32 = 0x36;
 /// The fixed frame of the transaction operations: the header, a 16-bit
 /// owner-context length and room for the context.
 pub(crate) const TXN_REQUEST_LEN: usize = 0x124;
@@ -220,7 +226,7 @@ pub(crate) const TXN_REQUEST_LEN: usize = 0x124;
 pub(crate) const fn rewrites_policy_record(op: u32) -> bool {
     matches!(
         op,
-        OP_BEGIN_LOCAL | OP_COMMIT_LOCAL | OP_RESET_LOCAL | 0x52 | 0x13 | 0x50
+        OP_BEGIN_LOCAL | OP_COMMIT_LOCAL | OP_RESET_LOCAL | 0x52 | 0x4e | 0x13 | 0x50
     )
 }
 
@@ -241,6 +247,11 @@ pub(crate) fn user_op(req: &[u8]) -> Option<u32> {
 /// nothing but the operation.
 pub(crate) fn commit_frame_ok(req: &[u8]) -> bool {
     req.len() == TXN_REQUEST_LEN && req[8..].iter().all(|&b| b == 0)
+}
+
+/// A header-only read query carries nothing beyond the signature and operation.
+pub(crate) fn header_only_ok(req: &[u8]) -> bool {
+    req.len() == HEADER_LEN && req[8..].iter().all(|&b| b == 0)
 }
 
 /// Checks a reply kept whole: `status` and `len` from the mailbox word,

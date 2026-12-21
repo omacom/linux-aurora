@@ -264,6 +264,7 @@ int ane_dart_scratch_slot(struct ane_device *ane, u64 iova, u64 size,
 			  struct drm_mm_node **host);
 int ane_submit_check_sizes(const struct drm_ane_submit *args, size_t cmd_size,
 			   size_t btsp_size);
+void ane_release_preserved_pages(struct page **pages, u32 npages);
 #endif
 
 /*

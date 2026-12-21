@@ -28,7 +28,7 @@ struct hw {
 struct apple_atcphy {
 	struct hw *hw;
 	int lock;
-	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty,
+	bool t8132_common_owned, cio_tunables, t8132_failed, mode_dirty, pipe_dirty,
 		pipe_pending;
 	bool swap_lanes, host_active, tunnel_clock_on, tunnel_ack_stale, pd_was_off, pd_state_forgotten,
 		t8132_suspended, cio_sleep_planned;

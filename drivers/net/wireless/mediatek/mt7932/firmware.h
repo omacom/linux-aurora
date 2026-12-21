@@ -2,6 +2,8 @@
 #ifndef MT7932_FIRMWARE_H
 #define MT7932_FIRMWARE_H
 
+#include <linux/array_size.h>
+
 #include "protocol.h"
 #include "bandwidth.h"
 
@@ -119,6 +121,28 @@ static inline int mt7932_ram_region(const u8 *data, size_t size, unsigned int in
 	if (region->features & 16)
 		region->mode |= 64;
 	return count;
+}
+
+/*
+ * Both station request formats have the same RAM version and feature bits.
+ * Use the image length and CRC32 (excluding the CRC field itself) to
+ * identify known extensions. Keep the original request for other images.
+ */
+static inline u16 mt7932_join_length(size_t size, u32 crc)
+{
+	static const struct {
+		u32 size, crc;
+		u16 length;
+	} formats[] = {
+		{ 1190852, 0xca918f74, MT7932_JOIN_EXTENDED },
+		{ 1190852, 0x9d830ac4, MT7932_JOIN_EXTENDED },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(formats); i++)
+		if (formats[i].size == size && formats[i].crc == crc)
+			return formats[i].length;
+	return MT7932_JOIN_BASE;
 }
 
 /* Validate the entire capability body before consumers use any individual TLV. */

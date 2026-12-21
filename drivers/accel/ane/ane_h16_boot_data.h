@@ -880,6 +880,42 @@ static const struct ane_h16_profile ane_t6030_profiles_26b123[] __maybe_unused =
 };
 
 /*
+ * M3 Max (J516c) 27.2 (26B123) preload: TEXT 0xc8000, DATA 0x2a4000.
+ * Same patchbay cell shape as T8122 (GKTS, ECAP, ARcM mutable; ABOI, ZSOI
+ * fixed), shifted 0x260 bytes earlier in DATA.
+ */
+static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t6031[] = {
+	{ "GKTS", 0x65f0, 8, true },
+	{ "ECAP", 0x66e3, 8, true },
+	{ "ARcM", 0x67b8, 4, true },
+	{ "ABOI", 0x6815, 8, false },
+	{ "ZSOI", 0x6825, 4, false },
+};
+
+static const struct ane_h16_preload_rule ane_h15_preload_26b123_t6031 = {
+	.cells = ane_h15_patchbay_26b123_t6031,
+	.cell_count = ARRAY_SIZE(ane_h15_patchbay_26b123_t6031),
+	.zero_start = 0x2a4000,
+	.zero_end = 0x2a4000,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0xfd, 0x8e, 0x47, 0x7a, 0x04, 0x1a, 0x96, 0xc0,
+		0x9c, 0x98, 0x92, 0x86, 0x55, 0xca, 0xd8, 0x5a,
+		0x72, 0x1f, 0x8f, 0x2d, 0xb9, 0xbc, 0x84, 0x96,
+		0x04, 0x56, 0x7f, 0x2a, 0x85, 0xb8, 0x4b, 0x30,
+	},
+};
+
+static const struct ane_h16_profile ane_t6031_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T6031 27.2 26B123",
+		.preload = &ane_h15_preload_26b123_t6031,
+		.build = &ane_h15_build_t8122_26b123,
+	},
+};
+
+/*
  * T8112 (M2) ANE DARTs, revision 1.1 (PARAMS3 0x24240101 on all three, J473
  * 27.2): the same fault, protect and lock words and DAPF record layout as the
  * T8122 (the J473 27.2 ADT dart-ane gives the same dapf-instance record

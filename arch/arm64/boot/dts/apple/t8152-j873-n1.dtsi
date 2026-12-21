@@ -90,6 +90,7 @@
 					compatible = "apple,t8152-centauri-control", "pci106b,1900";
 					reg = <0x10000 0x0 0x0 0x0 0x0>;
 					firmware-name = "apple/centauri/j873g-ftab.bin";
+					wakeup-source;
 				};
 
 				n1_alpha: wifi@0,1 {

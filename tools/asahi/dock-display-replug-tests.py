@@ -222,7 +222,7 @@ struct apple_dcp {
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
-	bool crashed, ext_relinking, usb4_output;
+	bool crashed, ext_relinking, usb4_output, t6041_ext_idle;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -263,6 +263,7 @@ static bool dcp_is_ext26(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_uses_soft_dpms(struct apple_dcp *d) { (void)d; return panel; }
 static void iomfb_v27_idle_cache_cancel(struct apple_dcp *d) { (void)d; }
+static void iomfb_edr_wind_down_v27(struct apple_dcp *d) { (void)d; }
 static int dcp_backlight_dpms(struct apple_dcp *d, bool on) { (void)d; (void)on; return 0; }
 static bool dcp_t6041_dpms_capable(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_dpms_power_off(struct apple_dcp *d) { (void)d; poweroffs++; return true; }
@@ -272,11 +273,14 @@ static void iomfb_blank_h17p(struct apple_dcp *d) { (void)d; abort(); }
 static int iomfb_m4_blank(struct apple_dcp *d) { (void)d; abort(); }
 static bool dcp_is_usb4_output(struct apple_dcp *d) { return d->usb4_output; }
 static bool dcp_typec_fw_unplug_wait(struct apple_dcp *d) { (void)d; return false; }
-static void _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; }
+static bool _dcp_poweroff(struct apple_dcp *d, bool pipe_unplugged) { (void)d; (void)pipe_unplugged; poweroffs++; return true; }
+static inline void dcp_fabric_pmp_crtc_off(struct apple_dcp *d, bool stop_confirmed) { (void)d; (void)stop_confirmed; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

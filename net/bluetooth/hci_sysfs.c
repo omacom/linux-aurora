@@ -45,6 +45,7 @@ void hci_conn_init_sysfs(struct hci_conn *conn)
 	conn->dev.parent = get_device(&hdev->dev);
 
 	device_initialize(&conn->dev);
+	device_enable_async_suspend(&conn->dev);
 }
 
 void hci_conn_add_sysfs(struct hci_conn *conn)
@@ -138,6 +139,7 @@ void hci_init_sysfs(struct hci_dev *hdev)
 
 	__module_get(THIS_MODULE);
 	device_initialize(dev);
+	device_enable_async_suspend(dev);
 }
 
 int __init bt_sysfs_init(void)

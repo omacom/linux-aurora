@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
-/* Populated board control clients. Transport ownership is not transferred. */
+/* Board control clients on the J314 and J316 laptops. */
 
 &i2c4 {
 	/*
@@ -16,12 +16,21 @@
 
 &spi4 {
 	clocks = <&peripheral_clocks 380>;
+	cs-gpios = <&pinctrl_ap 59 GPIO_ACTIVE_LOW>;
+	status = "okay";
 
 	panel_controller: panel-timing-controller@0 {
 		compatible = "parade,dp855";
 		reg = <0>;
-		status = "disabled";
+		spi-max-frequency = <1000000>;
+		spi-cs-setup-delay-ns = <20>;
+		spi-cs-hold-delay-ns = <20>;
 
+		/*
+		 * The panel source driver's write-protect endpoint occupies
+		 * 0x71 here. The three sensors are siblings of the DP855 in
+		 * the platform tree, with no route to this bus established.
+		 */
 		i2c {
 			#address-cells = <1>;
 			#size-cells = <0>;

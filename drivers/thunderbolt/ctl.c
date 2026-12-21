@@ -6,6 +6,7 @@
  * Copyright (C) 2018, Intel Corporation
  */
 
+#include <linux/atomic.h>
 #include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/export.h>
@@ -19,6 +20,7 @@
 #include <linux/sysfs.h>
 #include <linux/vmalloc.h>
 #include <kunit/static_stub.h>
+#include <kunit/visibility.h>
 
 #include "ctl.h"
 
@@ -42,6 +44,7 @@
  * @callback: Callback called when hotplug message is received
  * @callback_data: Data passed to @callback
  * @index: Domain number. This will be output with the trace record.
+ * @seq: Next 2-bit sequence number for config read/write requests
  */
 struct tb_ctl {
 	struct tb_nhi *nhi;
@@ -59,7 +62,13 @@ struct tb_ctl {
 	void *callback_data;
 
 	int index;
+	atomic_t seq;
 };
+
+static u32 tb_ctl_next_seq(struct tb_ctl *ctl)
+{
+	return (u32)atomic_fetch_inc(&ctl->seq) & 3;
+}
 
 
 #define tb_ctl_WARN(ctl, format, arg...) \
@@ -1199,8 +1208,8 @@ int tb_cfg_ack_plug(struct tb_ctl *ctl, u64 route, u32 port, bool unplug)
 	return tb_ctl_tx(ctl, &pkg, sizeof(pkg), TB_CFG_PKG_ERROR);
 }
 
-static bool tb_cfg_match(const struct tb_cfg_request *req,
-			 const struct ctl_pkg *pkg)
+VISIBLE_IF_KUNIT bool tb_cfg_match(const struct tb_cfg_request *req,
+				   const struct ctl_pkg *pkg)
 {
 	u64 route = tb_cfg_get_route(pkg->buffer) & ~BIT_ULL(63);
 
@@ -1220,6 +1229,12 @@ static bool tb_cfg_match(const struct tb_cfg_request *req,
 		const struct cfg_read_pkg *res_hdr = pkg->buffer;
 
 		if (req_hdr->addr.seq != res_hdr->addr.seq)
+			return false;
+		if (req_hdr->addr.space != res_hdr->addr.space)
+			return false;
+		if (req_hdr->addr.offset != res_hdr->addr.offset)
+			return false;
+		if (req_hdr->addr.length != res_hdr->addr.length)
 			return false;
 	}
 
@@ -1325,7 +1340,8 @@ struct tb_cfg_result tb_cfg_read_raw(struct tb_ctl *ctl, void *buffer,
 			return res;
 		}
 
-		request.addr.seq = retries++;
+		request.addr.seq = tb_ctl_next_seq(ctl);
+		retries++;
 
 		req->match = tb_cfg_match;
 		req->copy = tb_cfg_copy;
@@ -1401,7 +1417,8 @@ struct tb_cfg_result tb_cfg_write_raw(struct tb_ctl *ctl, const void *buffer,
 			return res;
 		}
 
-		request.addr.seq = retries++;
+		request.addr.seq = tb_ctl_next_seq(ctl);
+		retries++;
 
 		req->match = tb_cfg_match;
 		req->copy = tb_cfg_copy;
@@ -1536,3 +1553,10 @@ int tb_cfg_get_upstream_port(struct tb_ctl *ctl, u64 route)
 		return res.err;
 	return res.response_port;
 }
+
+#if IS_ENABLED(CONFIG_USB4_KUNIT_TEST)
+size_t tb_test_ctl_size(void)
+{
+	return sizeof(struct tb_ctl);
+}
+#endif

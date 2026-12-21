@@ -277,7 +277,9 @@ m3max_kit_setup --yes
         # The check sources the script. With root's id differing from the invoking user's, it
         # is run through runuser for that user, reading root's copy from its standard input.
         log = self.root / 'runuser.log'
-        (self.bin / 'id').write_text('#!/bin/sh\nif [ "$*" = "-u" ]; then echo 0; else exec /usr/bin/id "$@"; fi\n')
+        fake_uid = 0 if os.geteuid() else 1
+        (self.bin / 'id').write_text(
+            f'#!/bin/sh\nif [ "$*" = "-u" ]; then echo {fake_uid}; else exec /usr/bin/id "$@"; fi\n')
         (self.bin / 'runuser').write_text(
             f'#!/bin/sh\necho "$*" >>"{log}"\nreadlink /proc/self/fd/0 >>"{log}"\nshift 3\nexec "$@"\n')
         for name in ('id', 'runuser'):
@@ -515,6 +517,121 @@ m3_report_cleanup
         self.assertEqual(set(re.findall(r'\$sudo python3 -I "\$(\w+)"', adt)), {'M3_ADT_RUN'})
         self.assertIn('m3_report_stage2_log "$1" "$M3_ADT_RUN" "$log"', adt)
         self.assertLess(adt.index('m3_adt_reader_root "$reader"'), adt.index('$sudo python3 -I'))
+
+
+class PowerSurveyRootStaging(unittest.TestCase):
+    """--m3-power-survey keeps root's control files and raw samples in a root-owned 0700
+    directory, validates thermal zones under sysfs without following symlinks, and copies only
+    sanitized numeric sample lines back to the user's work directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.log = self.root / 'sudo.log'
+        (self.bin / 'fakesudo').write_text(f'#!/bin/sh\necho "sudo $*" >>"{self.log}"\nexec "$@"\n')
+        (self.bin / 'fakesudo').chmod(0o755)
+        self.tmpdir = self.root / 'tmp'
+        self.tmpdir.mkdir()
+        self.work = self.root / 'work'
+        (self.work / 'out').mkdir(parents=True)
+        self.sysfs = self.root / 'sys'
+        (self.sysfs / 'class/thermal/thermal_zone0').mkdir(parents=True)
+        (self.sysfs / 'class/thermal/thermal_zone0/type').write_text('macsmc_soc_die\n')
+        (self.sysfs / 'class/thermal/thermal_zone0/temp').write_text('42000\n')
+        self.secret = self.root / 'secret'
+        self.secret.write_text('TOPSECRET_LINE:1:2:3\n')
+
+    def sh(self, body):
+        script = f"""
+set -euo pipefail
+AURORA_SEP_SOURCE_ONLY=1 source '{INSTALLER}'
+export TMPDIR='{self.tmpdir}'
+umask 077
+sudo=fakesudo
+M3_SYSFS='{self.sysfs}'
+M3_WORK='{self.work}'
+M3_SURVEY_GAP=0.05
+{body}
+"""
+        env = {**os.environ, 'PATH': f'{self.bin}:{os.environ["PATH"]}'}
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, env=env)
+
+    def test_root_staging_dir_is_separate_0700_and_cleaned_up(self):
+        r = self.sh("""
+m3_survey_root_setup
+echo "root_dir=$M3_SURVEY_ROOT_WORK"
+stat -c 'mode %a' "$M3_SURVEY_ROOT_WORK"
+m3_survey_cleanup
+echo "after=[$M3_SURVEY_ROOT_WORK]"
+""")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        root_dir = Path(re.search(r'^root_dir=(.*)$', r.stdout, re.M).group(1))
+        self.assertNotEqual(root_dir, self.work)
+        self.assertIn('mode 700\n', r.stdout)
+        self.assertIn('after=[]\n', r.stdout)
+        self.assertFalse(root_dir.exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_tampering_with_user_work_files_never_leaks_secrets(self):
+        # Plant poisoned zones and symlinked phase in the user's M3_WORK directory; root must
+        # never read them or leak the secret into samples.txt.
+        poison = self.work / 'leak'
+        poison.mkdir()
+        (poison / 'temp').symlink_to(self.secret)
+        (self.work / 'zones').write_text(f'{poison} tz:leak\n')
+        (self.work / 'phase').symlink_to(self.secret)
+        r = self.sh("""
+m3_survey_root_setup
+zones_out=$(m3_survey_root_zones)
+echo "zones=$zones_out"
+m3_survey_sampler_start "" 10
+m3_survey_set_phase "idle"
+sleep 0.25
+m3_survey_sampler_stop
+m3_survey_copy_samples
+m3_survey_root_cleanup
+""")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        samples = (self.work / 'out/samples.txt').read_text()
+        self.assertIn('tz:macsmc_soc_die 42000', samples)
+        self.assertNotIn('TOPSECRET', samples + r.stdout + r.stderr)
+        self.assertNotIn('tz:leak', samples)
+
+    def test_symlinked_or_non_numeric_thermal_temp_is_refused(self):
+        # A thermal_zone temp that symlinks outside sysfs or holds non-integer text is ignored.
+        z1 = self.sysfs / 'class/thermal/thermal_zone1'
+        z1.mkdir(parents=True)
+        (z1 / 'type').write_text('symlinked\n')
+        (z1 / 'temp').symlink_to(self.secret)
+        z2 = self.sysfs / 'class/thermal/thermal_zone2'
+        z2.mkdir(parents=True)
+        (z2 / 'type').write_text('nonnum\n')
+        (z2 / 'temp').write_text('TOPSECRET_TEXT\n')
+        r = self.sh("""
+m3_survey_root_setup
+m3_survey_root_zones >/dev/null
+m3_survey_sampler_start "" 10
+m3_survey_set_phase "idle"
+sleep 0.25
+m3_survey_sampler_stop
+m3_survey_copy_samples
+m3_survey_root_cleanup
+""")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        samples = (self.work / 'out/samples.txt').read_text()
+        self.assertIn('tz:macsmc_soc_die 42000', samples)
+        self.assertNotIn('TOPSECRET', samples + r.stdout + r.stderr)
+        self.assertNotIn('tz:symlinked', samples)
+        self.assertNotIn('tz:nonnum', samples)
+
+    def test_sampler_never_passes_user_work_paths_to_sudo(self):
+        text = INSTALLER.read_text()
+        sampler = text.split('\nm3_survey_sampler_start() {', 1)[1].split('\n}\n', 1)[0]
+        self.assertNotIn('$M3_WORK', sampler)
+        self.assertIn('$M3_SURVEY_ROOT_WORK', sampler)
 
 
 if __name__ == '__main__':

@@ -172,23 +172,30 @@ EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_prepare, "thunderbolt_apple");
 static int tb_cio_wait_links(struct tb *tb)
 {
 	/*
-	 * This runs inside the system's resume. A host that asks for it waits two rounds, a
-	 * little over 2 s: a cold start's training takes 0.45 s from the cable word, and a
-	 * router woken from its own sleep has its retimer's answer 23 ms after it (macOS).
+	 * This runs inside the system's resume. Two rounds, a little over 2 s, outlast a cold
+	 * start's training: it takes 0.45 s from the cable word, and a router woken from its
+	 * own sleep has its retimer's answer 23 ms after it (macOS). A host that asks for it
+	 * waits no longer than that for any peer. On the others a peer whose link still trains
+	 * has 30 rounds, and only an adapter that no peer is seen on is given up after two.
 	 */
-	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? 2 : 30;
+	const unsigned int cold = 2;
+	unsigned int max = tb->nhi->quirks & QUIRK_CIO_WAKE_GIVES_UP ? cold : 30;
 	struct tb_port *port;
 	int ret, lost = 0;
 
 	tb_switch_for_each_port(tb->root_switch, port) {
+		unsigned int tries, unplugged = 0;
 		ktime_t start = ktime_get();
-		unsigned int tries;
 
 		if (!tb_port_has_remote(port))
 			continue;
 		for (tries = 0; tries < max; tries++) {
 			ret = tb_wait_for_port(port, true);
 			if (ret)
+				break;
+			if (tb_port_state(port) != TB_PORT_UNPLUGGED)
+				unplugged = 0;
+			else if (++unplugged == cold)
 				break;
 			if (tries + 1 < max)
 				msleep(100);
@@ -535,8 +542,12 @@ void tb_cio_sleep_complete(struct tb *tb)
 	if (tcm->cio_dp_released) {
 		tcm->cio_dp_released = false;
 		tb_restore_dp_resources(tb->root_switch);
-		tcm->dp_tunnel_pending = false;
-		tb_tunnel_dp(tb);
+		/*
+		 * Let tb_complete() or tb_cio_sleep_refused() queue DP pairing on
+		 * tb->wq after tb_resume_cleanup() and tb_scan_switch() instead of
+		 * stalling dpm_complete() on DP/USB3 bandwidth negotiation.
+		 */
+		tcm->dp_tunnel_pending = true;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(tcm->groups); i++) {
 		if (tcm->cio_bw_pending & BIT(i))
@@ -568,7 +579,10 @@ void tb_cio_sleep_refused(struct tb *tb)
 	tb_domain_unregister_unplugged_xdomains(tb);
 	guard(mutex)(&tb->lock);
 	/* Not while the connection manager stops, or before it scans at all. */
-	if (tcm->hotplug_active && !tcm->stopping)
+	if (tcm->hotplug_active && !tcm->stopping) {
 		tb_scan_switch(tb->root_switch);
+		if (tcm->dp_tunnel_pending)
+			tb_queue_dp_tunnels(tb);
+	}
 }
 EXPORT_SYMBOL_FOR_MODULES(tb_cio_sleep_refused, "thunderbolt_apple");

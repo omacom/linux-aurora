@@ -143,6 +143,11 @@ void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
 struct drm_connector_helper_funcs;
 int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
 const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void);
+void apple_test_connector_reset(struct drm_connector *connector);
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector);
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state);
 #endif
 
 #endif

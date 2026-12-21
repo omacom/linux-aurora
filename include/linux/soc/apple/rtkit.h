@@ -83,6 +83,9 @@ struct apple_rtkit_inherited_buffer {
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
+/* Host buffer replies carry the low bits of a sign-extended device VA. */
+#define APPLE_RTKIT_SIGNED_IOVA			BIT(6)
+
 /*
  * Struct to represent implementation-specific RTKit operations.
  *
@@ -248,6 +251,15 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk);
  * apple_rtkit_free() releases them.
  */
 int apple_rtkit_reinit_retaining_buffers(struct apple_rtkit *rtk);
+
+/*
+ * Cold restart of a co-processor whose RTKit shared buffers must remain mapped
+ * in place (e.g. cold hibernation restore while UAT tables are restored after
+ * starting the CPU). Like apple_rtkit_reinit_retaining_buffers(), but also
+ * expects the freshly booted firmware to re-request its host-allocated
+ * crashlog buffer on the restarted crashlog endpoint once before IOP_PWR_ON.
+ */
+int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk);
 
 /*
  * A co-processor idled with its context and buffers kept, whose power was then

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/dts-v1/;
+/plugin/;
+
+/*
+ * A T8140 external DCP node with an enabled Type-C display route and an
+ * unsupported firmware 27.3 release (no H17P 27.3 method table). No drivers
+ * bind here; the test exercises dcp_platform_probe_pipe() directly.
+ */
+&{/} {
+	dcp-h17p-ext-route-test {
+		dcpext {
+			compatible = "apple,t8140-dcpext", "apple,dcp";
+			apple,firmware-version = <27 3 0>;
+			apple,firmware-compat = <27 3 0>;
+
+			typec-routes {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				route@0 {
+					reg = <0>;
+					status = "okay";
+				};
+			};
+		};
+	};
+};

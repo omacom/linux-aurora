@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Opt-in suspend-to-RAM description for the 14-inch M6 MacBook Pro (J804 / T8152).
+ * Included at the end of t8152-j804.dts, after the nodes it refers to.
+ *
+ * The profile in drivers/soc/apple/sleep-t8152.h is marked untested: s2idle
+ * remains the default, deep sleep is only offered with apple_sleep.deep=1, and
+ * physical commit requires apple_sleep.untested_commit=1 until full commit/wake
+ * cycles are qualified on J804 hardware (no apple,sleep-tested).
+ */
+
+&{/soc} {
+	/*
+	 * Disabled ASC reference for internal display coprocessor inventory until
+	 * internal DCP lands on T8152. External displays (dcpext_iboot, dcpext1_iboot)
+	 * are already described in t8152-j804-dcpext.dtsi.
+	 */
+	dcp_sleep: display-sleep@286e00000 {
+		reg = <0x2 0x86e00000 0x0 0x4000>;
+		reg-names = "coproc";
+		status = "disabled";
+	};
+
+	/*
+	 * Suspend-to-RAM controller: /arm-io/pmgr-child reg[32] (ps), [34] (pwrgate),
+	 * [42] + 0x4000 (cpu-start), [44] (cllt), [37] (cluster 0x300760000),
+	 * [40] + 0x800 (commit 0x3082d0800), /arm-io/wdt, [38] (aon-misc), [4] (wake),
+	 * nub-spmi0, [1] (ps-aon), nub-spmi-a0 notify-enable (+0x420),
+	 * [46] (pmc-voters), [2] + 0x24000/0x25000 (clk-perf/dcs),
+	 * [7]/[18] + 0x40f8 (acc-e/acc-p), /arm-io/mcc AMCC/SoC-NI/DCS windows,
+	 * [2] + 0x3c000/0x3c100 (mem-clk/clk-slots), and PMGR2 PSD / Awake-Exit.
+	 */
+	sleep: sleep-controller@300700000 {
+		compatible = "apple,t8152-sleep";
+		reg = <0x3 0x00700000 0x0 0x1c000>,
+		      <0x3 0x00724000 0x0 0x4000>,
+		      <0x3 0x00734000 0x0 0x10>,
+		      <0x3 0x00768000 0x0 0x54>,
+		      <0x3 0x00760000 0x0 0x4000>,
+		      <0x3 0x082d0800 0x0 0x4>,
+		      <0x3 0x082b0000 0x0 0x30>,
+		      <0x3 0x082b8000 0x0 0x1020>,
+		      <0x3 0x08004000 0x0 0x50>,
+		      /* SPMI gen 4: queue +0x200..0x220, notify enable/ack +0x420/+0x620 */
+		      <0x3 0x08714000 0x0 0x1000>,
+		      <0x3 0x08280000 0x0 0x20000>,
+		      /* nub-spmi-a0 notify enable word (gen 4: +0x420) */
+		      <0x3 0x08908420 0x0 0x4>,
+		      <0x3 0x02800000 0x0 0x10000>,
+		      <0x3 0x00024000 0x0 0x4>,
+		      <0x3 0x00025000 0x0 0x4>,
+		      <0x2 0x10e440f8 0x0 0x4>,
+		      <0x2 0x11e440f8 0x0 0x4>,
+		      <0x2 0x20028000 0x0 0x8>,
+		      <0x2 0x20068000 0x0 0x8>,
+		      <0x2 0x200a8000 0x0 0x8>,
+		      <0x2 0x200e8000 0x0 0x8>,
+		      <0x2 0x4f010000 0x0 0x104>,
+		      <0x2 0x50010000 0x0 0x104>,
+		      <0x2 0x51010000 0x0 0x104>,
+		      <0x2 0x52010000 0x0 0x104>,
+		      <0x2 0x53010000 0x0 0x104>,
+		      <0x2 0x54010000 0x0 0x104>,
+		      <0x2 0x21000580 0x0 0x104>,
+		      <0x2 0x21200580 0x0 0x104>,
+		      <0x2 0x21400580 0x0 0x104>,
+		      <0x2 0x21600580 0x0 0x104>,
+		      <0x2 0x21800580 0x0 0x104>,
+		      <0x2 0x21a00580 0x0 0x104>,
+		      <0x2 0x21c00580 0x0 0x104>,
+		      <0x2 0x21e00580 0x0 0x104>,
+		      <0x3 0x0003c000 0x0 0x4>,
+		      <0x3 0x0003c100 0x0 0x1040>,
+		      <0x2 0x2002a000 0x0 0x4004>,
+		      <0x2 0x2006a000 0x0 0x4004>,
+		      <0x2 0x200aa000 0x0 0x4004>,
+		      <0x2 0x200ea000 0x0 0x4004>,
+		      /* Power State Director (PSD) slots 0x00..0x8f, debug, and Awake-Exit check */
+		      <0x3 0x03a10000 0x0 0x9000>,
+		      <0x3 0x03520000 0x0 0x100>,
+		      <0x3 0x16010b00 0x0 0x100>;
+		reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
+			    "commit", "wdt", "aon-misc", "wake", "spmi",
+			    "ps-aon", "spmi-a0", "pmc-voters", "clk-perf", "dcs",
+			    "acc-e", "acc-p",
+			    "amcc0", "amcc1", "amcc2", "amcc3",
+			    "socni0", "socni1", "socni2", "socni3", "socni4", "socni5",
+			    "mcc0", "mcc1", "mcc2", "mcc3", "mcc4", "mcc5", "mcc6", "mcc7",
+			    "mem-clk", "clk-slots",
+			    "amcc-cfg0", "amcc-cfg1", "amcc-cfg2", "amcc-cfg3",
+			    "psd", "psd-dbg", "awake-check";
+		/*
+		 * J804 ADT /arm-io/soc-misc ap-wake-sources:
+		 * NUB.SPMI0.SW3 (165), SMC.CPUWakeupAP (181),
+		 * SMC.OutboxNotEmpty (237), MTP.OutboxNotEmpty (48).
+		 */
+		apple,wake-enable = <165 181 237 48>;
+		/* PMU RTC: peripheral source 2, routed through NUB.SPMI0.SW3 (wake source 165). */
+		apple,spmi-pmu-sources = <0x600 0x4>;
+		apple,display-coprocessors = <&dcp_sleep>, <&dcpext_iboot>, <&dcpext1_iboot>;
+		apple,apcie = <&apcie_shared>;
+		apple,pinctrl = <&pinctrl_ap>;
+		/* J804 ADT /arm-io/gpio0 no-restore-gpio-pins */
+		apple,pinctrl-skip-pins = <78 140 141 198 208>;
+	};
+
+	/*
+	 * Shared APCIe block windows from J804 ADT /arm-io/apcie:
+	 * reg[1] (rc), [2] (phy-block), [4] (phy-ip), [5] (axi2af),
+	 * [10] (radio-port), [12] (radio-lane), [0] (radio-cfg), [6] (clkgen),
+	 * [7] (cio3pll).
+	 */
+	apcie_shared: pcie-shared@38c000000 {
+		reg = <0x3 0x8c000000 0x0 0x4000>,
+		      <0x3 0x8f000000 0x0 0x40000>,
+		      <0x3 0x8f800000 0x0 0x20000>,
+		      <0x3 0x8e000000 0x0 0x24000>,
+		      <0x3 0x88028000 0x0 0x8000>,
+		      <0x3 0x8f010000 0x0 0x4000>,
+		      <0x1c 0xb0000000 0x0 0x1000>,
+		      <0x3 0x8d028000 0x0 0x4000>,
+		      <0x3 0x8d990000 0x0 0x2000>;
+		reg-names = "rc", "phy-block", "phy-ip", "axi2af",
+			    "radio-port", "radio-lane", "radio-cfg", "clkgen",
+			    "cio3pll";
+	};
+};
+
+&smc {
+	/*
+	 * Told of a deep sleep after SEP and peer coprocessors stop, matching
+	 * macOS entry order (MTP -> SEP -> SMC MBSE=slpa / AP_POWER -> CPUs).
+	 */
+	apple,sleep-late-notice;
+};

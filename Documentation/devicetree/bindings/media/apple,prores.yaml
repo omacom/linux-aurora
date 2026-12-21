@@ -99,7 +99,8 @@ allOf:
           minItems: 1
           items:
             - description: The engine's power domain
-            - description: Performance request held while the engine works
+            - description: Performance request or PMC rail floor held while the engine works
+            - description: Second PMC rail floor held while the engine works
 
         power-domain-names:
           minItems: 1

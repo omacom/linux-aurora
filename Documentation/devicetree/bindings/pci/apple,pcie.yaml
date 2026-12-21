@@ -220,6 +220,9 @@ properties:
     description: Initialization tuples for the oe-fabric register region.
 
   apple,tunable-axi2af:
+    oneOf:
+      - $ref: '#/$defs/tunable'
+      - $ref: '#/$defs/t6050-tunable'
     description: Register tuples for the controller's AXI bridge.
 
   apple,tunable-cio3pllcore:
@@ -239,12 +242,21 @@ properties:
     description: Initialization tuples for the shared PHY block's clock generator.
 
   apple,tunable-phy:
+    oneOf:
+      - $ref: '#/$defs/tunable'
+      - $ref: '#/$defs/t6050-tunable'
     description: Register tuples for the controller's PHY window.
 
   apple,tunable-phy-ip-pll:
+    oneOf:
+      - $ref: '#/$defs/tunable'
+      - $ref: '#/$defs/t6050-tunable'
     description: PLL register tuples relative to the controller's phy-ip window.
 
   apple,tunable-phy-ip-auspma:
+    oneOf:
+      - $ref: '#/$defs/tunable'
+      - $ref: '#/$defs/t6050-tunable'
     description: Lane register tuples relative to the controller's phy-ip window.
 
   apple,piodma:
@@ -501,7 +513,7 @@ allOf:
     then:
       properties:
         reg:
-          maxItems: 5
+          maxItems: 6
         interrupts:
           maxItems: 3
   - if:
@@ -675,6 +687,18 @@ allOf:
             properties:
               compatible:
                 contains:
+                  const: apple,t6031-pcie
+          then:
+            properties:
+              reg:
+                maxItems: 16
+              reg-names:
+                maxItems: 16
+              apple,tunable-phy: false
+        - if:
+            properties:
+              compatible:
+                contains:
                   const: apple,t8140-pcie
           then:
             properties:
@@ -784,7 +808,9 @@ allOf:
                     properties:
                       compatible:
                         contains:
-                          const: apple,t6030-pcie
+                          enum:
+                            - apple,t6030-pcie
+                            - apple,t6031-pcie
                   then:
                     properties:
                       reg:
@@ -846,12 +872,12 @@ allOf:
                         properties:
                           compatible:
                             contains:
-                              const: apple,pcie
+                              const: apple,t8103-pcie
                       then:
                         properties:
                           reg:
                             minItems: 3
-                            maxItems: 7
+                            maxItems: 6
                           reg-names:
                             minItems: 3
                             items:
@@ -860,22 +886,18 @@ allOf:
                               - const: port0
                               - const: port1
                               - const: port2
-                              - const: port3
                               - const: axi2af
                       else:
                         if:
                           properties:
                             compatible:
                               contains:
-                                const: apple,t6020-pcie-ge
+                                const: apple,pcie
                         then:
                           properties:
                             reg:
-                              maxItems: 5
-                        else:
-                          properties:
-                            reg:
-                              maxItems: 10
+                              minItems: 3
+                              maxItems: 7
                             reg-names:
                               minItems: 3
                               items:
@@ -885,10 +907,34 @@ allOf:
                                 - const: port1
                                 - const: port2
                                 - const: port3
-                                - const: phy0
-                                - const: phy1
-                                - const: phy2
-                                - const: phy3
+                                - const: axi2af
+                        else:
+                          if:
+                            properties:
+                              compatible:
+                                contains:
+                                  const: apple,t6020-pcie-ge
+                          then:
+                            properties:
+                              reg:
+                                maxItems: 5
+                          else:
+                            properties:
+                              reg:
+                                maxItems: 10
+                              reg-names:
+                                minItems: 3
+                                items:
+                                  - const: config
+                                  - const: rc
+                                  - const: port0
+                                  - const: port1
+                                  - const: port2
+                                  - const: port3
+                                  - const: phy0
+                                  - const: phy1
+                                  - const: phy2
+                                  - const: phy3
       patternProperties:
         "^pci@":
           properties:

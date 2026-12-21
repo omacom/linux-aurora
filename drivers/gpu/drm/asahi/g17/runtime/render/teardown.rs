@@ -20,8 +20,8 @@ impl RenderState {
     /// A pair whose commands all ran unstamped (`Pair::executed_for_kill`) counts as idle: only
     /// that kill releases it. So does a pair holding guilty work (`Pair::guilty_for_kill`): it
     /// runs only to hang the GPU again, and only the kill ends that.
-    pub(in crate::g17::runtime) fn teardown_idle(&self, context: &Arc<Context>, generation: u64) -> Result<bool> {
-        self.idle_for(context, Some(generation))
+    pub(in crate::g17::runtime) fn teardown_idle(&self, context: &Arc<Context>) -> Result<bool> {
+        self.idle_for(context, true)
     }
 
     /// As [`Self::teardown_idle`], for releasing `context`'s scheduler: a pair whose commands ran
@@ -29,12 +29,11 @@ impl RenderState {
     /// the firmware still links that work. A killed guilty pair counts once its groups went on
     /// the guilty proof (`Pair::guilty_released`), whether or not its rings were consumed.
     pub(in crate::g17::runtime) fn release_idle(&self, context: &Arc<Context>) -> Result<bool> {
-        self.idle_for(context, None)
+        self.idle_for(context, false)
     }
 
-    /// `kill`: the host's recovery generation for a kill decision, `None` for the scheduler
-    /// release. See [`counts_idle`].
-    fn idle_for(&self, context: &Arc<Context>, kill: Option<u64>) -> Result<bool> {
+    /// `kill`: for a kill decision, not the scheduler release. See [`counts_idle`].
+    fn idle_for(&self, context: &Arc<Context>, kill: bool) -> Result<bool> {
         // A pair that changed owner keeps running this scheduler's queues until
         // the new owner's first command leaves it, whichever context owns it now.
         let scheduler = Some(context.scheduler_va());
@@ -57,10 +56,10 @@ impl RenderState {
             }
             if let Some(pair) = entry.pair.as_ref() {
                 let idle = pair.idle_for_context(context)?;
-                let guilty = kill.is_some_and(|generation| pair.guilty_for_kill(context, generation));
-                if !counts_idle(kill.is_none(), context.kill_published(), idle, pair.executed_for_kill(context),
-                                guilty, pair.guilty_released())
-                {
+                let guilty = kill && pair.guilty_for_kill(context);
+                let executed = pair.executed_for_kill(context);
+                let released = pair.guilty_released();
+                if !counts_idle(!kill, context.kill_published(), idle, executed, guilty, released) {
                     return Ok(false);
                 }
             }

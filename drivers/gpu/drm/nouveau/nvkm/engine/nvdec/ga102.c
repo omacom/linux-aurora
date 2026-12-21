@@ -38,6 +38,9 @@ ga102_nvdec_flcn = {
 static const struct nvkm_nvdec_func
 ga102_nvdec = {
 	.flcn = &ga102_nvdec_flcn,
+	.sclass = {
+		{}
+	},
 };
 
 static int

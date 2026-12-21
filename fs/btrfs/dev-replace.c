@@ -1357,6 +1357,21 @@ void btrfs_bio_counter_sub(struct btrfs_fs_info *fs_info, s64 amount)
 	cond_wake_up_nomb(&fs_info->dev_replace.replace_wait);
 }
 
+/*
+ * A mapped parent already holds a count until the final piece is
+ * submitted and completes. Charge its children without waiting for
+ * device replacement, which can itself be waiting for that parent.
+ */
+void btrfs_bio_counter_inc_split(struct btrfs_fs_info *fs_info)
+{
+	/*
+	 * A zero batch serializes this charge against percpu_counter_sum().
+	 * Otherwise a concurrent drain could miss the local increment but
+	 * see the matching decrement on a different CPU.
+	 */
+	percpu_counter_add_batch(&fs_info->dev_replace.bio_counter, 1, 0);
+}
+
 void btrfs_bio_counter_inc_blocked(struct btrfs_fs_info *fs_info)
 {
 	while (1) {
@@ -1365,7 +1380,13 @@ void btrfs_bio_counter_inc_blocked(struct btrfs_fs_info *fs_info)
 				     &fs_info->fs_state)))
 			break;
 
-		btrfs_bio_counter_dec(fs_info);
+		/*
+		 * Migration can put the rollback on a different CPU. Serialize
+		 * it with the drain so a scan that missed the increment cannot
+		 * include just the decrement.
+		 */
+		percpu_counter_add_batch(&fs_info->dev_replace.bio_counter, -1, 0);
+		cond_wake_up(&fs_info->dev_replace.replace_wait);
 		wait_event(fs_info->dev_replace.replace_wait,
 			   !test_bit(BTRFS_FS_STATE_DEV_REPLACING,
 				     &fs_info->fs_state));

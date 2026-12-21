@@ -302,9 +302,12 @@ patternProperties:
       apple,smc:
         $ref: /schemas/types.yaml#/definitions/phandle
         description:
-          The SMC, whose package power reading the low-power platform profile
-          holds the CPU clusters to, and which the performance profile tells
-          about High Power mode on Macs that have it.
+          The SMC, whose package power reading (apple,power-key-id) the
+          low-power platform profile holds the CPU clusters to, whose CPU
+          cluster rail readings (apple,sustained-power-key-ids) the sustained
+          all-core CPU power limit regulates against, and which the
+          performance/low-power profiles notify on Macs that support those
+          records.
 
       apple,high-power-mode:
         type: boolean
@@ -328,6 +331,32 @@ patternProperties:
           pkg-lpm-power-target. With apple,smc, the profile holds the SMC's
           apple,power-key-id reading at it with the CPU clusters' ceilings
           (and, with apple,low-power-gpu-cap, the GPU's power budget).
+
+      apple,sustained-power-key-ids:
+        $ref: /schemas/types.yaml#/definitions/string-array
+        minItems: 1
+        maxItems: 4
+        items:
+          pattern: "^[A-Za-z0-9#!]{4}$"
+        description:
+          Four-character SMC keys of the CPU cluster power rails (each a
+          float in watts) summed by the sustained all-core CPU power limit to
+          exclude GPU and display power. Required with apple,sustained-power-mw.
+
+      apple,sustained-power-mw:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description:
+          Sustained all-core CPU power target in milliwatts applied outside
+          the low-power platform profile (both balanced and performance
+          profiles, on AC and battery). Requires apple,smc and
+          apple,sustained-power-key-ids. While all-core load holds a faster
+          cluster, the driver polls and sums the SMC's
+          apple,sustained-power-key-ids readings every 100 ms and steps faster
+          clusters' frequency ceilings between their all-core ceiling and
+          their sustained frequency floor (apple,sustained-frequency-min-mhz,
+          or max(low-power ceiling, half of max frequency) if unset),
+          holding the cap for 200 ms after the last busy window before
+          releasing.
 
       apple,power-key-id:
         $ref: /schemas/types.yaml#/definitions/string
@@ -442,6 +471,11 @@ patternProperties:
         - apple,gpu-busy-permille
       apple,gpu-busy-permille:
         - apple,gpu-busy-memory-states
+      apple,sustained-power-mw:
+        - apple,smc
+        - apple,sustained-power-key-ids
+      apple,sustained-power-key-ids:
+        - apple,sustained-power-mw
 
     required:
       - compatible

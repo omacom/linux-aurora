@@ -223,10 +223,10 @@ static ssize_t agx_stats_show(struct device *dev,
 /*
  * GPU memory held by the driver, in bytes: user objects created (committed)
  * and held by the GPU (resident), held kernel objects, the limits that admit
- * user objects (0: none), the number of refused creations, and the size of
- * the user objects that userspace asked to keep resident (user_kept), whether
- * their memory is held at the moment or not. The request is a hint: when
- * reclaim releases idle memory of a VM, its kept objects go after the others
+ * user objects (0: none), the number of refused reservations and charge
+ * transfers, and the size of the user objects that userspace asked to keep
+ * resident (user_kept), whether their memory is held at the moment or not.
+ * When reclaim releases idle memory of a VM, its kept objects go last
  * (see DRM_IOCTL_ASAHI_GEM_RESIDENCY).
  */
 static ssize_t gpu_memory_show(struct device *dev,

@@ -3,6 +3,7 @@
  * Included by apple-sio.c: the checks sio_recv_msg() applies to the tag and
  * the channel a firmware message names, and when an ended transfer is freed.
  */
+#include <linux/iopoll.h>
 #include <kunit/device.h>
 #include <kunit/test-bug.h>
 #include <kunit/test.h>
@@ -105,6 +106,7 @@ static struct sio_data *sio_test_alloc(struct kunit *test, int nchannels)
 		chan->host = sio;
 		chan->no = i;
 		spin_lock_init(&chan->vc.lock);
+		INIT_LIST_HEAD(&chan->vc.desc_issued);
 		INIT_LIST_HEAD(&chan->retired);
 		INIT_LIST_HEAD(&chan->dead);
 		init_waitqueue_head(&chan->drained);
@@ -445,6 +447,191 @@ static void sio_cancel_tag_test(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, test_taint(TAINT_WARN));
 }
 
+struct sio_config_client {
+	struct sio_chan *chan;
+	struct dma_slave_config config;
+	struct work_struct work;
+	struct kunit *test;
+	struct task_struct *task;
+	struct completion entered;
+	struct completion sent;
+	u64 msg;
+	int result;
+	bool auto_ack;
+};
+
+static int sio_test_config_send(struct sio_data *sio, u64 msg, bool atomic)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct sio_config_client *clients = test->priv;
+	u8 ep = FIELD_GET(SIOMSG_EP, msg);
+	u8 tag = FIELD_GET(SIOMSG_TAG, msg);
+
+	if (ep >= sio->nchannels)
+		return -EINVAL;
+
+	KUNIT_EXPECT_EQ(test, msg, sio_test_msg(MSG_CONFIGURE, tag, ep));
+	KUNIT_EXPECT_TRUE(test, sio_tag_outstanding(sio, tag));
+	KUNIT_EXPECT_FALSE(test, atomic);
+	KUNIT_EXPECT_GT(test, atomic_read(&sio->dev->power.usage_count), 1);
+	clients[ep].msg = msg;
+	complete(&clients[ep].sent);
+	if (clients[ep].auto_ack)
+		sio_recv_msg(sio, EP_SIO, sio_test_msg(MSG_ACK, tag, ep));
+	return 0;
+}
+
+static int sio_test_configure(struct sio_config_client *client)
+{
+	return sio_device_config(&client->chan->vc.chan, &client->config);
+}
+
+static void sio_test_config_work(struct work_struct *work)
+{
+	struct sio_config_client *client = container_of(work, struct sio_config_client, work);
+
+	current->kunit_test = client->test;
+	client->task = current;
+	complete(&client->entered);
+	client->result = sio_test_configure(client);
+	current->kunit_test = NULL;
+}
+
+static void sio_test_cancel_config(void *work)
+{
+	cancel_work_sync(work);
+}
+
+static struct sio_config_client *sio_test_config_clients(struct kunit *test)
+{
+	struct sio_data *sio = sio_test_alloc(test, 2);
+	struct sio_config_client *clients;
+	int i;
+
+	sio->hw = &sio_hw_t6030;
+	sio->cfg_word4 = sio->hw->cfg_word4;
+	sio->fifo_threshold = sio->hw->fifo_threshold;
+	sio->shmem = kunit_kzalloc(test, SIO_SHMEM_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio->shmem);
+	mutex_init(&sio->config_lock);
+	clients = kunit_kcalloc(test, 2, sizeof(*clients), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, clients);
+	test->priv = clients;
+	kunit_activate_static_stub(test, sio_send_message, sio_test_config_send);
+	for (i = 0; i < 2; i++) {
+		clients[i].test = test;
+		clients[i].chan = &sio->channels[i];
+		init_completion(&clients[i].entered);
+		init_completion(&clients[i].sent);
+		INIT_WORK(&clients[i].work, sio_test_config_work);
+		KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, sio_test_cancel_config,
+								&clients[i].work), 0);
+	}
+	clients[0].config.dst_addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES;
+	clients[1].config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+	return clients;
+}
+
+static void sio_test_check_config(struct kunit *test, const void *record, u32 shape)
+{
+	const struct sio_shmem_chan_config expected = {
+		.datashape = shape,
+		.fifo = 0x800,
+		.threshold = sio_hw_t6030.fifo_threshold,
+		.limit = sio_hw_t6030.cfg_word4,
+	};
+
+	KUNIT_EXPECT_MEMEQ(test, record, &expected, sizeof(expected));
+}
+
+static void sio_test_config_ack(struct sio_config_client *client)
+{
+	u8 tag = FIELD_GET(SIOMSG_TAG, client->msg);
+
+	sio_recv_msg(client->chan->host, EP_SIO, sio_test_msg(MSG_ACK, tag, client->chan->no));
+}
+
+static void sio_config_concurrent_test(struct kunit *test)
+{
+	struct sio_config_client *a = sio_test_config_clients(test), *b = a + 1;
+	struct sio_data *sio = a->chan->host;
+	unsigned long inactive;
+
+	queue_work(system_unbound_wq, &a->work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&a->sent, HZ), 0);
+	queue_work(system_unbound_wq, &b->work);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&b->entered, HZ), 0);
+
+	/* Delay the first firmware read until the second caller has blocked or sent. */
+	KUNIT_ASSERT_EQ(test, read_poll_timeout(wait_task_inactive, inactive,
+						inactive || completion_done(&b->sent),
+						100, USEC_PER_SEC, false, b->task,
+						TASK_UNINTERRUPTIBLE), 0);
+	KUNIT_EXPECT_FALSE(test, completion_done(&b->sent));
+	sio_test_check_config(test, sio->shmem, 1);
+	sio_test_config_ack(a);
+
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&b->sent, HZ), 0);
+	sio_test_check_config(test, sio->shmem, 2);
+	sio_test_config_ack(b);
+	flush_work(&a->work);
+	flush_work(&b->work);
+	KUNIT_EXPECT_EQ(test, a->result, 0);
+	KUNIT_EXPECT_EQ(test, b->result, 0);
+	KUNIT_EXPECT_TRUE(test, a->chan->configured);
+	KUNIT_EXPECT_TRUE(test, b->chan->configured);
+	sio_test_check_config(test, &a->chan->cfg, 1);
+	sio_test_check_config(test, &b->chan->cfg, 2);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sio->dev->power.usage_count), 1);
+}
+
+static void sio_test_config_timeout(struct kunit *test, bool reset)
+{
+	struct sio_config_client *a = sio_test_config_clients(test), *b = a + 1;
+	struct sio_data *sio = a->chan->host;
+	u8 tag;
+
+	KUNIT_ASSERT_EQ(test, sio_test_configure(a), -ETIME);
+	tag = FIELD_GET(SIOMSG_TAG, a->msg);
+	KUNIT_ASSERT_TRUE(test, test_bit(tag, sio->tags.stale));
+	KUNIT_EXPECT_EQ(test, atomic_read(&sio->dev->power.usage_count), 1);
+
+	/* An ACK on the wrong endpoint cannot release the shared record. */
+	sio_recv_msg(sio, EP_SIO, sio_test_msg(MSG_ACK, tag, b->chan->no));
+	b->auto_ack = true;
+	KUNIT_EXPECT_EQ(test, sio_test_configure(b), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, completion_done(&b->sent));
+	sio_test_check_config(test, sio->shmem, 1);
+	KUNIT_EXPECT_FALSE(test, a->chan->configured);
+	KUNIT_EXPECT_FALSE(test, b->chan->configured);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sio->dev->power.usage_count), 1);
+
+	if (reset)
+		sio_release_stale(sio);
+	else
+		sio_test_config_ack(a);
+
+	KUNIT_ASSERT_EQ(test, sio_test_configure(b), 0);
+	KUNIT_EXPECT_TRUE(test, completion_done(&b->sent));
+	sio_test_check_config(test, sio->shmem, 2);
+	KUNIT_EXPECT_FALSE(test, a->chan->configured);
+	KUNIT_EXPECT_TRUE(test, b->chan->configured);
+	sio_test_check_config(test, &b->chan->cfg, 2);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(sio->tags.allocated, SIO_NTAGS));
+	KUNIT_EXPECT_EQ(test, sio->tags.nstale, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&sio->dev->power.usage_count), 1);
+}
+
+static void sio_config_late_ack_test(struct kunit *test)
+{
+	sio_test_config_timeout(test, false);
+}
+
+static void sio_config_reset_test(struct kunit *test)
+{
+	sio_test_config_timeout(test, true);
+}
+
 static struct kunit_case sio_msg_test_cases[] = {
 	KUNIT_CASE(sio_recv_msg_checks_tag_and_channel_test),
 	KUNIT_CASE(sio_reply_endpoint_test),
@@ -453,6 +640,9 @@ static struct kunit_case sio_msg_test_cases[] = {
 	KUNIT_CASE(sio_late_reply_test),
 	KUNIT_CASE(sio_stale_tags_bounded_test),
 	KUNIT_CASE(sio_cancel_tag_test),
+	KUNIT_CASE(sio_config_concurrent_test),
+	KUNIT_CASE(sio_config_late_ack_test),
+	KUNIT_CASE(sio_config_reset_test),
 	{}
 };
 

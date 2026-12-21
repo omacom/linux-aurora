@@ -192,18 +192,54 @@ pub(crate) fn build_ta_registers_into(
     out: &mut [RegisterWrite; 82],
     common: &[RegisterWrite; 73],
 ) -> Result {
+    let written = build_ta_registers_len_into(p, controls, free_list_slot, out, common)?;
+    if written != out.len() {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// The register layout selects the SCS size, tail and driver section for
+/// both stages. Gen1 has a fixed tail and no separate driver register.
+fn scs_registers(
+    scs: crate::g17::render_resources::StageScratch,
+    gen1: bool,
+) -> Result<(u64, u64, u64)> {
+    if gen1 {
+        let scratch = scs.scratch.gen1(scs.auxiliary_allocation)?;
+        Ok((scratch.size_word(), scratch.tail_word(), 0))
+    } else {
+        Ok((
+            scs.scratch.size_word(),
+            u64::from(scs.auxiliary_allocation),
+            scs.scratch.driver_word(),
+        ))
+    }
+}
+
+fn build_ta_registers_len_into(
+    p: &RenderPass,
+    controls: &M5RenderControls,
+    free_list_slot: u32,
+    out: &mut [RegisterWrite; 82],
+    common: &[RegisterWrite; 73],
+) -> Result<usize> {
     if controls.ta_dispatch_control & 1 != 0 {
         return Err(EINVAL);
     }
 
     tile_state(p, controls.fragment_tile_flags)?;
-    let mut out = RegisterWriter { values: out, count: 0 };
+    let g17p = controls.board.g17p_regs();
+    let scs = controls.ta.scs;
+    let intersection = scs.intersection.register_words(g17p)?;
+    let (size, tail, driver) = scs_registers(scs, g17p)?;
+    let expected = if g17p { 76 } else { 82 };
+    let mut out = RegisterWriter { values: &mut out[..expected], count: 0 };
     for mut register in common.iter().copied() {
         match register.reg {
             0x0a309 | 0x0a5a1 | 0x0d419 => continue,
-            // A fixed word of the TA program. Sample locations are bound by
-            // their own register.
-            0x10131 => register.value = 0x88,
+            // A fixed word of the M5 TA program; G17P silicon keeps msaa_control from common.
+            0x10131 if !g17p => register.value = 0x88,
             0x1c8f8 => {
                 out.push(0x0d499, controls.ta.resource_flags)?;
                 out.push(0x0d419, controls.ta.resource_control)?;
@@ -213,7 +249,7 @@ pub(crate) fn build_ta_registers_into(
                 register.value =
                     super::compute::dispatch_control(controls.board, controls.ta_tile_control);
             }
-            0x10171 => {
+            0x10171 if !g17p => {
                 for (number, source) in [(0x1ca50, 0x101b9), (0x1ca58, 0x10149), (0x1ca60, 0x10141)]
                 {
                     out.push(number, value(common, source)?)?;
@@ -222,27 +258,31 @@ pub(crate) fn build_ta_registers_into(
                 out.push(0x1ca78, tile_blocks(p.height))?;
                 out.push(0x1ca68, value(common, 0x1c081)?)?;
             }
-            0x1c069 => register.value = tile_blocks(p.width),
-            0x1c071 => register.value = tile_blocks(p.height),
+            // M5 encodes 0x1c069/0x1c071 with 10-bit fields; G17P silicon uses 9-bit fields
+            // already populated in `common`.
+            0x1c069 if !g17p => register.value = tile_blocks(p.width),
+            0x1c071 if !g17p => register.value = tile_blocks(p.height),
             0x1c898 => {
                 if register.value > 1 {
                     return Err(EINVAL);
                 }
-                register.value |= controls.ta_dispatch_control;
+                if !g17p {
+                    register.value |= controls.ta_dispatch_control;
+                }
             }
-            0x101c9 => register.value = controls.ta.scs.scratch.size_word(),
-            0xd471 => register.value = u64::from(controls.ta.scs.auxiliary_allocation),
+            0x101c9 => register.value = size,
+            0xd471 => register.value = tail,
             0x1a0f1 => register.value = controls.ta.scs.scratch.stack_word(),
-            0x1a099 => register.value = controls.ta.scs.intersection.words()[0],
-            0x1a0a1 => register.value = controls.ta.scs.intersection.words()[1],
-            0x1a069 => register.value = controls.ta.scs.intersection.words()[2],
-            0x1a071 => register.value = controls.ta.scs.intersection.words()[3],
-            0x1a0c9 => register.value = controls.ta.scs.intersection.words()[4],
-            0x1a0d1 => register.value = controls.ta.scs.intersection.words()[5],
+            0x1a099 => register.value = intersection[0],
+            0x1a0a1 => register.value = intersection[1],
+            0x1a069 => register.value = intersection[2],
+            0x1a071 => register.value = intersection[3],
+            0x1a0c9 => register.value = intersection[4],
+            0x1a0d1 => register.value = intersection[5],
             0x10799 => {
                 register.value = controls.ta.scs.scratch.window_word()
                     | (register.value & (1 << 25));
-                out.push(0x1a149, controls.ta.scs.scratch.driver_word())?;
+                out.push(0x1a149, driver)?;
             },
             0x10209 => {
                 out.push(0x0a739, 0)?;
@@ -257,7 +297,8 @@ pub(crate) fn build_ta_registers_into(
             out.push(0x0a739, 0)?;
         }
     }
-    out.finish()
+    out.finish()?;
+    Ok(expected)
 }
 
 pub(crate) fn build_fragment_registers_into(
@@ -267,20 +308,31 @@ pub(crate) fn build_fragment_registers_into(
     out: &mut [RegisterWrite; 90],
     common: &[RegisterWrite; 89],
 ) -> Result {
+    let g17p = controls.board.g17p_regs();
+    let scs = controls.fragment.scs;
+    let intersection = scs.intersection.register_words(g17p)?;
+    let (size, tail, driver) = scs_registers(scs, g17p)?;
     let geometry = tile_state(p, controls.fragment_tile_flags)?;
     let mut out = RegisterWriter { values: out, count: 0 };
     let mut dispatch_writes = 0;
     let mut tile_writes = 0;
     for mut register in common.iter().copied() {
         match register.reg {
-            0x0a301 | 0x15109 | 0x15101 | 0x160a8 | 0x0a5a9 | 0x0d429 => continue,
-            0x100b1 => register.reg = 0x16469,
-            0x100d9 => register.reg = 0x16471,
+            0x0a301 | 0x160a8 | 0x0a5a9 | 0x0d429 => continue,
+            0x15109 | 0x15101 if !g17p => continue,
+            0x100b1 if !g17p => register.reg = 0x16469,
+            0x100d9 if !g17p => register.reg = 0x16471,
             0x100b8 => {
-                register.reg = 0x16138;
+                if !g17p {
+                    register.reg = 0x16138;
+                }
                 register.value = super::compute::dispatch_control(controls.board, register.value);
             }
-            0x10791 => {
+            0x10791 if g17p && scs.scratch.enabled() => {
+                // common was built without SCS. Preserve its raster state.
+                register.value = (register.value & !(0x1ff << 16)) | scs.scratch.window_word();
+            }
+            0x10791 if !g17p => {
                 let scratch = controls.fragment.scs.scratch;
                 register.value = if scratch.enabled() {
                     (controls.fragment_raster_control | (1 << 24)) & 0x200001000204
@@ -288,15 +340,15 @@ pub(crate) fn build_fragment_registers_into(
                         | (controls.fragment_raster_control & (1 << 25))
                 } else { controls.fragment_raster_control };
             },
-            0x101c1 => register.value = controls.fragment.scs.scratch.size_word(),
-            0xd469 => register.value = u64::from(controls.fragment.scs.auxiliary_allocation),
+            0x101c1 => register.value = size,
+            0xd469 => register.value = tail,
             0x1a0f9 => register.value = controls.fragment.scs.scratch.stack_word(),
-            0x1a0a9 => register.value = controls.fragment.scs.intersection.words()[0],
-            0x1a0b1 => register.value = controls.fragment.scs.intersection.words()[1],
-            0x1a079 => register.value = controls.fragment.scs.intersection.words()[2],
-            0x1a081 => register.value = controls.fragment.scs.intersection.words()[3],
-            0x1a0d9 => register.value = controls.fragment.scs.intersection.words()[4],
-            0x1a0e1 => register.value = controls.fragment.scs.intersection.words()[5],
+            0x1a0a9 => register.value = intersection[0],
+            0x1a0b1 => register.value = intersection[1],
+            0x1a079 => register.value = intersection[2],
+            0x1a081 => register.value = intersection[3],
+            0x1a0d9 => register.value = intersection[4],
+            0x1a0e1 => register.value = intersection[5],
             0x15321 => {
                 out.push(0x0d491, controls.fragment.resource_flags)?;
                 out.push(0x0d429, controls.fragment.resource_control)?;
@@ -304,7 +356,9 @@ pub(crate) fn build_fragment_registers_into(
             }
             0x16068 => {
                 tile_writes += 1;
-                if tile_writes == 1 {
+                // M5 encodes 0x16068 tile state with <<42/<<52/<<26; G17P silicon uses
+                // <<44/<<53/<<28 already populated in `common`.
+                if tile_writes == 1 && !g17p {
                     register.value = geometry;
                 }
             }
@@ -317,7 +371,7 @@ pub(crate) fn build_fragment_registers_into(
                     continue;
                 }
             }
-            0x160e0 => out.push(0x1a151, controls.fragment.scs.scratch.driver_word())?,
+            0x160e0 => out.push(0x1a151, driver)?,
             0x10211 => {
                 out.push(0x0a741, controls.fragment_event_control)?;
                 register.value = controls.fragment.work_key;
@@ -327,7 +381,7 @@ pub(crate) fn build_fragment_registers_into(
             _ => {}
         }
         out.push(register.reg, register.value)?;
-        if register.reg == 0x15381 {
+        if !g17p && register.reg == 0x15381 {
             out.push(0x153b1, controls.store_pipeline_2_bind)?;
             out.push(0x153b9, controls.store_pipeline_2)?;
         }
@@ -463,12 +517,18 @@ pub(crate) fn fragment_main_with_scratch_into(p: &RenderPass, common: &[Register
 pub(crate) fn fragment_main_forms_into(p: &RenderPass, common: &[RegisterWrite],
     dispatch: FragmentDispatch, descriptor_flag: u8, scs: bool, j813: bool,
     out: &mut [RegisterWrite]) -> Result {
+    fragment_main_silicon_into(p, common, dispatch, descriptor_flag, scs, j813, false, out)
+}
+
+fn fragment_main_silicon_into(p: &RenderPass, common: &[RegisterWrite],
+    dispatch: FragmentDispatch, descriptor_flag: u8, scs: bool, j813: bool, g17p: bool,
+    out: &mut [RegisterWrite]) -> Result {
 
     let mut n = 0;
     let mut tile = 0;
     for mut r in common.iter().copied() {
 
-        if r.reg == 0x10051 {
+        if r.reg == 0x10051 && !g17p {
             r.value = isp_sample_control(p);
         }
         if r.reg == 0x16068 {
@@ -507,17 +567,20 @@ pub(crate) fn isp_sample_control(p: &RenderPass) -> u64 {
 }
 
 fn partial<const N: usize>(common: &[RegisterWrite], insert_after: u32,
-    c: &M5RenderControls, load: bool, out: &mut [RegisterWrite; N]) -> Result {
-    let mut w = RegisterWriter { values: out, count: 0 };
+    c: &M5RenderControls, load: bool, out: &mut [RegisterWrite; N]) -> Result<usize> {
+    let g17p = c.board.g17p_regs();
+    let expected = if g17p { N - 2 } else { N };
+    let mut w = RegisterWriter { values: &mut out[..expected], count: 0 };
     for r in common.iter().copied() {
         if r.reg == 0x15359 { continue; }
         w.push(r.reg, r.value | if r.reg == 0x10039 { c.partial_tile_flags } else { 0 })?;
-        if r.reg == insert_after {
+        if !g17p && r.reg == insert_after {
             w.push(0x153b1, if load { c.store_pipeline_2_bind } else { c.partial_store_pipeline_2_bind })?;
             w.push(0x153b9, if load { c.store_pipeline_2 } else { c.partial_store_pipeline_2 })?;
         }
     }
-    w.finish()
+    w.finish()?;
+    Ok(expected)
 }
 
 /// Caller-owned assembly scratch. All resource addresses come from RenderArgs.
@@ -528,8 +591,11 @@ pub(crate) struct Workspace {
     pub(crate) fragment: [RegisterWrite; 94],
     pub(crate) fragment_count: usize,
     pub(crate) store: [RegisterWrite; 17],
+    pub(crate) store_count: usize,
     pub(crate) resume: [RegisterWrite; 24],
+    pub(crate) resume_count: usize,
     pub(crate) load: [RegisterWrite; 12],
+    pub(crate) load_count: usize,
     // Assemble in normal cached memory. Firmware command mappings on M5
     // are write-combined and must not be used for header read/modify/write.
     pub(crate) encoded_ta: [u8; super::render::M5_TA_COMMAND_BYTES],
@@ -587,35 +653,36 @@ impl Workspace {
         let mut c = *controls;
         c.ta.work_key = super::super::work_key(r.context_id, args.ta.state_word);
         c.fragment.work_key = super::super::work_key(r.context_id, args.fragment.state_word);
-        let ta: &mut [RegisterWrite;82] = (&mut self.base[..82]).try_into().map_err(|_| EINVAL)?;
-        build_ta_registers_into(p, &c, r.free_list_slot, ta, &self.common.ta)?;
+        let ta: &mut [RegisterWrite; 82] = (&mut self.base[..82]).try_into().map_err(|_| EINVAL)?;
+        let ta_len = build_ta_registers_len_into(p, &c, r.free_list_slot, ta, &self.common.ta)?;
         let mut extra = extra;
         extra.scs_bracket |= u8::from(c.ta.scs.scratch.enabled());
         extra.j813 = c.board.j813_forms();
-        tiling_with_scratch_into(ta, extra, r.mesh_storage, &mut self.ta)?;
+        tiling_with_scratch_into(&self.base[..ta_len], extra, r.mesh_storage, &mut self.ta)?;
         self.ta.set_lifecycle((u64::from(inputs.ta.predecessor_id) << 32) | u64::from(inputs.ta.completion.key as u32));
         c.fragment_tile_flags = (c.fragment_tile_flags & !0x7ffff) | 0x36011
             | (u64::from(inputs.fragment.empty_tile_flags[3] & 1) << 18);
         let j813 = c.board.j813_forms();
+        let g17p = c.board.g17p_regs();
         if j813 {
             // macOS 27.0's J813 fragment program writes 0xa741 = 0 at entry.
             c.fragment_event_control = 0;
         }
         build_fragment_registers_into(p, &c, r.free_list_slot, &mut self.base, &self.common.fragment)?;
         self.fragment_count = if j813 { 90 } else { 92 } + usize::from(c.fragment.scs.scratch.enabled()) * 2;
-        fragment_main_forms_into(p, &self.base, dispatch, inputs.fragment.empty_tile_flags[3],
-            c.fragment.scs.scratch.enabled(), j813, &mut self.fragment[..self.fragment_count])?;
+        fragment_main_silicon_into(p, &self.base, dispatch, inputs.fragment.empty_tile_flags[3],
+            c.fragment.scs.scratch.enabled(), j813, g17p, &mut self.fragment[..self.fragment_count])?;
         for reg in &mut self.fragment[..self.fragment_count] {
             if matches!(reg.reg, 0x160e0 | 0x1499 | 0xa341) {
                 reg.value = (u64::from(inputs.fragment.predecessor_id) << 32) | u64::from(inputs.fragment.completion.key as u32);
             }
         }
         if inputs.fragment.short_partial_programs & 1 == 0 {
-            partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
+            self.store_count = partial(&self.common.store, 0x15381, &c, false, &mut self.store)?;
             // The ordinary SPM store takes its own empty-tile flag, independent
             // of main empty-tile processing and of the SPM load's flag. Stored
             // ZLS surfaces still force empty-tile processing in the store.
-            for register in &mut self.store {
+            for register in &mut self.store[..self.store_count] {
                 if register.reg == 0x10039 {
                     let empty = inputs.fragment.empty_tile_flags[1] & 1 != 0
                         || p.depth.va != 0 || p.stencil.va != 0;
@@ -623,21 +690,25 @@ impl Workspace {
                         | (u64::from(empty) << 16);
                 }
             }
-            partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
+            self.resume_count = partial(&self.common.resume, 0x15381, &c, false, &mut self.resume)?;
             // The load phase uses the primary normal store binding.
             // Normal EOT values are in the main array, before any adaptation.
             c.store_pipeline_2_bind = self.common.fragment[2].value << 32;
             c.store_pipeline_2 = self.common.fragment[3].value;
-            partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
+            self.load_count = partial(&self.common.load, 0x15309, &c, true, &mut self.load)?;
             // The SPM load phase takes its empty-tile policy from its own flag,
             // which the fragment command also carries. It differs from the main
             // and partial-store policy for multisample resolve passes.
-            for register in &mut self.load {
+            for register in &mut self.load[..self.load_count] {
                 if register.reg == 0x10039 {
                     register.value = (register.value & !(1 << 16))
                         | (u64::from(inputs.fragment.empty_tile_flags[2] & 1) << 16);
                 }
             }
+        } else {
+            self.store_count = 0;
+            self.resume_count = 0;
+            self.load_count = 0;
         }
         Ok(())
     }
@@ -693,7 +764,16 @@ pub(crate) fn apply_pass(args: &RenderArgs<'_>, c: &M5RenderControls,
     f.depth_stride=p.depth.stride;f.stencil_stride=p.stencil.stride;
     f.depth_compression_va=p.depth.compression_va;f.depth_compression_stride=p.depth.compression_stride;
     f.stencil_compression_va=p.stencil.compression_va;f.stencil_compression_stride=p.stencil.compression_stride;
-    f.sample_aux_flags=[isp_sample_control(p),c.aux_fb_flags];
+    let sample_control = if c.board.g17p_regs() {
+        (u64::from(p.sample_size)
+            * u64::from(p.utile_width)
+            * u64::from(p.utile_height)
+            * (1u64 << p.samples_log2))
+            .div_ceil(2048)
+    } else {
+        isp_sample_control(p)
+    };
+    f.sample_aux_flags=[sample_control,c.aux_fb_flags];
     f.size_aux_control=[u64::from(p.width)|(u64::from(p.height)<<32),c.aux_fb_control];
     f.eot_program=[spec(p.eot_rsrc_spec)<<32,eot];
     f.partial_eot_program=[spec(p.partial_eot_rsrc_spec)<<32,peot];

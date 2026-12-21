@@ -157,7 +157,7 @@
 /arm-io/apciec0/pcic0-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
 /arm-io/dart-apciec0 0x2a4000000 -> /pcie-tunnel-0/iommu@2a4000000
 /arm-io/dart-apciec0/mapper-apciec0-piodma - -> /pcie-tunnel-0/iommu@2a4000000
-/arm-io/apciec0-piodma 0x2a4068000 -> /soc/dma-controller@2a4068000
+/arm-io/apciec0-piodma 0x2a4068000 -> /pcie-tunnel-0/dma@2a4068000
 /arm-io/acio0 0x2a1f00000 -> /soc@200000000/acio@2a1ac0000/nhi@f00000
 /arm-io/dart-acio0 0x2a1a80000 -> /soc@200000000/acio@2a1ac0000/iommu@a80000
 /arm-io/dart-acio0/mapper-acio0-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
@@ -190,7 +190,7 @@
 /arm-io/apciec1/pcic1-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
 /arm-io/dart-apciec1 0x2ac000000 -> /pcie-tunnel-1/iommu@2ac000000
 /arm-io/dart-apciec1/mapper-apciec1-piodma - -> /pcie-tunnel-1/iommu@2ac000000
-/arm-io/apciec1-piodma 0x2ac068000 -> /soc/dma-controller@2ac068000
+/arm-io/apciec1-piodma 0x2ac068000 -> /pcie-tunnel-1/dma@2ac068000
 /arm-io/acio1 0x2a9f00000 -> /soc@200000000/acio@2a9ac0000/nhi@f00000
 /arm-io/dart-acio1 0x2a9a80000 -> /soc@200000000/acio@2a9ac0000/iommu@a80000
 /arm-io/dart-acio1/mapper-acio1-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.
@@ -223,7 +223,7 @@
 /arm-io/apciec2/pcic2-bridge - -> WAIVED: PCI root-port topology; PCIe controller hardware is inventoried separately.
 /arm-io/dart-apciec2 0x384000000 -> /pcie-tunnel-2/iommu@384000000
 /arm-io/dart-apciec2/mapper-apciec2-piodma - -> /pcie-tunnel-2/iommu@384000000
-/arm-io/apciec2-piodma 0x384068000 -> /soc/dma-controller@384068000
+/arm-io/apciec2-piodma 0x384068000 -> /pcie-tunnel-2/dma@384068000
 /arm-io/acio2 0x381f00000 -> /soc@200000000/acio@381ac0000/nhi@f00000
 /arm-io/dart-acio2 0x381a80000 -> /soc@200000000/acio@381ac0000/iommu@a80000
 /arm-io/dart-acio2/mapper-acio2-tx-0 - -> WAIVED: IOMMU stream, described by iommus or iommu-map; DART hardware is inventoried separately.

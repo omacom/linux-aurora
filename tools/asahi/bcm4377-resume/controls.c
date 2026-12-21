@@ -46,7 +46,14 @@ int main(int argc,char **argv) {
  case 0: resume_cycle(&dev);recover(&b);assert(reset_count==1&&cal_count==1&&ptb_count==1&&addr_count==1&&!bacmp(&h.bdaddr,&own)&&(h.flags&HCI_UP)&&!b.cal_needed);break;
  case 1: timeout_during_resume=true;resume_cycle(&dev);deliver_work(&b);run_request(&h);assert(reset_count==1);break;
  case 2: resume_cycle(&dev);recover(&b);recover(&b);assert(reset_count==1);break;
- case 3: resume_cycle(&dev);reset_error=-EIO;recover(&b);recover(&b);assert(reset_count==1&&!(h.flags&HCI_UP)&&b.needs_reset);break;
+	case 3:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		recover(&b);
+		recover(&b);
+		assert(reset_count == 1 && rebind_count == 1);
+		assert(!(h.flags & HCI_UP) && b.needs_reset);
+		break;
  case 4: resume_cycle(&dev);cal_failures=1;recover(&b);recover(&b);assert(reset_count==1&&cal_count==1&&b.cal_needed&&!(h.flags&HCI_UP));break;
  case 5: resume_cycle(&dev);addr_error=-EIO;recover(&b);assert(reset_count==1&&b.cal_loaded&&b.cal_needed&&!(h.flags&HCI_UP));break;
 	case 6:
@@ -59,7 +66,12 @@ int main(int argc,char **argv) {
  case 10: h.flags|=HCI_USER_CHANNEL;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
  case 11: h.flags|=HCI_RFKILLED;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
  case 12: h.flags|=HCI_POWERING_DOWN;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
- case 13: board_j493=false;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
+	case 13:
+		hw.recover_resume_timeout = 0;
+		resume_cycle(&dev);
+		recover(&b);
+		assert(!reset_count);
+		break;
 	case 14:
 		hw = bcm4377_hw_variants[BCM4377];
 		resume_cycle(&dev);
@@ -116,7 +128,18 @@ int main(int argc,char **argv) {
 		break;
 	case 44:
 		resume_cycle(&dev);
-		recover(&b);
+		bcm4377_hci_timeout(&h);
+		assert(b.resume_work.queued);
+		deliver_work(&b);
+		assert(request.fn && !b.resume_work.queued);
+
+		/* A duplicate timeout while the HCI request waits must not rebind. */
+		bcm4377_hci_timeout(&h);
+		assert(!b.resume_work.queued && !rebind_count);
+		run_request(&h);
+		assert(reset_count == 1 && (h.flags & HCI_UP));
+
+		/* Even after a successful reset the powered epoch is spent. */
 		recover(&b);
 		assert(reset_count == 1 && !rebind_count && b.resume_guarded);
 		h.flags &= ~HCI_UP;
@@ -138,22 +161,27 @@ int main(int argc,char **argv) {
 		assert(rebind_count == 1);
 		break;
 	case 46:
-		/* Firmware-mediated resume with the boot ROM already in charge. */
+		/* Firmware-mediated resume defers ROM check to power_lost_work; ROM already in charge. */
 		firmware_resume = true;
 		resume_cycle(&dev);
-		assert(b.needs_reset && b.rom_ready && !b.irq_blocked && !b.quiesced);
-		assert(b.power_lost_work.queued && !hci_resumes && !flr_count);
+		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !b.quiesced);
+		assert(b.power_lost_work.queued && !hci_resumes && !flr_count && !rom_reads);
+		run_power_lost_work(&b);
+		assert(!b.needs_reset && !b.irq_blocked && hci_resumes == 1 && !flr_count);
 		assert(rom_reads == 2 && rom_cfg_calls == 1);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 47:
-		/* The retrained link exposes the firmware that ran before sleep. */
+		/* The retrained link exposes live firmware; FLR runs in power_lost_work, not resume. */
 		firmware_resume = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		resume_cycle(&dev);
-		assert(b.needs_reset && b.rom_ready && !b.irq_blocked && !b.own_reset);
-		assert(b.power_lost_work.queued && !hci_resumes && flr_count == 1);
+		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !flr_count);
+		assert(b.power_lost_work.queued && !hci_resumes);
+		run_power_lost_work(&b);
+		assert(!b.needs_reset && !b.irq_blocked && !b.own_reset);
+		assert(hci_resumes == 1 && flr_count == 1);
 		assert(rom_reads == 4 && rom_cfg_calls == 2 && !rom_stage && !rom_rti);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
@@ -163,9 +191,11 @@ int main(int argc,char **argv) {
 		rom_rti = 2;
 		flr_error = -EIO;
 		assert(!bcm4377_suspend(&dev));
-		assert(bcm4377_resume(&dev) == -EIO);
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && b.irq_blocked && !flr_count);
+		run_power_lost_work(&b);
 		assert(b.needs_reset && !b.rom_ready && b.irq_blocked && !b.own_reset);
-		assert(!b.power_lost_work.queued && !hci_resumes && flr_count == 1);
+		assert(!hci_resumes && flr_count == 1 && rebind_count == 1);
 		assert(rom_reads == 2 && irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 49:
@@ -173,8 +203,10 @@ int main(int argc,char **argv) {
 		firmware_resume = true;
 		pci_command = 0;
 		assert(!bcm4377_suspend(&dev));
-		assert(bcm4377_resume(&dev) == -EIO);
-		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && b.irq_blocked);
+		run_power_lost_work(&b);
+		assert(b.irq_blocked && !b.rom_ready && rebind_count == 1);
 		assert(!hci_resumes && !flr_count && !rom_cfg_calls && !rom_reads);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
@@ -185,44 +217,46 @@ int main(int argc,char **argv) {
 		rom_rti = 2;
 		flr_keeps_firmware = true;
 		assert(!bcm4377_suspend(&dev));
-		assert(bcm4377_resume(&dev) == -EIO);
-		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && b.irq_blocked);
+		run_power_lost_work(&b);
+		assert(b.irq_blocked && !b.rom_ready && rebind_count == 1);
 		assert(!hci_resumes && flr_count == 1 && rom_reads == 4);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 51:
-		/* The firmware worker boots the verified ROM, then resumes HCI. */
+		/* The firmware worker resets/verifies ROM, boots it, then resumes HCI. */
 		firmware_resume = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		resume_cycle(&dev);
-		assert(!reset_count && !hci_resumes);
+		assert(!reset_count && !hci_resumes && !flr_count);
 		run_power_lost_work(&b);
 		assert(reset_count == 1 && hci_resumes == 1 && (h.flags & HCI_UP));
 		assert(!b.needs_reset && flr_count == 1);
 		break;
 	case 52:
-		/* A dark wake suspends again before the firmware worker can run. */
+		/* A rapid re-suspend before power_lost_work runs completes ROM prep and boot under PCI lock. */
 		firmware_resume = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		resume_cycle(&dev);
-		assert(b.power_lost_work.queued && !reset_count && quiesces == 1);
+		assert(b.power_lost_work.queued && !reset_count && !flr_count && quiesces == 1);
 		workqueues_frozen = true;
 		firmware_resume = false;
 		assert(!bcm4377_suspend(&dev));
-		assert(!b.power_lost_work.queued && reset_count == 1 && locked_resets == 1);
+		assert(!b.power_lost_work.queued && flr_count == 1 && reset_count == 1 && locked_resets == 1);
 		assert(hci_resumes == 1 && quiesces == 2 && b.quiesced && !warnings);
 		assert(!b.needs_reset && !b.reset_with_pci_lock && (h.flags & HCI_UP));
-		/* The next wake verifies the ROM again and boots it after the thaw. */
+		/* The next wake queues power_lost_work without FLR in resume, and boots after thaw. */
 		firmware_resume = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		assert(!bcm4377_resume(&dev));
-		assert(b.power_lost_work.queued && flr_count == 2);
+		assert(b.power_lost_work.queued && flr_count == 1);
 		workqueues_frozen = false;
 		run_power_lost_work(&b);
-		assert(reset_count == 2 && locked_resets == 1 && hci_resumes == 2);
+		assert(flr_count == 2 && reset_count == 2 && locked_resets == 1 && hci_resumes == 2);
 		break;
 	case 53:
 		/* A failed recovery during that suspend must not cancel system sleep. */
@@ -267,24 +301,26 @@ int main(int argc,char **argv) {
 		firmware_resume = true;
 		pci_present = false;
 		assert(!bcm4377_suspend(&dev));
-		assert(bcm4377_resume(&dev) == -EIO);
-		assert(b.irq_blocked && !b.rom_ready && !b.power_lost_work.queued);
+		assert(!bcm4377_resume(&dev));
+		assert(b.power_lost_work.queued && b.irq_blocked);
+		run_power_lost_work(&b);
+		assert(b.irq_blocked && !b.rom_ready && rebind_count == 1);
 		assert(!hci_resumes && !flr_count && !rom_cfg_calls && !rom_reads);
 		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		break;
 	case 58:
-		/* s2idle with reset private windows on a low-window radio prepares ROM boot. */
+		/* s2idle with reset private windows on a low-window radio defers ROM prep to worker. */
 		assert(!bcm4377_suspend(&dev));
 		b.windows_reset = true;
 		b.irq_blocked = true;
 		rom_stage = 2;
 		rom_rti = 2;
 		assert(!bcm4377_resume(&dev));
-		assert(!b.windows_reset && b.needs_reset && b.rom_ready && !b.irq_blocked);
-		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes);
-		assert(flr_count == 1 && rom_reads == 4 && rom_cfg_calls == 2);
-		assert(irq_disable_count == 1 && irq_enable_count == 1);
+		assert(!b.windows_reset && b.needs_reset && !b.rom_ready && b.irq_blocked);
+		assert(b.power_lost_work.queued && !b.quiesced && !unquiesces && !hci_resumes && !flr_count);
 		run_power_lost_work(&b);
+		assert(!b.irq_blocked && flr_count == 1 && rom_reads == 4 && rom_cfg_calls == 2);
+		assert(irq_disable_count == 1 && irq_enable_count == 1);
 		assert(reset_count == 1 && hci_resumes == 1 && !b.needs_reset);
 		break;
 	case 59:
@@ -436,9 +472,44 @@ int main(int argc,char **argv) {
 		assert(bcm4377_suspend(&dev) == -EIO);
 		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
 		break;
+	case 68:
+		/* A failed PCI save must undo the wake IRQ and HCI suspend. */
+		hw = bcm4377_hw_variants[BCM4388];
+		fixture_wakeup = true;
+		pci_save_error = -ENOMEM;
+		assert(bcm4377_suspend(&dev) == -ENOMEM);
+		assert(!pci.state_saved && !b.wake_armed && !b.setup_retry_blocked);
+		assert(wake_irq_calls == 1 && wake_irq_disarms == 1 && hci_resumes == 1);
+		assert(!b.resume_powered && !quiesces && !unquiesces);
+		pci_save_error = 0;
+		resume_cycle(&dev);
+		assert(wake_irq_calls == 2 && wake_irq_disarms == 2 && hci_resumes == 2);
+		break;
+	case 69:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		rfkill_on_reset_failure = true;
+		recover(&b);
+		assert(reset_count == 1 && !(h.flags & HCI_UP));
+		break;
+	case 70:
+		resume_cycle(&dev);
+		/* Suspend invalidates the epoch before waiting for the failed reset. */
+		reset_error = -EIO;
+		bcm4377_hci_timeout(&h);
+		deliver_work(&b);
+		active_callback_pause = active_running = true;
+		pthread_barrier_init(&active_started, NULL, 2);
+		pthread_barrier_init(&active_release, NULL, 2);
+		pthread_create(&active_thread, NULL, active_callback, &h);
+		pthread_barrier_wait(&active_started);
+		assert(!bcm4377_suspend(&dev));
+		assert(reset_count == 1 && !active_running && b.resume_blocked);
+		break;
  default:abort();
  }
-	if (control == 6 || control == 44 || control == 45 ||
+	if ((control >= 3 && control <= 6) || control == 32 ||
+	    control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 57)
 		assert(rebind_count == 1);
 	else

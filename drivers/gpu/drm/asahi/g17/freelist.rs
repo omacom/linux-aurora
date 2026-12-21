@@ -1261,6 +1261,23 @@ impl ComputePool {
         }
         Ok(bytes)
     }
+    /// Whether the firmware's completed counter matches every submission reserved on this pool.
+    /// Reads the unaligned eight-byte counter twice with an acquire barrier between reads so a
+    /// torn bytewise carry cannot pass on weakly-ordered CPUs.
+    pub(crate) fn counters_settled(&self) -> bool {
+        let Some(submitted) = self.state.dword(0).ok().map(|w| w.load(Ordering::Acquire)) else {
+            return false;
+        };
+        let Ok(first) = self.completed_bytes() else {
+            return false;
+        };
+        fence(Ordering::Acquire);
+        let Ok(second) = self.completed_bytes() else {
+            return false;
+        };
+        fence(Ordering::Acquire);
+        u64::from_le_bytes(first) == submitted && second == first
+    }
     pub(crate) fn id(&self) -> u16 {
         self.id
     }

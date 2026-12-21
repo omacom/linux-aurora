@@ -241,7 +241,7 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
     let need_offset = !dart.has_property(DMA_OFFSET_PROP);
     let need_range = !dart.has_property(DMA_RANGE_PROP);
 
-    pr_info!(
+    pr_debug!(
         "apple_sep: SEP DART state: enabled={}, apple,dma-offset present={}, apple,dma-range present={}\n",
         dart_available,
         !need_offset,
@@ -273,22 +273,22 @@ pub(crate) fn enable_sep_and_dart(window: &crate::profile::DartWindow) -> Result
             }
             Ok(queued)
         })?;
-        pr_info!(
+        pr_debug!(
             "apple_sep: SEP DART changeset applied ({}, status okay)\n",
             window.name
         );
     } else {
-        pr_info!("apple_sep: SEP DART already enabled and configured\n");
+        pr_debug!("apple_sep: SEP DART already enabled and configured\n");
     }
 
     if sep.is_available() {
-        pr_info!("apple_sep: SEP node already enabled\n");
+        pr_debug!("apple_sep: SEP node already enabled\n");
     } else {
         with_changeset(|cs| {
             queue_status_okay(cs, &sep)?;
             Ok(true)
         })?;
-        pr_info!("apple_sep: SEP node enabled; platform device should now exist\n");
+        pr_debug!("apple_sep: SEP node enabled; platform device should now exist\n");
     }
 
     Ok(())
@@ -522,7 +522,7 @@ pub(crate) fn enable_spi_sensor(base: u64, cs: u32) -> Result<bool> {
         if sensor_controller_refused(&controller) {
             return Ok(false);
         }
-        pr_info!(
+        pr_debug!(
             "apple_sep: sensor node present in the device tree; enabling it and its SPI bus\n"
         );
         return with_changeset(|cs_handle| {
@@ -644,5 +644,44 @@ mod tests {
         assert!(!sensor_controller_refused_for(false, false));
         assert!(!sensor_controller_refused_for(false, true));
         assert!(biometric_sensor_absent(true, false));
+    }
+}
+
+/// Absence is the legacy boot path. Never treat a malformed handoff as absent.
+pub(crate) fn sep_handoff() -> Result<Option<crate::handoff::SepHandoff>> {
+    // A cold restore must attach from scratch, even if /chosen survived.
+    if crate::pm::handoff_invalidated() {
+        return Ok(None);
+    }
+    // SAFETY: the path is NUL-terminated and a returned reference belongs to us.
+    let raw = unsafe {
+        bindings::of_find_node_opts_by_path(
+            c"/chosen/aurora,sep-handoff".as_char_ptr(),
+            core::ptr::null_mut(),
+        )
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let node = DtNode(raw);
+    crate::handoff::SepHandoff::parse(|name| node.bytes(name)).map(Some)
+}
+
+impl DtNode {
+    fn bytes(&self, name: &CStr) -> Result<&[u8]> {
+        let mut len = 0;
+        // SAFETY: the node is referenced, the name terminated and len writable.
+        let data = unsafe { bindings::of_get_property(self.0, name.as_char_ptr(), &mut len) };
+        // Early v1 producers saved only IDs. Missing or empty is equivalent
+        // to no messages; the parser validates every nonempty array.
+        if name == c"discovered-messages" && len == 0 {
+            return Ok(&[]);
+        }
+        if data.is_null() || len <= 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: OF keeps even replaced properties until node release. This
+        // slice borrows the node and covers only the returned property bytes.
+        Ok(unsafe { core::slice::from_raw_parts(data.cast(), len as usize) })
     }
 }

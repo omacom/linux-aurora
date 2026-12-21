@@ -220,6 +220,8 @@
 &isp {
 	apple,temporal-filter = <1>;
 	apple,center-stage;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	/*
 	 * When the ANE peer endpoint comes up with ispane-j813.afpp, switch
 	 * binned config 8 (1520x1440) presets to full-resolution config 7

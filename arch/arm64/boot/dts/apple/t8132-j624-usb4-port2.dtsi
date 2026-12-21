@@ -8,7 +8,6 @@
  * base 0xa0).
  *
  * The DARTs carry no apple,clock-protection slice: the ADT does not name it.
- * Every node is disabled: no J624 row has trained this router yet.
  *
  * Copyright The Asahi Linux Contributors
  */

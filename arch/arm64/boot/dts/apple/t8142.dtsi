@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Common hardware inventory for boards without a qualified boot profile.
- * Firmware fills RAM and CPU release addresses. Keep new devices disabled;
- * CPU harvesting, firmware handoff and enables need separate qualification.
+ * Apple T8142 "M5" SoC
+ *
+ * CPU and cache topology from Yureka Lilian's upstream M5 device tree.
+ * Firmware fills RAM and CPU release addresses.
  */
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
@@ -73,113 +74,177 @@
 		};
 
 		cpu0: cpu@0 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x0>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu1: cpu@1 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x1>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu2: cpu@2 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x2>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu3: cpu@3 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x3>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu4: cpu@4 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x4>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu5: cpu@5 {
-			status = "disabled";
-			compatible = "apple,t8142-e";
 			device_type = "cpu";
+			compatible = "apple,hidra-e";
 			reg = <0 0x5>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <671>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x10000>;
+			i-cache-size = <0x20000>;
+			next-level-cache = <&l2_cache_0>;
+
+			status = "disabled";
 		};
 
 		cpu6: cpu@10100 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10100>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu7: cpu@10101 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10101>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu8: cpu@10102 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10102>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
 		};
 
 		cpu9: cpu@10103 {
-			status = "disabled";
-			compatible = "apple,t8142-p";
 			device_type = "cpu";
+			compatible = "apple,hidra-p";
 			reg = <0 0x10103>;
 			enable-method = "spin-table";
 			cpu-release-addr = <0 0>; /* Filled by the loader. */
 			capacity-dmips-mhz = <1024>;
 			#cooling-cells = <2>;
+
+			d-cache-size = <0x20000>;
+			i-cache-size = <0x30000>;
+			next-level-cache = <&l2_cache_1>;
+
+			status = "disabled";
+		};
+
+		l2_cache_0: l2-cache-0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x600000>;
+			cache-unified;
+		};
+
+		l2_cache_1: l2-cache-1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <0x1000000>;
+			cache-unified;
 		};
 	};
 

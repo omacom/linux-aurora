@@ -43,6 +43,7 @@ code += 'static bool isp_cut_fast(struct apple_isp *i,struct coord dim,struct is
 code += 'static bool isp_resolve_mlvnr_preset(struct apple_isp *i,const struct isp_preset *src,struct isp_preset *out){*out=*src;return false;}\n'
 code += 'static int isp_ch_configure_mlvnr(struct apple_isp *i,u32 ch,bool enable){return 0;}\n'
 code += 'static int isp_ch_configure_face_detection(struct apple_isp *i,u32 ch){return 0;}\n'
+code += 'static int isp_ch_configure_h17_pipeline(struct apple_isp *i,u32 ch,const struct isp_preset *a){mbnr_mode=1;return 0;}\n'
 code += 'static int isp_ch_configure_temporal_filter(struct apple_isp *i,u32 ch){temporal_start++;history++;enable++;return 0;}\n'
 code+=body+r'''
 int main(void){

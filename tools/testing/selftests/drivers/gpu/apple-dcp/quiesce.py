@@ -93,6 +93,7 @@ static void __attribute__((unused)) dcp_typec_route_phy_off(struct apple_dcp_typ
 { (void)r; /* never powered: the real one returns at once */ }
 static int __attribute__((unused)) dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
 static void __attribute__((unused)) dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
+static void __attribute__((unused)) dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static int dcp_typec_route_deactivate(struct apple_dcp_typec_route *r) { deactivate_calls++;r->selected=false;return 0; }
 static void dcp_typec_port_attach(struct apple_dcp_typec_port *p) { (void)p; }
 static int gpiod_get_value_cansleep(void *p) { (void)p;return 0; }
@@ -115,6 +116,7 @@ static void typec_unregister_partner(void *p) { (void)p;event('P'); }
 /* These fixtures never enter DP on the partner, so its altmode stays NULL. */
 static void typec_altmode_update_active(void *a,bool v) { (void)a;(void)v;assert(!"no partner DP altmode here"); }
 static void typec_unregister_altmode(void *a) { (void)a;assert(!"no partner DP altmode here"); }
+static void tps6598x_unregister_partner_pd(struct tps6598x *t) { (void)t; }
 #define typec_set_pwr_opmode(...) ((void)0)
 #define typec_set_pwr_role(...) ((void)0)
 #define typec_set_vconn_role(...) ((void)0)
@@ -164,7 +166,7 @@ struct apple_atcphy {
  void *dev; int lock;
  const struct atcphy_hw *hw;
  struct { void *usb2phy, *pipehandler; } regs;
- bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
+ bool fixed_usb2,fixed_ss,cio_only,host_active,dwc3_running,mode_dirty,pipe_dirty,pipe_pending,usb_off_pending,ss_tunables,usb3_tunables,dp_tunables,cio_tunables,t8132_dp_alt;
  bool usb2_device;
  bool usb3_port_off,park_owed,dp_only,pd_was_off,pd_state_forgotten,t8132_common_owned,t8132_failed;
  bool t8103_dummy_pending,t8103_usb3_retry,t8103_usb3_workaround;

@@ -161,6 +161,27 @@ struct apple_pmp_gpu {
 	u64 epoch;
 };
 
+static struct apple_pmp_telemetry *
+apple_pmp_telemetry_find_gpu_rcu(const struct apple_pmp_gpu *gpu)
+{
+	struct apple_pmp_telemetry *sensors;
+
+	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
+		if (sensors->dev->of_node == gpu->node &&
+		    sensors->generation == gpu->generation)
+			return sensors;
+	}
+	return NULL;
+}
+
+static void apple_pmp_telemetry_invalidate_gpu(struct apple_pmp_telemetry *sensors)
+{
+	spin_lock(&sensors->gpu_lock);
+	WRITE_ONCE(sensors->online, false);
+	apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
+	spin_unlock(&sensors->gpu_lock);
+}
+
 struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 {
 	struct apple_pmp_telemetry *sensors;
@@ -186,19 +207,23 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		ret = -ENODEV;
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
+		bool online;
+
 		if (sensors->dev != &pdev->dev)
 			continue;
 		if (!sensors->has_gpu_policy) {
 			ret = -ENODEV;
 			break;
 		}
-		if (!READ_ONCE(sensors->online)) {
+		spin_lock(&sensors->gpu_lock);
+		online = READ_ONCE(sensors->online);
+		if (online)
+			gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
+		spin_unlock(&sensors->gpu_lock);
+		if (!online) {
 			ret = -EPROBE_DEFER;
 			continue;
 		}
-		spin_lock(&sensors->gpu_lock);
-		gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
-		spin_unlock(&sensors->gpu_lock);
 		if (!gpu->epoch) {
 			ret = -EBUSY;
 			break;
@@ -224,14 +249,11 @@ void apple_pmp_gpu_put(struct apple_pmp_gpu *gpu)
 	struct apple_pmp_telemetry *sensors;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node ||
-		    sensors->generation != gpu->generation)
-			continue;
+	sensors = apple_pmp_telemetry_find_gpu_rcu(gpu);
+	if (sensors) {
 		spin_lock(&sensors->gpu_lock);
 		apple_pmp_gpu_lease_detach(&sensors->gpu, gpu->epoch);
 		spin_unlock(&sensors->gpu_lock);
-		break;
 	}
 	rcu_read_unlock();
 	of_node_put(gpu->node);
@@ -245,16 +267,15 @@ unsigned int apple_pmp_gpu_power_state(struct apple_pmp_gpu *gpu)
 	unsigned int level = 8;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node ||
-		    sensors->generation != gpu->generation || !READ_ONCE(sensors->online))
-			continue;
-		if (readl(sensors->asc + 0x44) & BIT(4)) {
-			spin_lock(&sensors->gpu_lock);
-			level = apple_pmp_gpu_lease_level(&sensors->gpu, gpu->epoch, ktime_get_ns());
-			spin_unlock(&sensors->gpu_lock);
-		}
-		break;
+	sensors = apple_pmp_telemetry_find_gpu_rcu(gpu);
+	if (sensors && READ_ONCE(sensors->online) &&
+	    (readl(sensors->asc + 0x44) & BIT(4))) {
+		spin_lock(&sensors->gpu_lock);
+		if (READ_ONCE(sensors->online))
+			level = apple_pmp_gpu_lease_level(&sensors->gpu,
+							  gpu->epoch,
+							  ktime_get_ns());
+		spin_unlock(&sensors->gpu_lock);
 	}
 	rcu_read_unlock();
 	return level;
@@ -264,10 +285,11 @@ EXPORT_SYMBOL_GPL(apple_pmp_gpu_power_state);
 u64 apple_pmp_gpu_epoch(const struct apple_pmp_sensor_data *data)
 {
 	struct apple_pmp_telemetry *sensors = data->cookie;
-	u64 epoch;
+	u64 epoch = 0;
 
 	spin_lock(&sensors->gpu_lock);
-	epoch = sensors->gpu.attached ? sensors->gpu.epoch : 0;
+	if (READ_ONCE(sensors->online) && sensors->gpu.attached)
+		epoch = sensors->gpu.epoch;
 	spin_unlock(&sensors->gpu_lock);
 	return epoch;
 }
@@ -279,7 +301,8 @@ void apple_pmp_gpu_publish(const struct apple_pmp_sensor_data *data,
 	struct apple_pmp_telemetry *sensors = data->cookie;
 
 	spin_lock(&sensors->gpu_lock);
-	apple_pmp_gpu_lease_publish(&sensors->gpu, epoch, level, sample_ns);
+	if (READ_ONCE(sensors->online) || !epoch)
+		apple_pmp_gpu_lease_publish(&sensors->gpu, epoch, level, sample_ns);
 	spin_unlock(&sensors->gpu_lock);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_gpu_publish);
@@ -384,10 +407,7 @@ static void apple_pmp_telemetry_teardown(struct apple_pmp_telemetry *sensors)
 	struct device *hwmon;
 	bool need_sync_rcu = false;
 
-	spin_lock(&sensors->gpu_lock);
-	WRITE_ONCE(sensors->online, false);
-	apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
-	spin_unlock(&sensors->gpu_lock);
+	apple_pmp_telemetry_invalidate_gpu(sensors);
 
 	mutex_lock(&apple_pmp_telemetry_lock);
 	thermal = sensors->thermal;
@@ -523,11 +543,7 @@ void apple_pmp_telemetry_stop(struct device *dev)
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list)
-		if (sensors->dev == dev) {
-			spin_lock(&sensors->gpu_lock);
-			WRITE_ONCE(sensors->online, false);
-			apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
-			spin_unlock(&sensors->gpu_lock);
-		}
+		if (sensors->dev == dev)
+			apple_pmp_telemetry_invalidate_gpu(sensors);
 	rcu_read_unlock();
 }

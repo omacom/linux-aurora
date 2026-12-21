@@ -121,5 +121,29 @@
 				};
 			};
 		};
+
+		/* Hybrid first external pipe: fixed HDMI PHY plus Type-C routes (J773g). */
+		hybrid {
+			compatible = "apple,t8132-dcpext";
+			mboxes = <&m4_fixed_mailbox>;
+			iommus = <&m4_fixed_fw 23>;
+			memory-region = <&m4_text>, <&m4_data>, <&m4_heap>;
+			apple,clock-ids = <2>;
+			phy-names = "dp-phy";
+			phys = <&m4_fixed_phy>;
+			status = "disabled";
+
+			piodma {
+				iommus = <&m4_fixed_dart 16>;
+				status = "disabled";
+			};
+
+			typec-routes {
+				route {
+					mode-switch;
+					status = "disabled";
+				};
+			};
+		};
 	};
 };

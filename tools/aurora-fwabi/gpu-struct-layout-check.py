@@ -38,6 +38,11 @@ nested structs) and proves:
                G16X 25G83 hardware data or power configuration are where that
                builder stores the field, or hands it to a callee.
 
+  STARTUP      the 26B123 G16X hardware configuration ID and power-state
+               fields, including which words differ after the chip overrides.
+               The two limiter indices must agree with the relative performance
+               tables. The check does not qualify the controller tuning.
+
 Usage: tools/aurora-fwabi/gpu-struct-layout-check.py [--facts JSON] [--root DIR]
 """
 import argparse
@@ -51,6 +56,7 @@ FACTS = 'drivers/gpu/drm/asahi/gpu-initdata-fields.json'
 FW = 'drivers/gpu/drm/asahi/g17/fw'
 V25G83 = 'g17/fw/initdata/v25g83.rs'
 V26B123 = 'g17/fw/initdata/v26b123.rs'
+STARTUP = 'g17/initdata/v26b123.rs'
 SCALARS = {'u8': 1, 'u16': 2, 'u32': 4, 'u64': 8, 'i32': 4, 'i64': 8}
 
 # (struct, source file under drivers/gpu/drm/asahi, build, GPU, object, base: int or (struct, field)).
@@ -287,6 +293,94 @@ def check_offsets(text, facts, errs):
             errs.append(f'{V25G83}: {name} = {off:#x} ({mode}) is not where the 25G83 G16X builder writes {objname}')
 
 
+def startup_words(text, pattern, label):
+    """Read one array of (offset, u32) pairs. Never skip an unparsed entry."""
+    matches = re.findall(pattern, text, re.S)
+    if len(matches) != 1:
+        raise ValueError(f'{label}: expected one startup array, found {len(matches)}')
+    words = {}
+    pair = re.compile(r'\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*(?:,|$)')
+    rest = matches[0].strip()
+    while rest:
+        m = pair.match(rest)
+        if not m:
+            raise ValueError(f'{label}: unrecognized startup entry')
+        off = int0(m[1])
+        if off in words or off % 4:
+            raise ValueError(f'{label}: duplicate or unaligned offset {off:#x}')
+        words[off] = m[2] if m[2] == 'max_power_mw' else int0(m[2])
+        rest = rest[m.end():]
+    return words
+
+
+def check_startup(asahi, text, facts, errs):
+    def source(src):
+        return re.sub(r'//[^\n]*|/\*.*?\*/', '', src, flags=re.S)
+
+    def require(src, call, label):
+        if ''.join(src.split()).count(''.join(call.split())) != 1:
+            errs.append(f'{label}: expected one use of {call}')
+
+    def defaults(name, arg):
+        body, = re.findall(rf'impl {name} \{{(.*?)\n\}}', text, re.S)
+        require(body, f'override_words(&mut self.0, {arg})', name)
+        return startup_words(body, r'for \(offset, value\) in \[(.*?)\]', name)
+
+    try:
+        if (facts['build'], facts['gpu']) != ('26B123', 'G16X'):
+            raise ValueError('wrong build or GPU')
+        text = source(text)
+        init = source((asahi / STARTUP).read_text())
+        require(init, 'overrides: soc.hardware_words,', STARTUP)
+        require(init, 'state.init(max_power_mw, soc.power_state_words)', STARTUP)
+        config = int0(facts['config_offset'])
+        fields = facts['power_fields']
+        offsets = [int0(o) for group in fields.values() for o in group]
+        enable, target = map(int0, fields['target'][:2])
+        variant = [int0(o) for o in facts['variant_fields']]
+        hw = defaults('HardwareData', 'pointers.overrides')
+        power = defaults('PowerState', 'overrides')
+        if sorted(power) != sorted(offsets):
+            errs.append('PowerState: startup offsets differ from G16X 26B123')
+        if power.get(enable) != 1:
+            errs.append(f'PowerState: target disabled at {enable:#x}')
+        if [o for o, v in power.items() if v == 'max_power_mw'] != [target]:
+            errs.append(f'PowerState: expected the power limit at {target:#x}')
+        # The map includes the off state. The limiter names the highest two
+        # logical indices in hundredths of a state.
+        states = Layouts(source((asahi / 'g17/fw/initdata.rs').read_text())).consts['PERF_STATES']
+        if states < 2:
+            raise ValueError('expected at least two performance states')
+        require(text, f'relative_words: Option<([u32; {states}], [u32; {states}])>', 'HardwareArgs')
+        require(text, f'''for index in 0..{states} {{
+            self.word32(0x19e4 + index * 4, relative_a[index]);
+            self.word32(0x1a24 + index * 4, relative_b[index]);
+        }}''', 'HardwareData')
+        _, _, _, upper, lower = map(int0, fields['limiter'])
+        for off, index in ((upper, states - 1), (lower, states - 2)):
+            if power.get(off) != index * 100:
+                errs.append(f'PowerState: expected limiter index {index} at {off:#x}')
+        # HardwareData and PowerState supply the G16C defaults.
+        for path, gpu, hw_slots, power_slots in [('hw/t6040.rs', 'g16s', [config], variant),
+                                                 ('hw/t6041.rs', 'g16c', [], [])]:
+            src = source((asahi / path).read_text())
+            require(src, 'v26b123: Some(&CHIP_26B123)', path)
+            chip, = re.findall(r'const CHIP_26B123: v26b123::Chip = v26b123::Chip \{(.*?)\n\};', src, re.S)
+            overrides = startup_words(chip, r'hardware_words: &\[(.*?)\]', path)
+            changes = startup_words(chip, r'power_state_words: &\[(.*?)\]', path)
+            if (config not in hw or sorted(overrides) != hw_slots
+                    or (hw | overrides).get(config) != facts['config_ids'][gpu]):
+                errs.append(f'{path}: wrong G16X configuration ID or location at {config:#x}')
+            if sorted(changes) != sorted(power_slots):
+                errs.append(f'{path}: wrong G16X power-state override locations')
+            for off, value in changes.items():
+                if (off not in power or off in (enable, target, upper, lower)
+                        or value in (power.get(off), 'max_power_mw')):
+                    errs.append(f'{path}: invalid power-state override at {off:#x}')
+    except (AttributeError, KeyError, TypeError, ValueError) as e:
+        errs.append(f'G16X startup: {e}')
+
+
 def check(root, facts):
     errs = []
     asahi = root / 'drivers/gpu/drm/asahi'
@@ -294,7 +388,9 @@ def check(root, facts):
     for spec in LAYOUTS:
         n += check_layout(layouts(root, spec[1]), facts, spec[0], *spec[2:], errs) or 0
     check_offsets((asahi / V25G83).read_text(), facts, errs)
-    p = check_prefix((asahi / V26B123).read_text(), facts, errs) or 0
+    text = (asahi / V26B123).read_text()
+    check_startup(asahi, text, facts.get('g16x_startup', {}), errs)
+    p = check_prefix(text, facts, errs) or 0
     return errs, n, p
 
 
@@ -310,7 +406,8 @@ def main():
     if errs:
         return 1
     print(f'PASS: {n} scalar fields of {len(LAYOUTS)} struct placements match the builder objects; '
-          f'{len(V25G83_OFFSETS)} v25g83 offsets match; {PREFIX_STRUCT}: {p} legacy region C field moves land on G18G builder fields')
+          f'{len(V25G83_OFFSETS)} v25g83 offsets and G16X 26B123 startup fields match; '
+          f'{PREFIX_STRUCT}: {p} legacy region C field moves land on G18G builder fields')
     return 0
 
 

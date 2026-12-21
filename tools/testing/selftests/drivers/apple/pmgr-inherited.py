@@ -65,7 +65,6 @@ typedef unsigned long long resource_size_t;
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
-#define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
 #define __iomem
 #define WRITE_ONCE(x,v) ((x)=(v))
@@ -79,6 +78,8 @@ struct device_node {
     bool inherited, firmware, status;
 };
 struct device { struct device_node *of_node; };
+static int dev_err_probe(struct device *d, int err, const char *fmt, ...)
+{ (void)d; (void)fmt; return err; }
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
@@ -184,20 +185,33 @@ static void pm_genpd_remove(struct generic_pm_domain *g) { (void)g; }
 static void of_genpd_del_provider(struct device_node *n) { (void)n; }
 static int devm_reset_controller_register(struct device *d, struct reset_controller_dev *r)
 { (void)d; (void)r; reset_count++; return 0; }
-#define of_for_each_phandle(it,ret,...) for ((ret)=0; false; )
+/* The inherited T8132 fixture has no T6030 ATC PHY nodes. */
+#define for_each_compatible_node(np, ...) for ((np) = NULL; (np); (np) = NULL)
+#define of_for_each_phandle(it,ret,...) for ((ret) = 0; (ret) != 0; )
 static int of_genpd_add_subdomains(struct device_node *np, struct generic_pm_domain *g)
 { (void)np; (void)g; return 0; }
 '''
     fake_set = r'''
-static int apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable)
-{ struct apple_pmgr_ps *ps=genpd_to_apple_pmgr_ps(g);
-  (void)state; (void)auto_enable; ps->regmap->writes++; return 0; }
+static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto_enable,
+                               bool clear_auto_pm, bool allow_unlatch)
+{
+    struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(g);
+    struct regmap *m = ps->regmap;
+
+    m->writes++;
+    if (state == APPLE_PMGR_PS_ACTIVE)
+        return m->error;
+    if (m->error)
+        assert(state == APPLE_PMGR_PS_PWRGATE && !auto_enable && !clear_auto_pm && !allow_unlatch);
+    return 0;
+}
 '''
-    names = ["apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
+    names = ["apple_pmgr_ps_linux_owned", "apple_pmgr_ps_set",
+             "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
              "apple_pmgr_ps_hold_parents", "apple_pmgr_ps_release_parents",
-             "apple_pmgr_ps_check_parents",
+             "apple_pmgr_ps_check_parents", "apple_pmgr_t6030_atc3_usb_needs_always_on",
              "apple_pmgr_ps_always_on", "apple_pmgr_ps_probe_auto_enable",
              "apple_pmgr_ps_probe_with_regmap", "apple_pmgr_ps_probe"]
     tests = r'''
@@ -284,6 +298,12 @@ int main(void)
     assert(!apple_pmgr_ps_power_off(&ps->genpd) && map.writes==6);
     apple_sleep=NULL;
     puts("ok 4 - a domain the sleep provider keeps stays on through firmware sleep only");
+    map.error = -EIO;
+    map.writes = 0;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 2);
+    ps->system_sleep = true;
+    assert(apple_pmgr_ps_power_on(&ps->genpd) == -EIO && map.writes == 3);
+    puts("ok 5 - failed power-on rolls back without unlatching only outside system sleep");
     const char *conflicts[]={"apple,firmware-owned","apple,sleep-retained","apple,always-on","apple,min-state",
         "apple,force-disable","apple,force-reset","apple,externally-clocked","apple,auto-managed",
         "apple,auto-pm"};
@@ -298,13 +318,13 @@ int main(void)
     assert(!apple_pmgr_ps_power_on(&ps->genpd) && !apple_pmgr_ps_power_off(&ps->genpd));
     assert(!map.reads && !map.writes);
     free(driver_data); driver_data=NULL;
-    puts("ok 5 - contradictory policy fails before MMIO; firmware policy remains unchanged");
+    puts("ok 6 - contradictory policy fails before MMIO; firmware policy remains unchanged");
     return 0;
 }
 '''
     kept = function(sleep, "apple_sleep_domain_kept", "")
     program = preamble + definitions + fake_set + kept + "\n".join(function(source,n) for n in names) + tests
-    print("TAP version 13\n1..6", flush=True)
+    print("TAP version 13\n1..7", flush=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="apple-pmgr-inherited-") as temporary:
         tmp=Path(temporary)
@@ -315,9 +335,13 @@ int main(void)
                                 str(c),"-o",str(tmp/"test")],check=True)
         subprocess.run([str(tmp/"test")],check=True)
         controls = {
+            "rollback-unlatch": program.replace(
+                "APPLE_PMGR_PS_PWRGATE, false, false, false);",
+                "APPLE_PMGR_PS_PWRGATE, false, false, true);", 1),
             "unchecked-active-state": program.replace("return -EBUSY;", "return 0;", 1),
             "reset-without-ownership": program.replace(
-                "ps->firmware_owned || ps->inherited_on", "ps->firmware_owned", 1),
+                "!ps->firmware_owned && !ps->inherited_on && !ps->auto_managed",
+                "!ps->firmware_owned && !ps->auto_managed", 1),
             "kept-domain-gated": program.replace(
                 " ||\n\t     apple_sleep_domain_kept(ps->dev->of_node)", "", 1),
             "s2idle-keeps-domain": program.replace(
@@ -331,7 +355,7 @@ int main(void)
             result = subprocess.run([str(tmp/"test")],capture_output=True)
             if result.returncode == 0:
                 raise RuntimeError(f"negative control passed: {name}")
-        print("ok 6 - unchecked admission, unowned reset and kept-domain negative controls are rejected")
+        print("ok 7 - admission, reset, kept-domain and rollback negative controls are rejected")
     return 0
 
 

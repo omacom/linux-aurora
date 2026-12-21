@@ -61,6 +61,20 @@ static const u32 ane_t6030_power_words[] = {
 	0x498, 0xc008, 0xc000, 0xc010, 0xc018,
 };
 
+/* T6031 (M3 Max) H15: six ADT windows (engine, pmgr, aux-0/1/3/4). */
+static const char * const ane_t6031_reg_names[] = {
+	"engine", "pmgr", "aux-0", "aux-1", "aux-3", "aux-4",
+};
+
+static const u32 ane_t6031_reg_sizes[] = {
+	0x2000000, 0x10000, 0x4000, 0x30000, 0x2000000, 0x4000,
+};
+
+/* All five ANE domains sit in the 0x500 block of the T6031 PMGR. */
+static const u32 ane_t6031_power_words[] = {
+	0x520, 0x5a8, 0x5a0, 0x5b8, 0x5c0,
+};
+
 /* T8112 (M2): the legacy H14 windows: engine, PMGR, power gate set, fuse. */
 static const char * const ane_t8112_reg_names[] = {
 	"engine", "pmgr", "set", "fuse",
@@ -269,12 +283,51 @@ const struct ane_fw_platform ane_t6030_platform = {
 };
 
 /*
- * M3 Max (T6031, also the T6034 package and both dies of T6032): unqualified
- * until its preload pin, DAPF set and power sequencing are verified on
- * hardware.
+ * M3 Max (T6031): H15 engine running the macOS 27.2 (26B123) firmware on the
+ * shared H16 backend, with six ADT reg windows (engine, pmgr, aux-0, aux-1,
+ * aux-3, aux-4), all five ANE power words in the T6031 PMGR 0x500 block, DART
+ * rev 0x0200 (ane_h15_mmio_t8122), and five DAPF records at DART0 + 0x4000
+ * (the first two sharing the 16 KiB PMGR page 0x292280000). Cold restart +
+ * program replay across sleep.
  */
 const struct ane_fw_platform ane_t6031_platform = {
-	.soc = 0xe0,
+	.h16_profiles = ane_t6031_profiles_26b123,
+	.h16_profile_count = ARRAY_SIZE(ane_t6031_profiles_26b123),
+	.h16_mmio = ane_h15_mmio_t8122,
+	.h16_mmio_count = ARRAY_SIZE(ane_h15_mmio_t8122),
+	.dart_params = 0x8,
+	.dapf_dart = 0,
+	.dapf_offset = 0x4000,
+	.dapf_size = SZ_16K,
+	.dapf_count = 5,
+	.soc = 0x6031,
+	.chip_family = 15,
+	.ane_type = 0xe0,
+	.hwx_subtype = 6,
+	.task_generation = 15,
+	.interrupt_count = 1,
+	.irq_role = ANE_FW_IRQ_UNKNOWN,
+	.owner = ANE_FW_OWNER_AP,
+	.reg_names = ane_t6031_reg_names,
+	.reg_sizes = ane_t6031_reg_sizes,
+	.reg_count = ARRAY_SIZE(ane_t6031_reg_names),
+	.wrapper = 0x1400000,
+	.mailbox = 0x1408000,
+	.scratch = 0x1840050,
+	.doorbell = 0x1844000,
+	.irq_status = 0x184c000,
+	.irq_ack = 0x1850000,
+	.power_words = ane_t6031_power_words,
+	.power_count = ARRAY_SIZE(ane_t6031_power_words),
+	.build_name = "27.2 26B123",
+	.preload_dva = { 0x10000000000, 0x100000c8000 },
+	.preload_size = { 0xc8000, 0x2a4000 },
+	.stream_mask = BIT(0),
+	.sleep_cold = true,
+	.boot_qualified = true,
+	.firmware_preloaded = true,
+	.safe_reset = false,
+	.require_cold_boot = true,
 };
 
 const struct ane_fw_platform ane_h16_platform = {
@@ -608,6 +661,27 @@ static const u8 ane_t6050_code_26b8125[] = {
 	0xab, 0xa8, 0x94, 0x4e, 0x44, 0xe4, 0x31, 0xa8,
 };
 
+/*
+ * The macOS 27.3 (26C5035r) firmware on T6050 (K114c M5 Max): iBoot preloads
+ * TEXT 0xec000 at 0x100_0000_0000 and DATA 0x280000 at 0x100_000e_c000 (same
+ * 0x36c000 combined span as 27.0 and 27.2). Pinned by the exact SHA-256 of
+ * the iBoot-preloaded TEXT segment verified on live K114c hardware.
+ */
+static const u8 ane_t6050_text_pin_26c5035[] = {
+	0xd1, 0x66, 0xdb, 0x76, 0x14, 0x7c, 0x79, 0xda,
+	0x72, 0x93, 0x48, 0x51, 0xf0, 0xd4, 0x6a, 0x32,
+	0x06, 0x4f, 0xbe, 0xba, 0xb9, 0x9c, 0xd1, 0x35,
+	0x28, 0x6e, 0xca, 0x48, 0x66, 0xa2, 0xfb, 0xaf,
+};
+
+static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
+	ANE_T6050_PLATFORM,
+	.build_name = "27.3 26C5035r",
+	.preload_dva = { 0x10000000000, 0x100000ec000 },
+	.preload_size = { 0xec000, 0x280000 },
+	.text_pin = ane_t6050_text_pin_26c5035,
+};
+
 static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	ANE_T6050_PLATFORM,
 	.build_name = "27.2 26B123/26B8125",
@@ -616,6 +690,7 @@ static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	.text_code_pin = ane_t6050_code_26b123,
 	.text_code_pin_alt = ane_t6050_code_26b8125,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+	.next_build = &ane_t6050_platform_26c5035,
 };
 
 /*

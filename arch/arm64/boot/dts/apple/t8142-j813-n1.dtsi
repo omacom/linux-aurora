@@ -17,10 +17,12 @@
 			 <0x02000000 0 0x80000000 0xb 0x80000000 0 0x40000000>;
 		dma-coherent;
 		msi-parent = <&pcie0_msi>;
-		/* N1's three ADT mapper nodes use stream zero. */
-		iommu-map = <0x100 &pcie0_dart 0 1>,
+		/* N1's three ADT mapper nodes and root port (0x0) use stream zero. */
+		iommu-map = <0x0 &pcie0_dart 0 1>,
+			    <0x100 &pcie0_dart 0 1>,
 			    <0x101 &pcie0_dart 0 1>,
 			    <0x102 &pcie0_dart 0 1>;
+		iommu-map-mask = <0xffff>;
 	};
 };
 

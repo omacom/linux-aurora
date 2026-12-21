@@ -150,7 +150,15 @@ pub(crate) fn compute_hang(f: &Receipts, t: &Tail, o: &Observed) -> bool {
             return false; // still waiting on a render of the prefix
         }
     }
-    if o.consumer[COMPUTE] != f.rec[COMPUTE] {
+    if o.consumer[COMPUTE] >= CHANNEL_SLOTS
+        || !ring_passed(
+            o.consumer[COMPUTE],
+            (f.rec[COMPUTE] + CHANNEL_SLOTS - 1) % CHANNEL_SLOTS,
+            f.rec[COMPUTE],
+            t.producer[COMPUTE],
+            CHANNEL_SLOTS,
+        )
+    {
         return false; // its record not consumed yet
     }
     ring_passed(o.compute_read, f.c_start, f.head, t.head, QUEUE_CAP)
@@ -437,6 +445,70 @@ mod tests {
         assert!(compute_hang(&f, &t2, &o));
         // No compute in the prefix.
         f.computes = 0;
+        assert!(!compute_hang(&f, &t, &o));
+    }
+
+    #[test]
+    fn compute_hang_pipelined_flights() {
+        let (f, mut t, mut o) = prefix();
+        // Second compute flight posted behind the oldest flight: producer moved past f.rec[2].
+        t.target = stamp(6);
+        t.head = 20;
+        t.producer[COMPUTE] = 7;
+
+        // Firmware consumed both flights' records; oldest compute still unfinished.
+        o.consumer[COMPUTE] = 7;
+        assert!(compute_hang(&f, &t, &o));
+        // Firmware consumed only the oldest flight's record or an intermediate one.
+        o.consumer[COMPUTE] = 5;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 6;
+        assert!(compute_hang(&f, &t, &o));
+        // Oldest flight's record not yet consumed.
+        o.consumer[COMPUTE] = 4;
+        assert!(!compute_hang(&f, &t, &o));
+        // Consumer past the newest published producer is out of range.
+        o.consumer[COMPUTE] = 8;
+        assert!(!compute_hang(&f, &t, &o));
+    }
+
+    #[test]
+    fn compute_hang_channel_wrap() {
+        let (mut f, mut t, mut o) = prefix();
+        // Wrap-around with oldest record at slot 0 and second flight at slot 2.
+        f.rec[COMPUTE] = 0;
+        t.producer[COMPUTE] = 2;
+        o.consumer[COMPUTE] = 2;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 1;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 0;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = CHANNEL_SLOTS - 1;
+        assert!(!compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 3;
+        assert!(!compute_hang(&f, &t, &o));
+
+        // Wrap-around with oldest record at CHANNEL_SLOTS - 1 and second flight at slot 1.
+        f.rec[COMPUTE] = CHANNEL_SLOTS - 1;
+        t.producer[COMPUTE] = 1;
+        o.consumer[COMPUTE] = CHANNEL_SLOTS - 2;
+        assert!(!compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = CHANNEL_SLOTS - 1;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 0;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 1;
+        assert!(compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = 2;
+        assert!(!compute_hang(&f, &t, &o));
+
+        // Out-of-range firmware consumer cursors must be rejected rather than wrapped mod CHANNEL_SLOTS.
+        f.rec[COMPUTE] = 5;
+        t.producer[COMPUTE] = 5;
+        o.consumer[COMPUTE] = CHANNEL_SLOTS + 5;
+        assert!(!compute_hang(&f, &t, &o));
+        o.consumer[COMPUTE] = CHANNEL_SLOTS;
         assert!(!compute_hang(&f, &t, &o));
     }
 

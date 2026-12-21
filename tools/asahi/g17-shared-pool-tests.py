@@ -410,6 +410,9 @@ impl Queues {
         if self.vacate_eagain { return Err(EAGAIN); }
         Ok((self.publish_count, 0))
     }
+    fn vacate_shareable_compute_pool(&mut self, _init: &(), _exclude_owner: Option<u64>) -> Result<usize> {
+        Ok(0)
+    }
 }
 struct Firmware {
     init: (),

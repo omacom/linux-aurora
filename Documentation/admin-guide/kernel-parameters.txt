@@ -561,12 +561,11 @@ Kernel parameters
 			idle loop as elsewhere.
 
 	apple_privacy.dangerous_bypass=
-			[ARM64,EARLY] Allow Apple camera and microphone capture
-			with the kernel privacy indicators bypassed. Unsafe and intended
-			for testing only. Set to 1 to enable, or 0 (default) to
-			keep normal admission. Enabling it taints the kernel
-			with TAINT_USER and logs warnings at boot and capture
-			start. This setting is only parsed at boot.
+			[ARM64,EARLY] Deprecated alias, kept for one release:
+			1 boots with capture_privacy.mode=0. Ignored when
+			capture_privacy.mode= is also given or the kernel is
+			built locked (mode 2). Logs a deprecation warning.
+			Format: 0 | 1 (default 0).
 
 	apparmor=	[APPARMOR] Disable or enable AppArmor at boot time
 			Format: { "0" | "1" }
@@ -716,6 +715,43 @@ Kernel parameters
 			the system trusted keyring to be used for certificate
 			trust validation.
 			format: { id:<keyid> | builtin }
+
+	capture_privacy.camera=
+			[KNL] Which cameras capture_privacy.mode gates:
+			auto | on. auto: only cameras without a hardware
+			in-use light. on: every camera. Default: auto. At
+			runtime it can only go from auto to on.
+
+	capture_privacy.mode=
+			[KNL] Capture privacy policy for cameras and
+			microphones gated by a display indicator.
+			Format: 0 | 1 | 2
+			0: off, capture is not gated and the desktop shows
+			its own indicator. 1: strict, capture starts only
+			once the display confirmed the indicator (not
+			applicable under nomodeset: capture is then not
+			gated and reported uncovered). 2: strict,
+			with mode and panel_off locked until reboot.
+			Default: CONFIG_CAPTURE_PRIVACY_DEFAULT_MODE. At
+			runtime the mode can only be raised.
+			See Documentation/ABI/testing/sysfs-module-capture-privacy.
+
+	capture_privacy.panel_off=
+			[KNL] What a dark indicator display does to running
+			captures: revoke | continue.
+			Default: revoke, unless
+			CONFIG_CAPTURE_PRIVACY_PANEL_OFF_CONTINUE. At runtime
+			it can only go from continue to revoke.
+
+	capture_privacy.position=
+			[KNL] Desktop hint for the indicator dot: <dx>,<dy>
+			in points from its default place; each display
+			clamps it. Default: 0,0. Changeable at runtime.
+
+	capture_privacy.style=
+			[KNL] Indicator style: auto | outline | dot.
+			auto: each display's default (a dot next to a notch).
+			Default: auto (Kconfig). Switchable at runtime.
 
 	cca=		[MIPS,EARLY] Override the kernel pages' cache coherency
 			algorithm.  Accepted values range from 0 to 7

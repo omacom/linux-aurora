@@ -1,7 +1,7 @@
 # Maintainer: Chris Kearney <303316+iconidentify@users.noreply.github.com>
 pkgname=aurora-touchid
 pkgver=20261003
-pkgrel=7
+pkgrel=8
 pkgdesc="Touch ID for Omarchy on Apple Silicon (aurora kernel SEP driver)"
 arch=('any')
 url="https://github.com/iconidentify/aurora-linux"
@@ -17,7 +17,7 @@ source=('aurora-touchid-setup'
         'wait-for-display'
         'sddm-wait-display.conf')
 sha256sums=('a0ac20753742d17bb658ce60b1ee96379b600ddd312aba33e22cc3059021d76d'
-            '4bad022809ebd7cb1f968ec365450f9759e04f9df9d7963a010ad34087204be0'
+            '0c1a07d97494fce0e3cf5ef9c7f9b329c50169cef0c7418cb8b5377dc703edf3'
             '4f7b8a97e35e3511afa482ee8aedd019e960b1a67320675bd347f534feab49c3'
             '2f4b265a4c2180a9e0e4926c53ec77c3dbb074ddc3e083d7925d58db10a576b9'
             '1ff4dc0bb2a731fc8ee7a65d270b86b51e0d11d7f68dcce0204a3e67570e58b1'

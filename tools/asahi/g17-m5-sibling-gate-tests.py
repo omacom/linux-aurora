@@ -75,7 +75,7 @@ MUTATIONS = {
     # (b) short kicks fan out.
     'tiny-fans-out': [('pairs', 'if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {', 'if end >= start {')],
     'no-sustain-run': [('pairs', 'run >= SIBLING_SUSTAINED_KICKS', 'run >= 1')],
-    'short-keeps-run': [('pairs', '    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else {\n        run\n    }\n}')],
+    'short-keeps-run': [('pairs', '    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {\n        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)\n    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {\n        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)\n    } else {\n        run\n    }\n}')],
     'direct-ignores-gate': [('runtime', '        let target_idx = if cached_count == 1\n            || !fans_out\n            || packet.order.wait_through[1].is_some()\n        {',
                              '        let target_idx = if cached_count == 1 {')],
     'direct-can-add-ungated': [('runtime', '        let can_add_sibling = fans_out\n            && cached_count',

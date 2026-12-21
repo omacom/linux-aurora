@@ -1843,6 +1843,7 @@ copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	src_pmd = pmd_offset_mm(src_vma->vm_mm, src_pud, addr);
 	do {
 		next = pmd_addr_end_mm(src_vma->vm_mm, addr, end);
+		split_subpage_pmd(src_vma, src_pmd, addr);
 		if (pmd_is_huge(*src_pmd)) {
 			int err;
 
@@ -6985,6 +6986,94 @@ static unsigned long anon_subpage_missing_mask(pte_t *first, unsigned int nr,
 }
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+#ifdef CONFIG_MM_SUBPAGE_PMD
+/*
+ * A private, write-first block can keep all 512 logical PTE mappings
+ * intact until the first operation needing finer granularity. Never
+ * replace an existing table, even if all its entries appear empty.
+ */
+static vm_fault_t do_anonymous_subpage_pmd(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long addr = vmf->address & pmd_mask_mm(mm);
+	const unsigned int order = get_order(SZ_2M);
+	const unsigned int nr = SZ_2M / PAGE_SIZE;
+	const unsigned int slots = SZ_2M / SZ_4K;
+	struct mm_subpage_owner **owners;
+	struct folio *folio;
+	pgtable_t table;
+	vm_fault_t ret;
+	gfp_t gfp;
+	pte_t entry;
+
+	if (!thp_vma_suitable_order(vma, addr, order) ||
+	    vma_anon_page_offset_at(vma, addr).offset)
+		return VM_FAULT_FALLBACK;
+
+	ret = vmf_anon_prepare(vmf);
+	if (ret)
+		return ret;
+	ret = VM_FAULT_FALLBACK;
+	table = pte_alloc_one(mm);
+	if (!table)
+		goto fallback;
+	owners = kmalloc_array(nr, sizeof(*owners), GFP_KERNEL);
+	if (!owners)
+		goto free_table;
+	gfp = vma_thp_gfp_mask(vma);
+	folio = vma_alloc_folio(gfp, order, vma, addr);
+	if (!folio)
+		goto free_owners;
+	if (mem_cgroup_charge(folio, mm, gfp)) {
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
+		goto put;
+	}
+	if (folio_memcg_alloc_deferred(folio))
+		goto put;
+	folio_throttle_swaprate(folio, gfp);
+	if (user_alloc_needs_zeroing())
+		folio_zero_user(folio, vmf->address);
+	__folio_mark_uptodate(folio);
+	if (mm_subpage_alloc_large_owners(folio, mm_page_shift(mm), GFP_KERNEL, owners))
+		goto put;
+
+	vmf->ptl = pmd_lock(mm, vmf->pmd);
+	ret = check_stable_address_space(mm);
+	if (ret || !pmd_none(*vmf->pmd)) {
+		spin_unlock(vmf->ptl);
+		mm_subpage_free_large_owners(folio, owners, nr);
+		goto put;
+	}
+	mm_subpage_add_new_anon_rmap_large(folio, owners, nr, vma, addr);
+	add_mm_counter(mm, MM_ANONPAGES, slots);
+	mm_inc_nr_ptes(mm);
+	entry = phys_pte_mm(mm, PFN_PHYS(folio_pfn(folio)), vma->vm_page_prot);
+	entry = pte_mkwrite(pte_mkdirty(pte_sw_mkyoung(entry)), vma);
+	/* Charge page-table-check once at the logical 4K granularity. */
+	set_ptes(mm, addr, table, entry, slots);
+	mm_subpage_deposit(owners[0], table);
+	/* Publish the backing data and complete fragment before the block. */
+	smp_wmb();
+	set_pmd(vmf->pmd, pmd_mkhuge(pte_pmd(entry)));
+	folio_add_lru_vma(folio, vma);
+	spin_unlock(vmf->ptl);
+	kfree(owners);
+	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
+	return 0;
+put:
+	folio_put(folio);
+free_owners:
+	kfree(owners);
+free_table:
+	pte_free(mm, table);
+fallback:
+	if (ret == VM_FAULT_FALLBACK)
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
+	return ret;
+}
+#endif
+
 #define MM_SUBPAGE_LARGE_MAX_ORDER 4
 
 static vm_fault_t do_anonymous_subpage_large(struct vm_fault *vmf)
@@ -8888,6 +8977,17 @@ retry_pud:
 	if (pud_trans_unstable(vmf.pud))
 		goto retry_pud;
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	if (subpage_pmd_mm(mm) && pmd_none(*vmf.pmd) &&
+	    (flags & FAULT_FLAG_WRITE) && (vm_flags & VM_WRITE) &&
+	    vma_is_anonymous(vma) && !(vm_flags & (VM_SHARED | VM_DROPPABLE)) &&
+	    !userfaultfd_armed(vma) &&
+	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, get_order(SZ_2M))) {
+		ret = do_anonymous_subpage_pmd(&vmf);
+		if (ret != VM_FAULT_FALLBACK)
+			return ret;
+	}
+#endif
 	if (pmd_none(*vmf.pmd) &&
 	    thp_vma_allowable_order(vma, vm_flags, TVA_PAGEFAULT, PMD_ORDER)) {
 		ret = create_huge_pmd(&vmf);
@@ -8910,6 +9010,17 @@ retry_pud:
 		return 0;
 	}
 	if (pmd_trans_huge(vmf.orig_pmd)) {
+#ifdef CONFIG_MM_SUBPAGE_PMD
+		if (subpage_pmd_mm(mm)) {
+			/* A racing writer can arrive after the first fault won. */
+			vmf.ptl = pmd_lock(mm, vmf.pmd);
+			vmf.orig_pmd = pmdp_get(vmf.pmd);
+			if (pmd_trans_huge(vmf.orig_pmd) && !pmd_young(vmf.orig_pmd))
+				set_pmd(vmf.pmd, pmd_mkyoung(vmf.orig_pmd));
+			spin_unlock(vmf.ptl);
+			return 0;
+		}
+#endif
 		if (pmd_protnone(vmf.orig_pmd) && vma_is_accessible(vma)) {
 			if (userfaultfd_huge_pmd_rwp(vma, vmf.orig_pmd))
 				return do_huge_pmd_uffd_rwp(&vmf);

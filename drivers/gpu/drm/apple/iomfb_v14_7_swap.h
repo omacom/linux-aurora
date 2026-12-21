@@ -32,15 +32,21 @@
 #define DCP_V14_SWAP_SET_BACKGROUND	BIT(31)
 
 /*
- * The panel level block of the swap record (the 14.7 J514S/J516S panel): a
- * present byte at +0x354 and the level in nits as an unaligned IEEE 754
- * binary64 at +0x35c, both zero when the level does not change. The same
- * layout as SiliconForest commit 44fe00e5eb58d54baf1cc9ad607293e774bfed44
- * and omacom/linux-aurora PR148 (02524534c6b8).
+ * The panel level and EDR block of the 14.7 swap record: a present byte at
+ * +0x354 and brightness in nits as an unaligned IEEE 754 binary64 at +0x35c,
+ * plus the EDR limit, scale and headroom flags (+0x358, +0x359, +0x35b) and
+ * their IEEE 754 binary64 values (+0x36c, +0x374, +0x3dc). Each field is
+ * latched by the firmware until a later swap carries it again.
  */
 #define DCP_V14_SWAP_NITS_PRESENT	0x354
+#define DCP_V14_SWAP_BL_LIMIT_FLAG	0x358
+#define DCP_V14_SWAP_EDR_SCALE_FLAG	0x359
+#define DCP_V14_SWAP_EDR_HEADROOM_FLAG	0x35b
 #define DCP_V14_SWAP_NITS		0x35c
-/* The nits field takes integral levels up to the panel maximum. */
+#define DCP_V14_SWAP_BL_LIMIT		0x36c
+#define DCP_V14_SWAP_EDR_SCALE		0x374
+#define DCP_V14_SWAP_EDR_HEADROOM	0x3dc
+/* The nits field takes integral levels up to the panel SDR maximum. */
 #define DCP_V14_NITS_MAX		500
 /*
  * The level userspace is shown before Linux has set one. It is never
@@ -50,8 +56,14 @@
 #define DCP_V14_NITS_DEFAULT		140
 
 static_assert(DCP_V14_SWAP_NITS_PRESENT >= DCP_V14_SWAP_BACKGROUND + 4);
-static_assert(DCP_V14_SWAP_NITS >= DCP_V14_SWAP_NITS_PRESENT + 1);
-static_assert(DCP_V14_SWAP_NITS + 8 <= DCP_V14_SWAP_SURFACE(0));
+static_assert(DCP_V14_SWAP_BL_LIMIT_FLAG > DCP_V14_SWAP_NITS_PRESENT);
+static_assert(DCP_V14_SWAP_EDR_SCALE_FLAG > DCP_V14_SWAP_BL_LIMIT_FLAG);
+static_assert(DCP_V14_SWAP_EDR_HEADROOM_FLAG > DCP_V14_SWAP_EDR_SCALE_FLAG);
+static_assert(DCP_V14_SWAP_NITS > DCP_V14_SWAP_EDR_HEADROOM_FLAG);
+static_assert(DCP_V14_SWAP_BL_LIMIT >= DCP_V14_SWAP_NITS + 8);
+static_assert(DCP_V14_SWAP_EDR_SCALE == DCP_V14_SWAP_BL_LIMIT + 8);
+static_assert(DCP_V14_SWAP_EDR_HEADROOM >= DCP_V14_SWAP_EDR_SCALE + 8);
+static_assert(DCP_V14_SWAP_EDR_HEADROOM + 8 <= DCP_V14_SWAP_SURFACE(0));
 
 /* Integral nits as IEEE 754 binary64, without kernel floating point. */
 static inline u64 dcp_v14_nits_binary64(u32 nits)
@@ -79,9 +91,42 @@ static inline int dcp_v14_encode_nits(u8 *swap, bool change, u32 nits)
 	return 0;
 }
 
+struct dcp_v14_edr_wire {
+	bool set_nits;
+	u64 nits_bits;
+	bool set_limit;
+	u64 limit_bits;
+	bool set_scale;
+	u64 scale_bits;
+	bool set_headroom;
+	u64 headroom_bits;
+};
+
+static inline void dcp_v14_encode_edr(u8 *swap, const struct dcp_v14_edr_wire *edr)
+{
+	if (edr->set_nits) {
+		swap[DCP_V14_SWAP_NITS_PRESENT] = 1;
+		put_unaligned_le64(edr->nits_bits, swap + DCP_V14_SWAP_NITS);
+	}
+	if (edr->set_limit) {
+		swap[DCP_V14_SWAP_BL_LIMIT_FLAG] = 1;
+		put_unaligned_le64(edr->limit_bits, swap + DCP_V14_SWAP_BL_LIMIT);
+	}
+	if (edr->set_scale) {
+		swap[DCP_V14_SWAP_EDR_SCALE_FLAG] = 1;
+		put_unaligned_le64(edr->scale_bits, swap + DCP_V14_SWAP_EDR_SCALE);
+	}
+	if (edr->set_headroom) {
+		swap[DCP_V14_SWAP_EDR_HEADROOM_FLAG] = 1;
+		put_unaligned_le64(edr->headroom_bits, swap + DCP_V14_SWAP_EDR_HEADROOM);
+	}
+}
+
 /* Offsets in a surface record. */
 #define DCP_V14_SURF_OPAQUE		0x02
 #define DCP_V14_SURF_FORMAT		0x0b
+#define DCP_V14_SURF_XFER_FUNC		0x13
+#define DCP_V14_SURF_COLORSPACE		0x14
 #define DCP_V14_SURF_STRIDE		0x15
 #define DCP_V14_SURF_WIDTH		0x21
 #define DCP_V14_SURF_HEIGHT		0x25
@@ -95,6 +140,12 @@ static inline int dcp_v14_encode_nits(u8 *swap, bool change, u32 nits)
 #define DCP_V14_FORMAT_BGRA		0x42475241
 /* 'l10r': 10-bit linear, ARGB2101010 in DRM terms. */
 #define DCP_V14_FORMAT_L10R		0x6c313072
+
+static inline void dcp_v14_surface_set_color(u8 *s, u8 xfer_func, u8 colorspace)
+{
+	s[DCP_V14_SURF_XFER_FUNC] = xfer_func;
+	s[DCP_V14_SURF_COLORSPACE] = colorspace;
+}
 
 /*
  * A single-plane linear surface of @format covering the whole framebuffer.

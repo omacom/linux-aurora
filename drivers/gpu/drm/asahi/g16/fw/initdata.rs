@@ -166,6 +166,15 @@ pub(crate) struct Layout {
     pub(crate) empty_loader_modes: u64,
     /// Physical core slots in MAIN where the firmware expects the topology count.
     pub(crate) main_core_slots: Option<u32>,
+    /// Voltage lanes the firmware reads in each performance row of MAIN (one per cluster), and
+    /// so voltage tables the machine's ADT must have.
+    pub(crate) voltage_lanes: usize,
+    /// MAIN offsets of the CS and AFR clock-domain tables ([`AuxTable`]), where the GPU has
+    /// those domains.
+    pub(crate) aux_tables: Option<[usize; 2]>,
+    /// MAIN offsets of the u32 enabled-core count and, 4 bytes on, the u64 memory-controller
+    /// mask the firmware programs when it powers the GPU up, where the host supplies them.
+    pub(crate) power_up_topology: Option<usize>,
     /// MAIN (HW data) after the register map, GLOBALS (region C) and POWER_PERFORMANCE (power
     /// config). Only runs whose new position is known are listed.
     pub(crate) main: &'static [Run],
@@ -195,6 +204,8 @@ pub(crate) struct Layout {
     /// POWER_PERFORMANCE u32 that must lie above every performance-state index, where the build
     /// has one: the number of performance rows is written there.
     pub(crate) state_bound: Option<usize>,
+    /// 25G83 offsets of the POWER_PERFORMANCE words that take the ceiling in hundredths.
+    pub(crate) power_ceiling: &'static [usize],
 }
 
 /// POWER_PERFORMANCE offsets of the words derived from the GPU power sample period and
@@ -337,6 +348,9 @@ pub(crate) const V25G83: Layout = Layout {
     loaders: &LOADERS,
     empty_loader_modes: 0,
     main_core_slots: None,
+    voltage_lanes: 1,
+    aux_tables: None,
+    power_up_topology: None,
     main: &[run(0, 0x640, 0), run(0xe88, 0x2658, 0)],
     globals: &[run(0, 0xe48, 0)],
     power_performance: &[run(0, 0x6578, 0)],
@@ -357,6 +371,7 @@ pub(crate) const V25G83: Layout = Layout {
     power_sampling: None,
     power_limiter: None,
     state_bound: None,
+    power_ceiling: POWER_CEILING_U32,
 };
 
 /// The 26B123 InitData ABI: the same 31 objects and pointers, with
@@ -386,6 +401,9 @@ pub(crate) const V26B123: Layout = Layout {
     loaders: &LOADERS,
     empty_loader_modes: 0,
     main_core_slots: None,
+    voltage_lanes: 1,
+    aux_tables: None,
+    power_up_topology: None,
     main: &[
         run(0, 0x640, 0),
         run(0xe88, 0xe90, 0x118),
@@ -450,6 +468,7 @@ pub(crate) const V26B123: Layout = Layout {
         filter_tc_clks: 0xae0,
     }),
     state_bound: None,
+    power_ceiling: POWER_CEILING_U32,
 };
 
 /// G15S 26B123 keeps the protocol layouts and ADT-derived power sampling/limiter encoding while
@@ -479,6 +498,103 @@ pub(crate) const G15S_26B123: Layout = Layout {
     globals: &[run(0, 0x38, 0), run(0x38, 0xe28, 4), run(0xe28, 0xe47, 5)],
     globals_policy: &[(0xe31, 1)],
     ..V26B123
+};
+
+/// G15C (T6031) 26B123: the G15S objects and protocol with what this image has for four clusters.
+/// RUNTIME, FirmwareData, the control objects and the register-map positions are G15S's; the
+/// fields below are where the two images read the InitData differently.
+/// - The version word is this image's (+0x102 on G15S's, as on 14.x: `0x8482` and `0x8380`).
+/// - MAIN: four voltage lanes per row where G15S reads two, and the CS and AFR tables, which are
+///   where the T6041 26B123 HW data has them (g17 `fw::initdata::v26b123`).
+/// - GLOBALS: the sensor mask at 0xa05 has two words and two tables have 128 sensor slots for
+///   64, so the words behind them sit 0x408 higher than G15S's.
+/// - POWER_PERFORMANCE: the same growth of each sensor mask and table, so the performance and
+///   power controllers move by 0x408, the temperature pointer by 0x1018 and the tail by 0x3020.
+pub(crate) const G15C_26B123: Layout = Layout {
+    name: "26B123 G15C",
+    version: 0x0c8a836f049604b8,
+    object_size: {
+        let mut sizes = G15S_26B123.object_size;
+        sizes[id::GLOBALS] = G15S_26B123.object_size[id::GLOBALS] + 0x408;
+        sizes[id::POWER_PERFORMANCE] = G15S_26B123.object_size[id::POWER_PERFORMANCE] + 0x3020;
+        sizes
+    },
+    loader_slot: slots_g15c(),
+    loaders: &G15C_LOADERS,
+    // Write-enabled on G15S and empty here as well: the AFR blocks (20) and slot 48.
+    empty_loader_modes: G15S_26B123.empty_loader_modes | (1 << 20) | (1 << 48),
+    main_core_slots: Some(40),
+    voltage_lanes: 4,
+    aux_tables: Some([0x1a48, 0x1b90]),
+    power_up_topology: Some(0xf88),
+    globals: &[
+        run(0, 0x38, 0),
+        run(0x38, 0xa09, 4),
+        run(0xe28, 0xe47, 5 + 0x408),
+    ],
+    globals_policy: &[(0xe31 + 0x408, 1)],
+    power_performance: &[
+        run(0, 0x9c, 0),
+        run(0x9c, 0x2270, 0x10),
+        // Behind the second word of the sensor mask at 0x2278.
+        run(0x2270, 0x2310, 0x18),
+        run(0x2868, 0x28b0, 0x10 + 0x408),
+        run(0x28b0, 0x2d08, 0x28 + 0x408),
+        // The temperature pointer, behind the 128 sensor records it belongs to.
+        run(POWER_TEMP_PTR, POWER_TEMP_PTR + 8, 0x48 + 0x1018),
+    ],
+    power_sampling: Some(PowerSampling {
+        period: &[0x2b48 + 0x408, 0x2c10 + 0x408],
+        period_f32: 0x2bbc + 0x408,
+        filter: [0x29e4 + 0x408, 0x29f0 + 0x408, 0x29f8 + 0x408],
+    }),
+    power_ceiling: POWER_CEILING_G15C,
+    ..G15S_26B123
+};
+
+/// [`POWER_CEILING_U32`] without the word at 0x279e: it lies in the sensor tables that G15C has
+/// wider, and no G15 image reads it.
+const POWER_CEILING_G15C: &[usize] = POWER_CEILING_U32.split_last().expect("the ceiling words").1;
+const _: () = assert!(POWER_CEILING_U32[POWER_CEILING_U32.len() - 1] == 0x279e);
+
+/// The register blocks of the J516C behind each logical 26.6.2 slot: the windows its 14.x
+/// IOMapping record has (`g15::hw::t6031::SLOTS`, at the 27.2 slots of the same blocks on T6030
+/// and T6020) and, for the ones 14.x maps as part of one Fender window, G15S's blocks at the
+/// same SGX offsets.
+const G15C_LOADERS: [Loader; LOADER_COUNT] = {
+    const SGX: u64 = 0x408000000;
+    const AIC: u64 = 0x292400000;
+    let mut out = [EMPTY; LOADER_COUNT];
+    out[0] = mmio(AIC + 0x14000, 0x4000, 0, 2);
+    out[1] = mmio(0x290444000, 0x4000, 0, 0);
+    // The memory cache: one window in each of the eight memory controllers (ADT `mcc` `reg`).
+    out[3] = Loader {
+        length: 8 * LOADERS[3].requested,
+        ..LOADERS[3]
+    };
+    out[4] = mmio(AIC + 0x4c000, 0x4000, 0, 0);
+    out[9] = mmio(0x2903d0000, 0x4000, 0, 2);
+    out[10] = mmio(0x2903c0000, 0x4000, 0, 0);
+    out[11] = mmio(0x2903d8000, 0x4000, 0, 2);
+    out[12] = mmio(0x3c945c000, 0x4000, 0, 2);
+    out[14] = mmio(0x290400000, 0x8000, 0, 0);
+    out[15] = mmio(0x2a4dc0000, 0x24000, 0, 0);
+    out[17] = mmio(SGX, 0x20000, 0, 2);
+    // The AFR clock generator (14.x slot 21, as on T6020).
+    out[18] = mmio(SGX + 0xeb4000, 0x4000, 0, 2);
+    out[22] = mmio(SGX + 0x1000000, 0x8000, 0, 2);
+    out[26] = mmio(SGX + 0xd04000, 0x8000, 0xd04000, 2);
+    out[28] = mmio(SGX + 0xd50000, 0x8000, 0xd50000, 2);
+    out[29] = mmio(SGX + 0xd10000, 0x4000, 0xd10000, 2);
+    out[31] = mmio(SGX + 0xd40000, 0x4000, 0xd40000, 2);
+    out[32] = mmio(SGX + 0xd60000, 0x20000, 0xd60000, 2);
+    out[33] = mmio(SGX + 0xd44000, 0x4000, 0xd44000, 2);
+    out[34] = mmio(SGX + 0xd4c000, 0x200, 0xd4c000, 2);
+    out[35] = mmio(SGX + 0xe00000, 0x4000, 0xe00000, 2);
+    out[37] = mmio(SGX + 0xe40000, 0x4000, 0xe40000, 2);
+    out[39] = mmio(SGX + 0xe08000, 0x8000, 0, 2);
+    out[40] = mmio(SGX + 0xe1c000, 0x4000, 0xe1c000, 2);
+    out
 };
 
 /// G15G (T8122 C0) 26B123: the G16G 26B123 objects, register-map positions and protocol, with
@@ -544,6 +660,13 @@ const fn slots_g15s() -> [Option<u8>; LOADER_COUNT] {
     // firmware-owned power transition block) stays empty on G15S.
     slots[35] = Some(40);
     slots[41] = Some(48);
+    slots
+}
+
+const fn slots_g15c() -> [Option<u8>; LOADER_COUNT] {
+    let mut slots = slots_g15s();
+    // G15S's slot 48 block is not described on T6031 and no code of this image reads the slot.
+    slots[41] = None;
     slots
 }
 
@@ -711,8 +834,9 @@ const fn power_slot_clear(layout: &Layout, at: usize) -> bool {
         i += 1;
     }
     let mut j = 0;
-    while j < POWER_CEILING_U32.len() {
-        let Some(remapped) = remap_const(layout.power_performance, POWER_CEILING_U32[j], 4) else {
+    while j < layout.power_ceiling.len() {
+        let Some(remapped) = remap_const(layout.power_performance, layout.power_ceiling[j], 4)
+        else {
             return false;
         };
         if ranges_overlap(at, 4, remapped, 4) {
@@ -877,9 +1001,33 @@ pub(crate) const fn layout_fits(layout: &Layout) -> bool {
         && runs_fit(layout.globals, size[id::GLOBALS])
         && runs_fit(layout.power_performance, size[id::POWER_PERFORMANCE])
         && retention_fits(layout)
+        && lanes_fit(layout)
+        && topology_fits(layout)
         && main_policy_fits(layout)
         && globals_policy_fits(layout)
         && power_policy_fits(layout)
+}
+
+/// The CS and AFR tables, where the layout has them, land in MAIN with one after the other, and
+/// the voltage lanes fit a row.
+const fn lanes_fit(layout: &Layout) -> bool {
+    if layout.voltage_lanes == 0 || layout.voltage_lanes > VOLTAGE_TABLES {
+        return false;
+    }
+    let Some([cs, afr]) = layout.aux_tables else {
+        return true;
+    };
+    cs + aux::SIZE <= afr
+        && remap_const(layout.main, cs, aux::SIZE).is_some()
+        && remap_const(layout.main, afr, aux::SIZE).is_some()
+}
+
+/// The power-up words are at known places of MAIN.
+const fn topology_fits(layout: &Layout) -> bool {
+    match layout.power_up_topology {
+        Some(at) => remap_const(layout.main, at, 12).is_some(),
+        None => true,
+    }
 }
 
 /// A RUNTIME retention table pointer is aligned, inside RUNTIME and clear of the power-config
@@ -895,7 +1043,7 @@ const fn retention_fits(layout: &Layout) -> bool {
     }
 }
 const _: () = assert!(layout_fits(&V25G83) && layout_fits(&V26B123) && layout_fits(&G15S_26B123));
-const _: () = assert!(layout_fits(&G15G_26B123));
+const _: () = assert!(layout_fits(&G15G_26B123) && layout_fits(&G15C_26B123));
 const _: () = assert!(match G15G_26B123.state_bound {
     Some(at) =>
         power_slot_clear(&G15G_26B123, at) && power_policy_overlaps(G15G_26B123.power_policy, at),
@@ -1127,13 +1275,13 @@ impl Loader {
     /// and the requested size of one bank.
     pub(crate) fn banks(&self) -> usize {
         if self.length > self.requested {
-            2
+            (self.length / self.requested) as usize
         } else {
             1
         }
     }
 
-    /// Actual mapped span. The two banks have adjacent VAs and discontiguous PAs.
+    /// Actual mapped span. The banks have adjacent VAs and discontiguous PAs.
     pub(crate) fn span(&self, bank: usize) -> Result<(u64, u32, u32), ()> {
         if self.length == 0 || bank >= self.banks() {
             return Err(());
@@ -1201,6 +1349,16 @@ impl Loader {
 /// Capacity for the largest qualified table: J713 has ten rows, J773g eleven.
 pub(crate) const PERF_STATES: usize = 11;
 
+/// Most voltage tables (GPU clusters) a machine's ADT has.
+pub(crate) const VOLTAGE_TABLES: usize = 4;
+
+/// The voltages of one cluster, by firmware row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Voltages {
+    pub(crate) voltage: [u32; PERF_STATES],
+    pub(crate) sram: [u32; PERF_STATES],
+}
+
 /// Machine-specific values selected from the original ADT before firmware publication.
 /// Frequencies are exact MHz, voltages are millivolts. No reference-bin defaults exist.
 /// Only the first `count` rows are used; the rest are zero.
@@ -1209,14 +1367,105 @@ pub(crate) struct Performance {
     pub(crate) count: usize,
     pub(crate) frequency: [u32; PERF_STATES],
     pub(crate) auxiliary: [u32; PERF_STATES],
+    /// The first cluster's voltages.
     pub(crate) voltage: [u32; PERF_STATES],
     pub(crate) sram: [u32; PERF_STATES],
+    /// Clusters with voltages of their own; the ones after the first are in `clusters`.
+    pub(crate) tables: usize,
+    pub(crate) clusters: [Voltages; VOLTAGE_TABLES - 1],
+}
+
+/// The CS or AFR clock-domain table: MAIN's record of it, and the machine's ADT values.
+pub(crate) mod aux {
+    /// Rows of the record, and voltage lanes of a row.
+    pub(crate) const ROWS: usize = 16;
+    pub(crate) const LANES: usize = 2;
+    /// The highest row twice, then MHz, mV and SRAM mV by row.
+    pub(crate) const FREQUENCY: usize = 8;
+    pub(crate) const VOLTAGE: usize = FREQUENCY + 4 * ROWS;
+    pub(crate) const SRAM: usize = VOLTAGE + 4 * LANES * ROWS;
+    pub(crate) const SIZE: usize = SRAM + 4 * LANES * ROWS;
+    const _: () = assert!(SIZE == 0x148);
+}
+
+/// The operating points of one auxiliary clock domain, MHz and mV; the first `count` are used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AuxTable {
+    pub(crate) count: usize,
+    pub(crate) frequency: [u32; aux::ROWS],
+    pub(crate) voltage: [u32; aux::ROWS],
+    /// The lowest voltage of the domain's SRAM.
+    pub(crate) sram_floor: u32,
+}
+
+impl AuxTable {
+    pub(crate) fn valid(&self) -> bool {
+        (2..=aux::ROWS).contains(&self.count)
+            && (100..=1300).contains(&self.sram_floor)
+            && (0..self.count).all(|i| {
+                (1..=3000).contains(&self.frequency[i])
+                    && (100..=1300).contains(&self.voltage[i])
+                    && (i == 0
+                        || (self.frequency[i] >= self.frequency[i - 1]
+                            && self.voltage[i] >= self.voltage[i - 1]))
+            })
+    }
+
+    /// Writes MAIN's record at `at`. The domains have one voltage each, in the first lane.
+    fn encode(&self, main: &mut [u8], at: usize) -> Result<(), ()> {
+        let top = self.count as u32 - 1;
+        put32(main, at, top)?;
+        put32(main, at + 4, top)?;
+        for i in 0..self.count {
+            put32(main, at + aux::FREQUENCY + 4 * i, self.frequency[i])?;
+            let lane = 4 * aux::LANES * i;
+            put32(main, at + aux::VOLTAGE + lane, self.voltage[i])?;
+            put32(
+                main,
+                at + aux::SRAM + lane,
+                self.voltage[i].max(self.sram_floor),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Performance {
+    /// The voltages of a lane of the firmware's rows: its cluster's, and the first cluster's past
+    /// the clusters with voltages of their own.
+    fn lane(&self, lane: usize, row: usize) -> (u32, u32) {
+        match lane.checked_sub(1).filter(|_| lane < self.tables) {
+            Some(i) => (self.clusters[i].voltage[row], self.clusters[i].sram[row]),
+            None => (self.voltage[row], self.sram[row]),
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
-        if !(2..=PERF_STATES).contains(&self.count) {
+        if !(2..=PERF_STATES).contains(&self.count)
+            || !(1..=VOLTAGE_TABLES).contains(&self.tables)
+            || self.clusters[self.tables - 1..]
+                .iter()
+                .any(|cluster| *cluster != Voltages::default())
+        {
             return false;
+        }
+        for cluster in &self.clusters[..self.tables - 1] {
+            for i in 0..PERF_STATES {
+                let (voltage, sram) = (cluster.voltage[i], cluster.sram[i]);
+                if i >= self.count {
+                    if voltage != 0 || sram != 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                if !(100..=1100).contains(&voltage)
+                    || !(100..=1100).contains(&sram)
+                    || sram < voltage
+                    || (i != 0 && (voltage < cluster.voltage[i - 1] || sram < cluster.sram[i - 1]))
+                {
+                    return false;
+                }
+            }
         }
         for i in self.count..PERF_STATES {
             if self.frequency[i] != 0
@@ -1261,6 +1510,11 @@ pub(crate) struct Input {
     pub(crate) progress_recovery: u32,
     pub(crate) enabled_cores: u32,
     pub(crate) performance: Performance,
+    /// The CS and AFR operating points, which a layout with [`Layout::aux_tables`] needs.
+    pub(crate) aux: Option<[AuxTable; 2]>,
+    /// Memory controllers of the machine, which a layout with [`Layout::power_up_topology`]
+    /// needs. 0 when absent.
+    pub(crate) memory_controllers: u32,
     /// Exact GPU power sample period in system-counter ticks (`gpu-pwr-sample-period-aic-clks`),
     /// written to POWER_PERFORMANCE +4/+8. Non-zero is required.
     pub(crate) power_sample_clks: u32,
@@ -1401,6 +1655,7 @@ pub(crate) fn encode_for(
     ceiling: u32,
 ) -> Result<(), ()> {
     if !input.performance.valid()
+        || input.performance.tables != layout.voltage_lanes
         || !(1..input.performance.count as u32).contains(&ceiling)
         || input.power_sample_clks == 0
         || !object_va(input.scratch, 0x8000)
@@ -1460,6 +1715,16 @@ pub(crate) fn encode_for(
         && (input.coredump_copy_size == 0
             || input.coredump_copy_size & 0xfff != 0
             || input.coredump_copy_size > 0x10_0000)
+    {
+        return Err(());
+    }
+    let aux_values = match (layout.aux_tables, input.aux) {
+        (None, _) => None,
+        (Some(at), Some(tables)) if tables.iter().all(AuxTable::valid) => Some((at, tables)),
+        (Some(_), _) => return Err(()),
+    };
+    if layout.power_up_topology.is_some()
+        && (input.enabled_cores == 0 || !(1..=u64::BITS).contains(&input.memory_controllers))
     {
         return Err(());
     }
@@ -1595,18 +1860,25 @@ pub(crate) fn encode_for(
             remap(runs, 0x1808 + i * 4, 4)?,
             input.performance.auxiliary[i],
         )?;
-        for core in 0..16 {
-            put32(
-                main,
-                remap(runs, 0x1008 + (i * 16 + core) * 4, 4)?,
-                input.performance.voltage[i],
-            )?;
-            put32(
-                main,
-                remap(runs, 0x1408 + (i * 16 + core) * 4, 4)?,
-                input.performance.sram[i],
-            )?;
+        for lane in 0..16 {
+            let (voltage, sram) = input.performance.lane(lane, i);
+            put32(main, remap(runs, 0x1008 + (i * 16 + lane) * 4, 4)?, voltage)?;
+            put32(main, remap(runs, 0x1408 + (i * 16 + lane) * 4, 4)?, sram)?;
         }
+    }
+    if let Some((at, tables)) = aux_values {
+        for (at, table) in at.into_iter().zip(tables) {
+            table.encode(main, remap(runs, at, aux::SIZE)?)?;
+        }
+    }
+    if let Some(at) = layout.power_up_topology {
+        let at = remap(runs, at, 12)?;
+        put32(main, at, input.enabled_cores)?;
+        put64(
+            main,
+            at + 4,
+            u64::MAX >> (u64::BITS - input.memory_controllers),
+        )?;
     }
     for slot in 0..LOADER_COUNT {
         // This ABI has no slot for the record: the host must not have mapped it (`build`
@@ -1650,7 +1922,7 @@ pub(crate) fn encode_for(
     for (&at, value) in POWER_FIXED_U32.iter().zip(power_fixed_values) {
         put32(p, remap(runs, at, 4)?, value)?;
     }
-    for &at in POWER_CEILING_U32 {
+    for &at in layout.power_ceiling {
         put32(p, remap(runs, at, 4)?, 100 * ceiling)?;
     }
     // Disjointness from every remapped 25G83 word, power_sampling, and power_limiter slot is

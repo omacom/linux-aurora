@@ -156,6 +156,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 type Result<T> = std::result::Result<T, u8>;
 const GFP_KERNEL: u8 = 0;
+const ENOENT: u8 = 2;
+const EIO: u8 = 5;
 macro_rules! dev_err { ($($arg:tt)*) => {}; }
 macro_rules! dev_info_refusal { ($($arg:tt)*) => {}; }
 macro_rules! dev_err_ratelimited { ($($arg:tt)*) => {}; }
@@ -197,7 +199,7 @@ mod shim {
     impl StoreFile {
         pub fn open_readonly(_: &CStr) -> Result<Self> {
             READS.with(|n| n.set(n.get()+1));
-            if READABLE.with(|v| v.get()) { Ok(Self) } else { Err(2) }
+            if READABLE.with(|v| v.get()) { Ok(Self) } else { Err(ENOENT) }
         }
         pub fn open(_: &CStr) -> Result<Self> {
             WRITES.with(|n| n.set(n.get()+1)); Ok(Self)
@@ -217,7 +219,7 @@ impl Cache {
 struct SepData { machine_refkey: Cache, keystore_only: AtomicBool }
 impl SepData {
 MACHINE
-    fn sks_create_refkey(&self, _: u8, _: &[u8]) -> Option<KVec<u8>> {
+    fn sks_create_refkey(&self, _: u8, _: &[u8], _: Option<&[u8]>) -> Option<KVec<u8>> {
         CREATES.with(|n| n.set(n.get()+1)); Some(KVec(vec![1,2,3]))
     }
     fn cache_machine_refkey(&self, _: KVec<u8>) -> bool {
@@ -256,7 +258,9 @@ fn no_writes() {
     WRITES.with(|n| assert_eq!(n.get(), 1));
 }
 '''
-        harness = harness.replace("MACHINE", function("drivers/soc/apple/refkey.rs", "sks_machine_refkey"))
+        methods = ("machine_refkey_path", "load_cached_machine_refkey", "sks_machine_refkey")
+        harness = harness.replace("MACHINE", "\n".join(
+            function("drivers/soc/apple/refkey.rs", name) for name in methods))
         with tempfile.TemporaryDirectory(prefix="sep-machine-refkey-") as tmp:
             path = Path(tmp)
             (path / "test.rs").write_text(harness)

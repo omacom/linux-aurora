@@ -84,21 +84,31 @@ pub(crate) mod manager {
     pub(crate) const SEEDS_A: usize = 0x24;
     pub(crate) const SEEDS_B: usize = 0x2c;
     pub(crate) const POOL_TABLE: usize = 0x34;
-    pub(crate) const UNK_44: usize = 0x44;
-    pub(crate) const UNK_44_VALUE: u32 = 0x40;
+    /// u32 count of u64 pool-table entries ([`super::pools::TABLE_ENTRIES`]). Once a kill
+    /// leaves pages outstanding (+0x30 = 1), the firmware has the GPU rebuild the freelist from
+    /// the first this-many entries of the pool table.
+    pub(crate) const TABLE_ENTRIES: usize = 0x44;
     pub(crate) const COUNTER: usize = 0x48;
     /// Compute manager identity: id 3, index 2.
     pub(crate) const COMPUTE_ID: u32 = 3;
     pub(crate) const COMPUTE_INDEX: u32 = 2;
 }
 
-/// Compute pool table rows (0x40 bytes each, `gva | 1 << 62`) and freelist seeds (u64 VAs of
-/// 0x1000-byte units of every pool). Seeding only the first eight pools (8192 pages, 32 MiB) let
-/// ten compute workgroups of more than ~576 threads run at once and hung the eleventh (ticket
-/// malik-na/linux-aurora#69): such groups take their memory from this pool.
+/// Compute pool table and freelist seeds (u64 VAs of 0x1000-byte units of every pool). A table
+/// entry is a run of pages: its GVA with the page count in bits 63:52. Each pool has a 0x40-byte
+/// row: its entry (1024 pages, `1 << 62`), then seven empty ones. Seeding only the first eight
+/// pools (8192 pages, 32 MiB) let ten compute workgroups of more than ~576 threads run at once
+/// and hung the eleventh (ticket malik-na/linux-aurora#69): such groups take their memory from
+/// this pool. The manager's entry count must cover every row as well: with 64 entries (the
+/// first eight rows) the pool came back with 8192 pages after every compute kill, and large
+/// workgroups hung until reboot.
 pub(crate) mod pools {
     pub(crate) const TABLE_STRIDE: usize = 0x40;
+    /// A row's entry flag: 1024 pages (bits 63:52), one 4 MiB pool.
     pub(crate) const TABLE_VALID: u64 = 1 << 62;
+    /// u64 entries in the pool table: every pool's row.
+    pub(crate) const TABLE_ENTRIES: u32 =
+        (crate::g15::hw::sizes::POOLS * TABLE_STRIDE / 8) as u32;
     pub(crate) const SEED_BYTES: u64 = 0x1000;
     pub(crate) const SEEDED_POOLS: usize = crate::g15::hw::sizes::POOLS;
     /// Seeds in the freelist.

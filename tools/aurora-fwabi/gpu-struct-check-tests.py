@@ -22,7 +22,7 @@ that no longer equals its allocation-table entry must fail. Copies: a
 COMMON26_ copy in the G17 table-model builder that drifts from its proven
 G18G_26A428_ value, one stored at another width, and one the g18 source sets
 through a layout table but the copy stores at a width the facts do not prove
-must each fail.
+must each fail, as must a wrong or missing page-table level descriptor size.
 
 Usage: tools/aurora-fwabi/gpu-struct-check-tests.py [--mutation NAME]
 """
@@ -81,6 +81,8 @@ DRIVER_MUTATIONS = {
     'hand-offset': lambda t: sub_const(t, 'ROOT_STATUS_A', '0xa0'),
     'hand-root-size': lambda t: sub_const(t, 'ROOT_SIZE_SECONDARY', '0x0d0'),
     'hand-g18g-root-size': lambda t: sub_const(t, 'G18G_26A428_ROOT_SIZE', '0xc0'),
+    'hand-level-size': lambda t: sub_const(t, 'UAT_LEVEL_DESC_SIZE', '0x18'),
+    'hand-level-gone': lambda t: t.replace('const UAT_LEVEL_DESC_SIZE:', 'const UAT_LEVEL_DESC_BYTES:', 1),
     'hand-status-offset': lambda t: sub_const(t, 'G18G_26A428_STATUS_B_RECOVERY_HOST', '0x4af4'),
     'hand-band': lambda t: t.replace('band(0x2fb4, 0x6da0, 0x18, Evidence::KextProven)',
                                      'band(0x2fb4, 0x6da0, 0x10, Evidence::KextProven)', 1),
@@ -102,6 +104,8 @@ COPY_MUTATIONS = {
     # Same name and value, another field: the copy is stored at another width.
     'copy-use': ('m5/initdata.rs', 'put_u64(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,',
                  'put_u32(out, G18G_26A428_MAIN_SECONDARY_POLICY_PTR,'),
+    'copy-level-size': ('m5/initdata.rs', 'const UAT_LEVEL_DESC_SIZE: usize = 0x20;',
+                        'const UAT_LEVEL_DESC_SIZE: usize = 0x28;'),
     # A COMMON26_ copy (COPY_ALIASES) that drifts, is stored at another width, or exceeds the proven width.
     'copy-alias': ('g17/fw/m5/initdata.rs', 'const COMMON26_HW_CHIP_ID_OFFSET: usize = 0xfb0;',
                    'const COMMON26_HW_CHIP_ID_OFFSET: usize = 0xfb4;'),
@@ -171,7 +175,8 @@ def main():
     assert ('g17/fw/m5/initdata.rs', 'COMMON26_STATUS_CONFIG_LINK_PTR') in chk.BINDINGS
     assert ('g17/fw/m5/initdata.rs', 'COMMON26_FWCTL_RING_OFFSET') not in chk.BINDINGS  # G18G twin not proven
     assert ('g17/fw/m5/initdata.rs', 'M5_POLICY_STATE_PTR') not in chk.BINDINGS  # another chip, no alias
-    assert len(chk.copies(text)) >= 82, f'only {len(chk.copies(text))} copies found'
+    assert all((f, 'UAT_LEVEL_DESC_SIZE') in chk.BINDINGS for f in chk.COPY_FILES)
+    assert len(chk.copies(text)) >= 84, f'only {len(chk.copies(text))} copies found'
     print(f'PASS: {len(writes)} classified encoder writes; {len(chk.BINDINGS)} G17P/G18G layout constants bound')
     return 0
 

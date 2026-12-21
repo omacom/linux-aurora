@@ -33,6 +33,12 @@ properties:
     maxItems: 1
     description: Interrupt line asserted by the SPI HID controller.
 
+  multi-touch:
+    $ref: apple,mtp-trackpad.yaml#
+    unevaluatedProperties: false
+    required:
+      - apple,touch-states
+
 required:
   - compatible
   - reg
@@ -58,5 +64,9 @@ examples:
             spi-cs-inactive-delay-ns = <250000>;
             spien-gpios = <&pinctrl_ap 195 0>;
             interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+
+            multi-touch {
+                apple,touch-states;
+            };
         };
     };

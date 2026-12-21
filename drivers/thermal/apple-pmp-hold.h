@@ -235,17 +235,14 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
 	    now >= h->real_valid_ns &&
 	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
-		/* A cool reading: ride out the dark sensors as described above. */
+		/*
+		 * Ride out cool dark stretches or a single transient refresh
+		 * glitch below passive throttling via apple_pmp_hold_nodata().
+		 */
 		if (apple_pmp_hold_nodata(h->valid_ns, h->valid_mc, now, idle)) {
 			*mc = h->valid_mc;
 			if (idle && h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 				h->valid_ns = now;
-			return 0;
-		}
-		/* A single PMP SRAM refresh glitch below passive throttling. */
-		if (h->valid_mc < APPLE_PMP_PASSIVE_MC &&
-		    now - h->real_valid_ns <= APPLE_PMP_TRANSIENT_HOLD_NS) {
-			*mc = h->valid_mc;
 			return 0;
 		}
 	}
@@ -303,6 +300,19 @@ static inline bool apple_pmp_dark_fast(int ret, bool idle, u64 dark_ns,
 		return true;
 	return dark_ns && now >= dark_ns + APPLE_PMP_GATED_HOLD_NS &&
 	       now - dark_ns < APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
+}
+
+/*
+ * Combined production cadence decision shared by apple_pmp_sample() and policy
+ * tests: fast whenever either cooling state/temperature/fault requires it or a
+ * dark-sensor span is inside its fast probe window.
+ */
+static inline bool apple_pmp_poll_fast(const struct apple_pmp_cooling *cooling,
+				       long held_mc, int held_ret, int raw_ret,
+				       bool die_idle, u64 dark_ns, u64 now)
+{
+	return apple_pmp_cooling_fast(cooling, held_mc, held_ret) ||
+	       apple_pmp_dark_fast(raw_ret, die_idle, dark_ns, now);
 }
 
 enum apple_pmp_zone_action {

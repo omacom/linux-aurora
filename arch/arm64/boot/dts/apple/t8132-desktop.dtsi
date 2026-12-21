@@ -19,6 +19,10 @@
 	};
 };
 
+&i2c0 {
+	status = "okay";
+};
+
 /* The Gigabit Ethernet controller (ADT pci-bridge2/lan-1gb). */
 &port02 {
 	ethernet0: ethernet@0,0 {
@@ -41,6 +45,11 @@
 
 &ps_apcie_sys_gp {
 	apple,always-on;
+	status = "okay";
+};
+
+/* Override the Air policy for the populated desktop bus. */
+&ps_i2c0 {
 	status = "okay";
 };
 

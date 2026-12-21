@@ -21,6 +21,8 @@
  */
 #include "priv.h"
 #include <core/firmware.h>
+#include <core/gpuobj.h>
+#include <core/object.h>
 
 static void *
 nvkm_nvdec_dtor(struct nvkm_engine *engine)
@@ -30,10 +32,66 @@ nvkm_nvdec_dtor(struct nvkm_engine *engine)
 	return nvdec;
 }
 
+static int
+nvkm_nvdec_init(struct nvkm_engine *engine)
+{
+	struct nvkm_nvdec *nvdec = nvkm_nvdec(engine);
+
+	if (nvdec->func->init)
+		return nvdec->func->init(nvdec);
+	return 0;
+}
+
+static int
+nvkm_nvdec_fini(struct nvkm_engine *engine, enum nvkm_suspend_state suspend)
+{
+	struct nvkm_nvdec *nvdec = nvkm_nvdec(engine);
+
+	if (nvdec->func->fini)
+		nvdec->func->fini(nvdec);
+	return 0;
+}
+
+static int
+nvkm_nvdec_oclass_get(struct nvkm_oclass *oclass, int index)
+{
+	struct nvkm_nvdec *nvdec = nvkm_nvdec(oclass->engine);
+	int c = 0;
+
+	while (nvdec->func->sclass[c].oclass) {
+		if (c == index) {
+			oclass->base = nvdec->func->sclass[c];
+			return index;
+		}
+		c++;
+	}
+
+	return c;
+}
+
+/* Same size as FLCN_CTX_ENG_BUFFER_SIZE_HW in open-gpu-kernel-modules. */
+#define NVKM_NVDEC_CTX_SIZE 0x1000
+
+static int
+nvkm_nvdec_cclass_bind(struct nvkm_object *object, struct nvkm_gpuobj *parent,
+		       int align, struct nvkm_gpuobj **pgpuobj)
+{
+	return nvkm_gpuobj_new(object->engine->subdev.device, NVKM_NVDEC_CTX_SIZE,
+			       align, true, parent, pgpuobj);
+}
+
+static const struct nvkm_object_func
+nvkm_nvdec_cclass = {
+	.bind = nvkm_nvdec_cclass_bind,
+};
+
 static const struct nvkm_engine_func
 nvkm_nvdec = {
 	.dtor = nvkm_nvdec_dtor,
-	.sclass = { {} },
+	.init = nvkm_nvdec_init,
+	.fini = nvkm_nvdec_fini,
+	.fifo.sclass = nvkm_nvdec_oclass_get,
+	.cclass = &nvkm_nvdec_cclass,
 };
 
 int

@@ -208,7 +208,108 @@ static void isp_test_dart_dapf_mmio(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, isp_dart_dapf_mmio_windows(bad, ctrl, 1, mmio), -EINVAL);
 }
 
+/* A two-cell address and size, as on the ISP's parent bus. */
+static void isp_test_iommu_addresses(struct kunit *test)
+{
+	__be32 cells = cpu_to_be32(2);
+	__be32 maps[] = {
+		cpu_to_be32(1), cpu_to_be32(0x100), 0, 0, cpu_to_be32(SZ_16K),
+		cpu_to_be32(1), cpu_to_be32(0x100), cpu_to_be32(SZ_16K), 0, cpu_to_be32(SZ_32K),
+	};
+	struct property ns = {
+		.name = "#size-cells", .value = &cells, .length = sizeof(cells),
+	};
+	struct property na = {
+		.name = "#address-cells", .value = &cells, .length = sizeof(cells), .next = &ns,
+	};
+	struct property prop = { .name = "iommu-addresses", .value = maps };
+	struct device_node bus = { .name = "soc", .full_name = "soc", .properties = &na };
+	struct device_node isp = {
+		.name = "isp", .full_name = "isp", .parent = &bus, .phandle = 1,
+	};
+	struct device_node region = {
+		.name = "heap", .full_name = "heap", .properties = &prop,
+	};
+	phys_addr_t base;
+	size_t size;
+
+	of_node_init(&bus);
+	of_node_init(&isp);
+	of_node_init(&region);
+
+	/* Include partial cells and a complete tuple followed by a short one. */
+	for (int len = 0; len <= sizeof(maps); len++) {
+		prop.length = len;
+		if (len == sizeof(maps) / 2 || len == sizeof(maps)) {
+			KUNIT_ASSERT_EQ(test, isp_of_iova(&isp, &region, &base, &size), 0);
+			KUNIT_EXPECT_EQ(test, base, len == sizeof(maps) ?
+					0x10000004000ULL : 0x10000000000ULL);
+			KUNIT_EXPECT_EQ(test, size, len == sizeof(maps) ? SZ_32K : SZ_16K);
+		} else {
+			KUNIT_EXPECT_LT_MSG(test, isp_of_iova(&isp, &region, &base, &size),
+					    0, "length %d", len);
+		}
+	}
+
+	maps[0] = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	isp.phandle = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	prop.length = sizeof(maps) / 2;
+	KUNIT_EXPECT_EQ(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	maps[4] = 0;
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+	maps[1] = cpu_to_be32(U32_MAX);
+	maps[2] = cpu_to_be32(0xffffc000);
+	maps[4] = cpu_to_be32(SZ_16K);
+	KUNIT_EXPECT_LT(test, isp_of_iova(&isp, &region, &base, &size), 0);
+}
+
+static void isp_test_iova_window(struct kunit *test)
+{
+	const u64 start = 0x10000000000ULL;
+	const u64 vm_size = 0xa0000000;
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	struct iommu_domain_geometry *geometry;
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->domain = kunit_kzalloc(test, sizeof(*isp->domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->domain);
+	geometry = &isp->domain->geometry;
+	geometry->force_aperture = true;
+	geometry->aperture_start = start;
+	geometry->aperture_end = start + SZ_4G - 1;
+	isp->fw_iova_mask = U64_MAX;
+	isp->shift = 14;
+	isp->fw.heap_base = start + SZ_1M;
+	isp->fw.heap_top = isp->fw.heap_base + SZ_16K;
+	KUNIT_ASSERT_EQ(test, isp_iova_window(isp, vm_size), 0);
+	KUNIT_EXPECT_EQ(test, isp->iova_size, vm_size - SZ_1M - SZ_16K);
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, 0), 0);
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, SZ_4G + SZ_16K), 0);
+
+	isp->fw.heap_top = start + vm_size - SZ_16K;
+	KUNIT_ASSERT_EQ(test, isp_iova_window(isp, vm_size), 0);
+	KUNIT_EXPECT_EQ(test, isp->iova_size, SZ_16K);
+	isp->fw.heap_top++;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw.heap_top = start + vm_size;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw.heap_top += SZ_16K;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+
+	/* T8140 ignores the high firmware address bits. */
+	geometry->aperture_start = 0;
+	geometry->aperture_end = SZ_32G - 1;
+	isp->fw.heap_top = start + SZ_2M;
+	KUNIT_EXPECT_LT(test, isp_iova_window(isp, vm_size), 0);
+	isp->fw_iova_mask = GENMASK_ULL(35, 0);
+	KUNIT_EXPECT_EQ(test, isp_iova_window(isp, vm_size), 0);
+}
+
 static struct kunit_case isp_dapf_test_cases[] = {
+	KUNIT_CASE(isp_test_iommu_addresses),
+	KUNIT_CASE(isp_test_iova_window),
 	KUNIT_CASE(isp_test_dapf_in_fw_mmio),
 	KUNIT_CASE(isp_test_dapf_mmio_windows),
 	KUNIT_CASE(isp_test_dapf_mmio_merge),
@@ -282,7 +383,13 @@ static void isp_test_sensor_sysfs(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "imx958-uw\n");
 }
 
+static unsigned int isp_test_suspends;
 static unsigned int isp_test_restarts;
+
+static void isp_test_pm_suspend_stream(struct apple_isp *isp)
+{
+	isp_test_suspends++;
+}
 
 static void isp_test_pm_restart(struct apple_isp *isp)
 {
@@ -334,6 +441,82 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 	}
 }
 
+/*
+ * Hibernation and restore transitions coordinate with the ANE peer the same
+ * way as suspend: pm_nb (priority 1) suspends an active stream ahead of the
+ * ANE's notifier, pm_post_nb (priority -1) arms and restarts after the ANE
+ * wakes, and a refusal between the two restarts from pm_nb. Also verify that
+ * apple_isp_pm_restart() clears fw_sleep_stopped when idle resident firmware
+ * was halted across sleep/hibernation with an ANE peer attached.
+ */
+static void isp_test_pm_hibernation(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	static const struct {
+		const char *name;
+		unsigned long prep;
+		unsigned long post;
+		bool refused_between;
+	} runs[] = {
+		{ "hibernation", PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION, false },
+		{ "hibernation refused between", PM_HIBERNATION_PREPARE,
+		  PM_POST_HIBERNATION, true },
+		{ "restore", PM_RESTORE_PREPARE, PM_POST_RESTORE, false },
+		{ "restore refused between", PM_RESTORE_PREPARE,
+		  PM_POST_RESTORE, true },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &hw;
+	isp->ane = kunit_kzalloc(test, sizeof(int), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ane);
+	mutex_init(&isp->video_lock);
+	INIT_WORK(&isp->resume_work, apple_isp_resume_work);
+	apple_isp_firmware_init(isp);
+
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+	kunit_activate_static_stub(test, apple_isp_pm_restart,
+				   isp_test_pm_restart);
+
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp_test_suspends = 0;
+		isp_test_restarts = 0;
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].prep, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].prep, NULL);
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].post, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].post, NULL);
+
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_suspends, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s",
+				       runs[r].name);
+	}
+
+	/*
+	 * Idle resident firmware stopped for hibernation sets fw_sleep_stopped
+	 * without ISP_STATE_SLEEPING; apple_isp_resume() defers to the post
+	 * notifier when an ANE peer is attached, so apple_isp_pm_restart()
+	 * must schedule resume_work to clear fw_sleep_stopped.
+	 */
+	kunit_deactivate_static_stub(test, apple_isp_pm_restart);
+	isp->fw_sleep_stopped = true;
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_HIBERNATION_PREPARE, NULL);
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_HIBERNATION, NULL);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_FALSE(test, isp->fw_sleep_stopped);
+	KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
@@ -352,13 +535,71 @@ static void isp_test_t8140_peer_doorbell(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
 }
 
+/*
+ * T8132's PMP clock and bandwidth scratch registers must match the established
+ * 64-bit MMIO addresses and lie inside the J604/J713 ISP DART DAPF windows
+ * (0x3803c0000..0x3803e4000 and 0x382824000..0x382824004) and their derived
+ * 16 KiB firmware MMIO mappings.
+ */
+static void isp_test_t8132_pmp_scratch(struct kunit *test)
+{
+	const unsigned int num = ARRAY_SIZE(isp_test_dapf_j713);
+	struct isp_mmio_window mmio[ARRAY_SIZE(isp_test_dapf_j713)];
+	unsigned int used = isp_dapf_mmio_windows(isp_test_dapf_j713, num, mmio);
+	bool clk_dapf = false, bw_dapf = false;
+	bool clk_mmio = false, bw_mmio = false;
+
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_scratch, 0x3803d0ce0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_size, 8U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_scratch, 0x382824000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_size, 8U);
+
+	for (unsigned int i = 0; i < num; i++) {
+		const struct isp_dapf_window *w = &isp_test_dapf_j713[i];
+
+		if (apple_isp_hw_t8132.clock_scratch >= w->start &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size - 1 <= w->end)
+			clk_dapf = true;
+		/*
+		 * The ADT DAPF bandwidth window (0x382824000..0x382824004)
+		 * records the inclusive start address of both 32-bit halves
+		 * of the 8-byte register.
+		 */
+		if (apple_isp_hw_t8132.bandwidth_scratch >= w->start &&
+		    apple_isp_hw_t8132.bandwidth_scratch + 4 <= w->end)
+			bw_dapf = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_dapf);
+	KUNIT_EXPECT_TRUE(test, bw_dapf);
+
+	for (unsigned int i = 0; i < used; i++) {
+		if (apple_isp_hw_t8132.clock_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size <= mmio[i].base + mmio[i].size)
+			clk_mmio = true;
+		if (apple_isp_hw_t8132.bandwidth_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.bandwidth_scratch +
+		    apple_isp_hw_t8132.bandwidth_size <= mmio[i].base + mmio[i].size)
+			bw_mmio = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_mmio);
+	KUNIT_EXPECT_TRUE(test, bw_mmio);
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
+	KUNIT_CASE(isp_test_pm_hibernation),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
+	KUNIT_CASE(isp_test_t8132_pmp_scratch),
 	{}
 };
 
@@ -368,3 +609,5 @@ static struct kunit_suite isp_hw_test_suite = {
 };
 
 kunit_test_suite(isp_hw_test_suite);
+
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

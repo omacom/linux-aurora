@@ -42,6 +42,7 @@ properties:
               - apple,t6030-display-crossbar
               - apple,t6031-display-crossbar
               - apple,t8122-display-crossbar
+              - apple,t8140-display-crossbar
           - const: apple,t6020-display-crossbar
 
   reg:

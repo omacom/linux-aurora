@@ -4316,11 +4316,6 @@
 		2 0x4180 0x3>;
 };
 
-&pmp0 {
-	/* The PMP firmware's SRAM kept over a sleep: offset, size */
-	apple,sram-keep = <0x58000 0x9b000>;
-};
-
 &pmp0_report {
 	/* The PMP's memory-cache channel and PPM-TO-SMC at boot: entry, value */
 	apple,ptd-boot = /bits/ 64 <

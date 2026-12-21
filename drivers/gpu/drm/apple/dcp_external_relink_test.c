@@ -221,6 +221,7 @@ static void relink_test_exit(void *data)
 	complete_all(&t->modeset_release);
 	wait_for_completion_timeout(&t->userspace_done, 10 * HZ);
 	disable_delayed_work_sync(&t->dcp.announce_wq);
+	disable_delayed_work_sync(&t->dcp.hotplug_retrain_retry_wq);
 	disable_work_sync(&t->con.hotplug_wq);
 	apple_connector_backlight_early_unregister(&t->con);
 	drm_atomic_helper_shutdown(&t->drm);
@@ -296,10 +297,12 @@ static void relink_test_settle(struct kunit *test, struct relink_test *t)
 {
 	int i;
 
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < 16; i++) {
+		bool hotplug_ran;
+
 		flush_delayed_work(&t->dcp.announce_wq);
-		flush_work(&t->con.hotplug_wq);
-		if (!work_pending(&t->con.hotplug_wq) &&
+		hotplug_ran = flush_work(&t->con.hotplug_wq);
+		if (!hotplug_ran && !work_busy(&t->con.hotplug_wq) &&
 		    (t->dcp.announce.holding || !delayed_work_pending(&t->dcp.announce_wq)))
 			return;
 	}
@@ -406,8 +409,11 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	dcp_modes_init(dcp);
 	spin_lock_init(&dcp->metadata.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->mode_state.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
+	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, relink_test_noop);
 	INIT_WORK(&dcp->vblank_wq, relink_test_noop);
 	apple_connector_backlight_init(&t->con);
 	INIT_WORK(&t->con.hotplug_wq, dcp_hotplug);
@@ -601,8 +607,44 @@ static void relink_other_profile_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->probes), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->modesets), 2);
-	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_GOOD);
 	KUNIT_EXPECT_TRUE(test, relink_test_connected(t));
+}
+
+/* An HDMI link lost with its CRTC still assigned clears BAD once replayed. */
+static void relink_active_hdmi_test(struct kunit *test)
+{
+	struct relink_test *t = relink_test_init(test);
+
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	t->dcp.fixed_connector = &t->con;
+	dcp_mode_invalidate(&t->dcp.mode_state);
+	relink_test_hotplug(t);
+
+	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, t->dcp.hotplug_retrains, 1U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t->modesets), 2);
+	KUNIT_EXPECT_TRUE(test, relink_test_link_up(t));
+}
+
+/* If the replay commit fails to bring the link up, link_status stays BAD. */
+static void relink_active_hdmi_fail_test(struct kunit *test)
+{
+	struct relink_test *t = relink_test_init(test);
+
+	t->dcp.hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	t->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	t->dcp.fixed_connector = &t->con;
+	t->trains = false;
+	dcp_mode_invalidate(&t->dcp.mode_state);
+	relink_test_hotplug(t);
+	relink_test_settle(test, t);
+
+	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_BAD);
+	KUNIT_EXPECT_TRUE(test, t->dcp.hotplug_retrain_stopped);
+	KUNIT_EXPECT_GT(test, atomic_read(&t->modesets), 1);
+	KUNIT_EXPECT_FALSE(test, relink_test_link_up(t));
 }
 
 /* A route that bounces again during the probe leaves it to the new cable. */
@@ -932,6 +974,8 @@ static struct kunit_case relink_cases[] = {
 	KUNIT_CASE(relink_next_cable_test),
 	KUNIT_CASE(relink_inactive_crtc_test),
 	KUNIT_CASE(relink_other_profile_test),
+	KUNIT_CASE(relink_active_hdmi_test),
+	KUNIT_CASE(relink_active_hdmi_fail_test),
 	KUNIT_CASE(relink_newer_cable_test),
 	KUNIT_CASE(relink_no_state_test),
 	KUNIT_CASE(relink_userspace_off_test),

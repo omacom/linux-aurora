@@ -207,8 +207,22 @@ def main():
         t3 = tree_with(work, DISPLAY, text_new)
         f3, w3, _, _, _ = chk.check(t3, sweep)
         assert not f3 and any('not in the sweep' in w for w in w3), 'an unswept constant must warn'
-        # Unchanged values with valid inline comments or C11 octal spelling must pass cleanly.
         m5_rel = 'drivers/gpu/drm/asahi/g17/fw/m5/initdata.rs'
+        # A different swept build can have the same raw table. Its smaller
+        # policy cannot stand in for this driver's shared extent.
+        name = 'ABI_ALLOCATION_SIZES_26B123_G17P'
+        chips = sweep['gpu_abi']['26B123']
+        slots = json.loads((ROOT / 'drivers/gpu/drm/asahi/gpu-fw-facts.json').read_text())['allocation_index']
+        policy = slots.index('POLICY')
+        common = chips['G18G']['sizes'][policy]
+        for size in (chips['G17P']['sizes'][policy], common - 8, common + 8):
+            sizes = chips['G17P']['sizes'].copy()
+            sizes[policy] = size
+            body = ', '.join(map(hex, sizes))
+            edited = tree_with(work, m5_rel, f'const {name}: [usize; {len(sizes)}] = [{body}];')
+            failures, *_ = chk.check(edited, sweep)
+            assert any(name in f for f in failures), f'{name} accepted POLICY {size:#x}'
+        # Unchanged values with valid inline comments or C11 octal spelling must pass cleanly.
         m5_old = 'COMMON26B123_INITDATA_VERSION_WORD: u64 = 0x0c8b_6339_83a0_04c0;'
         m5_text = (ROOT / m5_rel).read_text()
         assert m5_old in m5_text

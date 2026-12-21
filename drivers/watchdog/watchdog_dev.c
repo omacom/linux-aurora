@@ -1039,6 +1039,7 @@ static int watchdog_cdev_register(struct watchdog_device *wdd)
 	}
 
 	device_initialize(&wd_data->dev);
+	device_enable_async_suspend(&wd_data->dev);
 	wd_data->dev.devt = MKDEV(MAJOR(watchdog_devt), wdd->id);
 	wd_data->dev.class = &watchdog_class;
 	wd_data->dev.parent = wdd->parent;

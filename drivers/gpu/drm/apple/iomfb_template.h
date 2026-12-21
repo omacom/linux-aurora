@@ -81,6 +81,17 @@ struct DCP_FW_NAME(dcp_swap) {
 	__le64 bl_limit;
 	__le64 edr_scale;
 	u8 unk_386[0xb];
+#elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	/*
+	 * Firmware 13.5 uses the same IEEE-754 binary64 nits / EDR fields as
+	 * desktop 26.x, packed right after the 5-byte flag array at +0x2e7.
+	 */
+	u8 unk_2e2[3];
+	u8 bl_flags[5];
+	__le64 bl_nits;
+	__le64 bl_limit;
+	__le64 edr_scale;
+	u8 unk_304[0x1c];
 #else
 #if DCP_FW_VER < DCP_FW_VERSION(13, 2, 0)
 	u16 unk_2e2;
@@ -100,6 +111,10 @@ struct DCP_FW_NAME(dcp_swap) {
 	u8 unk_391[0x55];
 	__le64 edr_headroom;
 	u8 unk_3ee[0xe2];
+#elif DCP_FW_VER == DCP_FW_VERSION(13, 3, 0)
+	u8 unk_320[0x43];
+	__le64 edr_headroom;
+	u8 unk_36b[0xf5];
 #elif DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0)
 	u8 unk_320[0x13f];
 #endif
@@ -390,7 +405,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       );
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit);
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp);
-void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp);
+bool DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_start)(struct apple_dcp *dcp);
 void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp);

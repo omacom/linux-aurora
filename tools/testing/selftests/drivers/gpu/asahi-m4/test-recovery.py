@@ -191,6 +191,197 @@ harness = r'''
 }
 '''.replace('__ROOT__', str(production))
 
+
+def item(text, start):
+    pos = text.index(start)
+    end = text.index('{', pos) + 1
+    depth = 1
+    while depth:
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
+    return text[pos:end]
+
+
+# Feed the actual recovery loop a scripted phase register and the actual bank
+# iterator. No selector access, real waits or firmware control writes.
+recovery = (production / 'recovery.rs').read_text()
+regs = (production / 'regs.rs').read_text()
+harness += r'''
+#[derive(Default)]
+struct Shared {recovering:std::sync::atomic::AtomicBool}
+mod hw { pub mod sizes { pub const STAGES:usize=4; pub const RENDER_PAIRS:usize=1; pub fn render_stage(_:usize,s:usize)->usize{s} } }
+mod channel { pub const RECOVERY_FWLOG_CAP:u32=0; }
+mod boot { pub fn eproto()->i32 {71} }
+mod regs {
+    __BANKS__
+    #[derive(Default,Copy,Clone)]
+    __STATE__
+    #[derive(Default,Copy,Clone)]
+    __SCAN__
+    __ITER__
+    pub fn scan(a:u64,b:u64,extra:Option<u64>)->FaultScan {
+        let mut s=FaultScan::default();
+        s.bank_count=2;
+        s.banks[0].status=a;
+        s.banks[1].status=b;
+        s.selected=extra.map(|status| EngineState{status,..Default::default()});
+        s
+    }
+}
+#[cfg(test)]
+mod protocol {
+    use super::{logic,regs};
+    use logic::RecoveryAction;
+    use std::{cell::Cell,collections::VecDeque,sync::Arc};
+    type Error=i32;
+    type Result<T=()>=std::result::Result<T,Error>;
+    const EIO:i32=5;
+    const ETIMEDOUT:i32=110;
+    const GFP_NOWAIT:usize=0;
+    macro_rules! dev_err { ($dev:expr,$($arg:tt)*)=>{{let _=format_args!($($arg)*);}}; }
+    macro_rules! dev_warn { ($($arg:tt)*)=>{()}; }
+    thread_local! {static NOW:Cell<u64>=const{Cell::new(0)};}
+    fn now_ns()->u64 {NOW.with(Cell::get)}
+    fn poll_sleep(){NOW.with(|c|c.set(c.get()+1_000_000));}
+    fn barrier(){}
+    struct Job(u8);
+    type Completions=Vec<(u8,Result)>;
+    fn push_completion(done:&mut Completions,j:&Arc<Job>,r:Result){done.push((j.0,r));}
+    struct Flight {job:Arc<Job>,group:Vec<Arc<Job>>}
+    #[derive(Default)]
+    struct Retained(Vec<Arc<Job>>);
+    impl Retained {
+        fn iter(&self)->std::slice::Iter<'_,Arc<Job>>{self.0.iter()}
+        fn push(&mut self,j:Arc<Job>,_:usize)->Result {self.0.push(j);Ok(())}
+    }
+    #[derive(Default)]
+    struct Engine {
+        shared:Option<Arc<super::Shared>>,frozen:bool,flights:Vec<Flight>,
+        ta_target:[u32;1],fs_target:[u32;1],
+        pending:Vec<Arc<Job>>,retained:Retained,coalesce_deadline_ns:u64,
+    }
+    #[derive(Default)]
+    struct Recovery {
+        running:bool,errors_seen:u32,statistics_seen:u32,recoveries:u32,
+        failed:Option<Error>,window_count:u32,window_ns:u64,fwlog_remaining:u32,
+    }
+    #[derive(Clone,Copy)]
+    struct Event {generation:u64,slot:u32}
+    impl Event {fn generation(&self)->u64{self.generation}}
+    #[derive(Default)]
+    struct Events {
+        errors:u32,last_error:Option<Event>,recovery_started_ns:Option<u64>,
+        recovery_statistics:u32,grow:Vec<u8>,
+    }
+    #[derive(Default)]
+    struct Mock {
+        phase:usize,scan:Option<regs::FaultScan>,released:bool,
+    }
+    impl Mock {
+        fn firmware_data(&self)->&Self{self}
+        fn invalidate(&self){}
+        fn invalidate_scrub(&self){}
+        fn restart_compute_uma(&self){}
+        fn release_clpc_now(&mut self){self.released=true;}
+        fn fault_scan(&self)->Result<Option<regs::FaultScan>>{Ok(self.scan)}
+    }
+    #[derive(Default)]
+    struct Firmware {
+        engine:Engine,recovery:Recovery,events:Events,init:Mock,pools:Mock,
+        slots:Mock,power:Mock,session:Mock,reads:VecDeque<(u32,u64)>,
+        generation:u64,writes:Vec<u32>,marks:Vec<(u64,u32,Option<u32>)>,
+    }
+    impl Firmware {
+        fn scripted(phases:&[(u32,u64)])->Self {
+            NOW.with(|c|c.set(0));
+            let mut fw=Self::default();
+            fw.events.errors=1;
+            fw.events.last_error=Some(Event{generation:6,slot:15});
+            fw.reads.extend(phases);
+            fw.engine.flights.push(Flight{job:Arc::new(Job(1)),group:vec![Arc::new(Job(2))]});
+            fw
+        }
+        fn transport_error(&self)->Option<Error>{None}
+        fn firmware_r32(&mut self,_:usize)->Result<u32>{
+            let (p,g)=self.reads.pop_front().unwrap_or((2,0));
+            self.generation=g; Ok(p)
+        }
+        fn firmware_w32(&mut self,_:usize,p:u32)->Result {self.writes.push(p);Ok(())}
+        fn firmware_generation(&self)->Result<u64>{Ok(self.generation)}
+        fn drain_auxiliary_rings(&self)->Result{Ok(())}
+        fn drain_rings(&self)->Result{Ok(())}
+        fn recovery_snapshot(&self)->Result<[u32;4]>{Ok([0;4])}
+        fn log_recovery_faults(&self,_:Option<&regs::FaultScan>,_:u32){}
+        fn mark_recovery(&mut self,_:[u32;4],event:u32,hint:Option<u32>)->Result<bool>{
+            assert!(self.writes.is_empty());
+            self.marks.push((now_ns(),event,hint)); Ok(false)
+        }
+        fn renew_deadlines(&self){}
+        fn floor_power(&self,_:Error){}
+        fn fail_all_vms(&self,_:Error){}
+        fn job_partly_published(&self,_:&Arc<Job>)->bool{false}
+        fn check(&mut self,done:&mut Completions)->Result {
+            __CHECK__
+            Ok(())
+        }
+        __METHODS__
+    }
+    #[test]
+    fn conflicting_latched_banks_cannot_choose_a_guilty_vm_by_scan_order() {
+        let a=(3<<17)|1;
+        let b=(9<<17)|1;
+        for (x,y,z,expected) in [
+            (0,0,None,None),(a,0,None,Some(3)),(0,b,None,Some(9)),
+            (a,b,None,None),(b,a,None,None),(1,a,None,None),(a,1,None,None),
+            (a,b-1,None,Some(3)),(a,a,Some(a),Some(3)),
+            (a,0,Some(b),None),(0,0,Some(b),Some(9)),
+        ] {
+            let mut fw=Firmware::scripted(&[(1,7),(2,7),(3,7)]);
+            fw.session.scan=Some(regs::scan(x,y,z));
+            fw.check(&mut vec![]).unwrap();
+            assert_eq!(fw.marks,[(0,15,expected)],"banks {x} {y} {z:?}");
+            assert_eq!(fw.writes,[2,0]);
+        }
+    }
+    #[test]
+    fn phase_and_generation_errors_retain_every_member_before_returning() {
+        for (phases,writes,error) in [
+            (vec![(3,7)],vec![],71),(vec![(1,8)],vec![],71),
+            (vec![(1,7),(3,8)],vec![2],71),(vec![(1,7),(0,7)],vec![2],71),
+            (vec![(1,7),(1,7)],vec![2],71),(vec![(1,7)],vec![2],ETIMEDOUT),
+        ] {
+            let mut fw=Firmware::scripted(&phases);
+            let mut done=vec![];
+            assert_eq!(fw.check(&mut done),Err(error));
+            assert_eq!(fw.writes,writes);
+            assert_eq!(done,[(1,Err(error)),(2,Err(error))]);
+            assert!(fw.engine.frozen && fw.power.released);
+            assert_eq!(fw.engine.retained.iter().map(|j|j.0).collect::<Vec<_>>(),[1,2]);
+            assert_eq!(fw.recovery.recoveries,0);
+            if error==ETIMEDOUT {assert_eq!(now_ns(),1_001_000_000);}
+        }
+    }
+    #[test]
+    fn missing_event_waits_through_50_ms_then_uses_stage_evidence() {
+        let mut fw=Firmware::scripted(&[(1,7);52]);
+        fw.events.errors=0;
+        fw.events.last_error=None;
+        fw.reads.push_back((3,7));
+        fw.check(&mut vec![]).unwrap();
+        assert_eq!(fw.marks,[(51_000_000,u32::MAX,None)]);
+        assert_eq!(fw.writes,[2,0]);
+    }
+}
+'''
+harness = (harness.replace('__BANKS__', next(line for line in regs.splitlines()
+                                            if line.startswith('const MAX_FAULT_BANKS:')))
+           .replace('__STATE__', item(regs, 'pub(crate) struct EngineState {'))
+           .replace('__SCAN__', item(regs, 'pub(crate) struct FaultScan {'))
+           .replace('__ITER__', item(regs, 'impl FaultScan {'))
+           .replace('__CHECK__', item(recovery, 'if let Err(error) = self.recover()'))
+           .replace('__METHODS__', '\n'.join(item(recovery, sig) for sig in (
+               'fn recover(', 'fn fail_stop(', 'fn fail_flights(', 'fn retain('))))
+
 source = output / 'recovery-host.rs'
 source.write_text(harness)
 log = ''
@@ -213,6 +404,6 @@ tests = int(re.search(r'test result: ok\. (\d+) passed;', log)[1])
     'known_limit': 'A genuine aborted compute owner remains quarantined until reboot; an aborted render pass slot returns only after a later render fully retires; two-owner class capacity is bounded.',
     'source': {
         name: hashlib.sha256((production / name).read_bytes()).hexdigest()
-        for name in ['recovery/logic.rs', 'pools/lifetime.rs', 'poll.rs', 'recovery.rs']
+        for name in ['recovery/logic.rs', 'pools/lifetime.rs', 'poll.rs', 'recovery.rs', 'regs.rs']
     },
 }, indent=2) + '\n')

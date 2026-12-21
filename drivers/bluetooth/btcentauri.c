@@ -1698,7 +1698,10 @@ static struct pci_driver cen_driver = {
 	.id_table = cen_ids,
 	.probe = cen_probe,
 	.remove = cen_remove,
-	.driver.pm = pm_sleep_ptr(&cen_pm_ops),
+	.driver = {
+		.pm = pm_sleep_ptr(&cen_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+	},
 };
 module_pci_driver(cen_driver);
 MODULE_LICENSE("GPL");

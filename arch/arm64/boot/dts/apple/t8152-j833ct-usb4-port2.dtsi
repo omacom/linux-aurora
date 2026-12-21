@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* J833ct has a fourth USB4 connector on ATC2. */
+
+&atc2_phy {
+	reg = <0x3 0x83000000 0x0 0x84000>,
+	      <0x3 0x82414000 0x0 0x4000>,
+	      <0x3 0x82418000 0x0 0x4000>,
+	      <0x3 0x82448000 0x0 0x4000>;
+	reg-names = "core", "pipehandler", "usb2phy", "usb2evt";
+	orientation-switch;
+	mode-switch;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			atc2_phy_typec: endpoint {
+				remote-endpoint = <&typec2_ss>;
+			};
+		};
+	};
+};
+
+/ {
+	aliases {
+		usb4-2-acio = &usb4_2;
+		usb4-2-pcie-adapter = &usb4_2;
+		usb4-2-nhi = &usb4_2_nhi;
+		usb4-2-pcie = &usb4_2_pcie;
+	};
+
+	soc {
+		cio_psd61: power-controller@303a13d00 {
+			compatible = "apple,t8152-psd";
+			reg = <0x3 0x3a13d00 0x0 0x100>;
+			#power-domain-cells = <0>;
+		};
+
+		cio_psd65: power-controller@303a14100 {
+			compatible = "apple,t8152-psd";
+			reg = <0x3 0x3a14100 0x0 0x100>;
+			#power-domain-cells = <0>;
+		};
+
+		cio_psd69: power-controller@303a14500 {
+			compatible = "apple,t8152-psd";
+			reg = <0x3 0x3a14500 0x0 0x100>;
+			#power-domain-cells = <0>;
+		};
+
+		cio_psd88: power-controller@303a15800 {
+			compatible = "apple,t8152-psd";
+			reg = <0x3 0x3a15800 0x0 0x100>;
+			#power-domain-cells = <0>;
+		};
+
+		cio2_mbox: mailbox@381178080 {
+			compatible = "apple,t8152-cio-mailbox",
+				     "apple,t8152-smc-mailbox";
+			reg = <0x3 0x81178080 0x0 0x80>;
+			interrupts = <AIC_IRQ 1802 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 1801 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		usb4_2: acio@381ac0000 {
+			compatible = "apple,t8152-usb4-acio";
+			reg = <0x3 0x81ac0000 0x0 0xc000>,
+			      <0x3 0x81080000 0x0 0x26000>,
+			      <0x3 0x81e44000 0x0 0x4000>,
+			      <0x3 0x81c80000 0x0 0x4000>;
+			reg-names = "rc", "sram", "pcie-adapter", "router-ap-fw";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			/* The router window and the shared Gen3 TLB invalidation aperture. */
+			ranges = <0x0 0x3 0x81000000 0x1000000>,
+				 <0x1000000 0x2 0x0 0x1000>;
+			nonposted-mmio;
+			mboxes = <&cio2_mbox>;
+			resets = <&cio_reset 2>;
+			power-domains = <&cio_psd61>, <&cio_psd65>, <&cio_psd69>, <&cio_psd88>;
+			pinctrl-names = "lstx";
+			pinctrl-0 = <&usb4_2_lstx_pins>;
+			lstx-gpios = <&pinctrl_aop 23 GPIO_ACTIVE_HIGH>;
+			thunderbolt-switch;
+			apple,pcie-tunnel = <&usb4_2_tunnel>;
+
+			usb4_2_dart: iommu@a80000 {
+				compatible = "apple,t8152-acio-dart";
+				reg = <0xa80000 0xc000>,
+				      <0x1000200 0x10>;
+				reg-names = "dart", "tlbi";
+				#iommu-cells = <1>;
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1798 IRQ_TYPE_LEVEL_HIGH>;
+				power-domains = <&cio_psd61>;
+				apple,dma-range = <0x100 0x0 0x10 0x0>;
+			};
+
+			usb4_2_nhi: nhi@f00000 {
+				compatible = "apple,t8152-usb4-nhi";
+				reg = <0xf00000 0x100000>;
+				reg-names = "nhi";
+				interrupt-parent = <&aic>;
+				interrupts = <AIC_IRQ 1771 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1772 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1773 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1774 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1775 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1776 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1777 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1778 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1779 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1780 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1781 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1782 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1783 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1784 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1785 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1786 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1787 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1788 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1789 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1790 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1791 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1792 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1793 IRQ_TYPE_LEVEL_HIGH>,
+					     <AIC_IRQ 1794 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "txring0", "txring1", "txring2",
+						  "txring3", "txring4", "txring5",
+						  "txring6", "txring7", "txring8",
+						  "txring9", "txring10", "txring11",
+						  "rxring0", "rxring1", "rxring2",
+						  "rxring3", "rxring4", "rxring5",
+						  "rxring6", "rxring7", "rxring8",
+						  "rxring9", "rxring10", "rxring11";
+				iommus = <&usb4_2_dart 0>, <&usb4_2_dart 1>, <&usb4_2_dart 2>,
+					 <&usb4_2_dart 3>, <&usb4_2_dart 4>, <&usb4_2_dart 5>,
+					 <&usb4_2_dart 6>, <&usb4_2_dart 7>, <&usb4_2_dart 8>,
+					 <&usb4_2_dart 9>, <&usb4_2_dart 10>, <&usb4_2_dart 11>,
+					 <&usb4_2_dart 16>, <&usb4_2_dart 17>, <&usb4_2_dart 18>,
+					 <&usb4_2_dart 19>, <&usb4_2_dart 20>, <&usb4_2_dart 21>,
+					 <&usb4_2_dart 22>, <&usb4_2_dart 23>, <&usb4_2_dart 24>,
+					 <&usb4_2_dart 25>, <&usb4_2_dart 26>, <&usb4_2_dart 27>;
+				/* Filled by the bootloader. */
+				apple,thunderbolt-drom = [00];
+			};
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@1 {
+					reg = <1>;
+					usb4_2_sw: endpoint {
+						remote-endpoint = <&typec2_usb4>;
+					};
+				};
+			};
+		};
+	};
+
+	usb4_2_tunnel: usb4-pcie-tunnel-2 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		usb4_2_pcie_dart: iommu@384000000 {
+			compatible = "apple,t8152-pciec-dart";
+			reg = <0x3 0x84000000 0x0 0xc000>,
+			      <0x2 0x200 0x0 0x10>;
+			reg-names = "dart", "tlbi";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1752 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&cio_psd88>;
+			apple,dma-range = <0x100 0x80000000 0x0 0x7ff00000>;
+		};
+
+		usb4_2_pcie: pcie@1c70000000 {
+			compatible = "apple,t8152-pciec";
+			device_type = "pci";
+			reg = <0x1c 0x70000000 0x0 0x10000000>,
+			      <0x3 0x84034000 0x0 0x4000>,
+			      <0x3 0x84020000 0x0 0x8000>,
+			      <0x3 0x84038000 0x0 0x4000>,
+			      <0x3 0x84060000 0x0 0x4000>,
+			      <0x3 0x8402c000 0x0 0x4000>,
+			      <0x3 0x84028000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1751 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&cio_psd88>;
+			apple,pciec-kernel-init;
+			msi-controller;
+			msi-parent = <&usb4_2_pcie>;
+			msi-ranges = <&aic AIC_IRQ 2039 IRQ_TYPE_EDGE_RISING 32>;
+			apple,msi-vector-base = <160>;
+			iommu-map = <0 &usb4_2_pcie_dart 0 0x40>;
+			iommu-map-mask = <0x3f>;
+			linux,pci-domain = <3>;
+			bus-range = <0 0x7f>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x10 0x0 0x10 0x0 0x2 0x0>,
+				 <0x2000000 0x0 0x100000 0x12 0x100000 0x0 0x3ff00000>,
+				 <0x42000000 0x0 0x40000000 0x12 0x40000000 0x0 0x40000000>;
+
+			usb4_2_pcie_port: pci@0,0 {
+				device_type = "pci";
+				reg = <0x0 0x0 0x0 0x0 0x0>;
+				external-facing;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &usb4_2_pcie_port 0 0 0 0>,
+						<0 0 0 2 &usb4_2_pcie_port 0 0 0 1>,
+						<0 0 0 3 &usb4_2_pcie_port 0 0 0 2>,
+						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
+			};
+		};
+
+		apciec2_piodma: dma@384068000 {
+			compatible = "apple,t8152-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x84068000 0x0 0x4000>,
+			      <0x3 0x8406c000 0x0 0x4000>,
+			      <0x3 0x84070000 0x0 0x4000>,
+			      <0x3 0x8403c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1753 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_2_pcie_dart 254>;
+		};
+	};
+};
+
+&pinctrl_aop {
+	usb4_2_lstx_pins: usb4-2-lstx-pins {
+		pinmux = <0x10017>;
+	};
+};
+
+&typec2 {
+	ports {
+		port@4 {
+			reg = <4>;
+
+			typec2_usb4: endpoint {
+				remote-endpoint = <&usb4_2_sw>;
+			};
+		};
+	};
+};

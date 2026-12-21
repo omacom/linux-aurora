@@ -512,18 +512,19 @@ def check_backends():
         "gpu.rs": "false",
         "g16/mod.rs": "true",
         "g17/mod.rs": "true",
+        "g18/drm.rs": "true",
     }, overrides
     file_rs = (ASAHI / "file.rs").read_text()
     assert "Self::vm_bind_g17(data, file, reg_data.gpu.sparse_tiles())" in file_rs
     assert "Self::check_map_flags(op.flags, sparse_tiles)?;" in file_rs
-    # Only the two backends that accept the flag report the bit, and both report it
-    # unconditionally (g16/g17-sparse-tiles-tests.py check every variant).
+    # Only the backends that accept the flag report the bit, and each reports it
+    # unconditionally (g16/g17/g18-sparse-tiles-tests.py check each backend).
     reporters = set()
     for path in sorted(ASAHI.rglob("*.rs")):
         code = re.sub(r"//.*", "", path.read_text())
         if re.search(r"\|\s*crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES", code):
             reporters.add(str(path.relative_to(ASAHI)))
-    assert reporters == {"g16/params.rs", "g17/mod.rs"}, reporters
+    assert reporters == {"g16/params.rs", "g17/mod.rs", "g18/drm.rs"}, reporters
     # Every tile is cleaned before it is stored, and so before any leaf can name it.
     tile_fn = item("mmu.rs", "fn sparse_tile(&mut self, prot: Prot)")
     order = [tile_fn.index(x) for x in

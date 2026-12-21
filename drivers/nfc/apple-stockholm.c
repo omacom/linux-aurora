@@ -1368,6 +1368,7 @@ static int stockholm_probe(struct spmi_device *sdev)
 	if (ret)
 		return ret;
 
+	device_enable_async_suspend(dev);
 	return stockholm_se_debugfs_init(st);
 }
 

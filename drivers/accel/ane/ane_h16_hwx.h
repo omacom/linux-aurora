@@ -6,9 +6,19 @@
 #include <linux/types.h>
 #include <crypto/sha2.h>
 
-#define ANE_H16_SURFACES 4
-#define ANE_H16_SECTIONS 8
-#define ANE_H16_REGIONS 7
+/*
+ * Surfaces of one program. ANE_H16_SURFACES_MAX sizes the parser and program
+ * storage; each target qualifies its own limit at or below it
+ * (ane_h16_hwx_limits()). ANE_H16_LEGACY_SURFACES and ANE_H16_LEGACY_OUTPUTS
+ * are the limits of H15 and H16 and of the ane_t6021 runtime client.
+ */
+#define ANE_H16_SURFACES_MAX 16
+#define ANE_H16_LEGACY_SURFACES 4
+#define ANE_H16_LEGACY_OUTPUTS 1
+/* Mach-O sections: __text and __const, __kern_0, __bss, then one per surface. */
+#define ANE_H16_SECTIONS (4 + ANE_H16_SURFACES_MAX)
+/* Segments that map memory: __TEXT, __KERN_0, __DATA, then one per surface. */
+#define ANE_H16_REGIONS (3 + ANE_H16_SURFACES_MAX)
 #define ANE_H16_HWX_MAX (SZ_256M + SZ_1M)
 /* Mach-O CPU subtypes of the targets that share this container form. */
 #define ANE_HWX_SUBTYPE_H14 5
@@ -66,13 +76,19 @@ struct ane_h16_hwx {
 	 * resource binds the __TEXT/__const slot.
 	 */
 	bool slot_table;
-	struct ane_h16_hwx_surface surfaces[ANE_H16_SURFACES];
+	struct ane_h16_hwx_surface surfaces[ANE_H16_SURFACES_MAX];
 	u32 surface_count;
 	u32 tasks;
 	u32 program_offset;
 	struct ane_h16_hwx_region regions[ANE_H16_REGIONS];
 	u32 region_count;
 };
+
+/*
+ * Surfaces and outputs that programs for @subtype may have; the legacy limits
+ * for a subtype that is not a known target.
+ */
+void ane_h16_hwx_limits(u32 subtype, u32 *surfaces, u32 *outputs);
 
 /* Input must be one immutable kernel-owned snapshot of the original file. */
 int ane_h16_hwx_validate(const void *bytes, size_t size, struct ane_h16_hwx *info);

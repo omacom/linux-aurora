@@ -55,7 +55,7 @@ DRV = (ROOT / 'drivers/gpu/drm/apple/apple_drv.c').read_text()
 HEADER = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-core.h').read_text()
 NAMES = ['dcp_fabric_available', 'dcp_fabric_score', 'dcp_fabric_fits',
          'dcp_fabric_port_route', 'dcp_fabric_port_tunneled', 'dcp_fabric_lowest',
-         'dcp_fabric_second_yields', 'dcp_fabric_plan_pipeline',
+         'dcp_fabric_second_yields', 'dcp_fabric_first_yields', 'dcp_fabric_plan_pipeline',
          'dcp_fabric_plan', 'dcp_fabric_tunnel_keeps_direct', 'dcp_fabric_tunnel_candidate',
          'dcp_fabric_port_crtc_mask', 'dcp_fabric_routed_crtc_mask']
 MUTATIONS = {

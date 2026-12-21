@@ -167,6 +167,17 @@ static bool pm_dark_wake(void)
 	return dark_wake;
 }
 
+enum apple_sleep_radio_wake {
+	APPLE_SLEEP_RADIO_WAKE_WIFI,
+	APPLE_SLEEP_RADIO_WAKE_BT,
+};
+
+static void apple_sleep_radio_wake_set(enum apple_sleep_radio_wake radio, bool armed)
+{
+	(void)radio;
+	(void)armed;
+}
+
 static int brcmf_pcie_reprobe(struct device *dev)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
@@ -326,6 +337,15 @@ static int suspend_endpoint(void)
 	return ret;
 }
 
+/* A successful hot resume clears the IRQ fence before PM completion. */
+static void resume_endpoint(void)
+{
+	struct brcmf_bus *bus = endpoint.data;
+
+	assert(bus->bus_priv.pcie->devinfo->d3_suspended);
+	bus->bus_priv.pcie->devinfo->d3_suspended = false;
+}
+
 static void host_complete(void)
 {
 	/* Match apple_radio_finish: end ownership before invoking endpoint hooks. */
@@ -434,6 +454,7 @@ int main(void)
 	/* Completed setup admits D3; completion releases the block exactly once. */
 	fresh(true);
 	assert(!suspend_endpoint());
+	resume_endpoint();
 	host_complete();
 	host_complete();
 	assert(allows == 1 && !schedules);
@@ -442,10 +463,21 @@ int main(void)
 	/* A firmware death during the sleep gets its dropped reset back once. */
 	fresh(true);
 	assert(!suspend_endpoint());
+	resume_endpoint();
 	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
 	host_complete();
 	host_complete();
 	assert(allows == 1 && schedules == 1);
+	remove_thread(NULL);
+
+	/* Neither the owner nor the notifier can replay a reset after loss. */
+	fresh(true);
+	assert(!suspend_endpoint());
+	((struct brcmf_bus *)endpoint.data)->bus_priv.pcie->devinfo->reset_wanted = true;
+	host_complete();
+	assert(!brcmf_pcie_pm_post_suspend_cb(&endpoint, NULL));
+	assert(!allows && !schedules && !reprobes);
+	assert(((struct brcmf_bus *)endpoint.data)->removing);
 	remove_thread(NULL);
 
 	/* Other hosts cancel reset work without registering a radio-sleep finish callback. */
@@ -477,6 +509,7 @@ int main(void)
 	fresh(true);
 	owned = false;
 	assert(!suspend_endpoint() && cancels == 1 && !allows);
+	resume_endpoint();
 	dark_wake = true;
 	device_lock(&endpoint);
 	brcmf_pcie_pm_complete(&endpoint);

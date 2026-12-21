@@ -41,11 +41,6 @@
 /* The camera. The loader sets the platform ID from the ADT isp0 sensor-type. */
 #include "t6050-isp.dtsi"
 
-/* No camera indicator light: capture waits for the indicator on the panel. */
-&isp0 {
-	apple,camera-indicator = <&dcp>;
-};
-
 /* The 14-inch chassis: the Neural Engine, pins, the jack, the card and the AOP */
 #include "t6050-k114.dtsi"
 
@@ -107,3 +102,56 @@
 	touchscreen-y-mm = <199>;
 	status = "okay";
 };
+
+/*
+ * The PMP (ADT pmp0, /chosen, /arm-io/pmgr), as on the J714c/J716c. iBoot loads its firmware
+ * and the driver starts it with these boot arguments and the firmware properties below. Its
+ * report tells it which devices are on; it then votes DCS and the fabric for GPU load itself,
+ * and the PMC honours that next to the CLPC. The report, the PMP's vote and the GPU's request
+ * are enabled together, so the GPU never waits on a disabled report.
+ */
+&ps_pms {
+	status = "okay";
+};
+
+&ps_pmp {
+	status = "okay";
+};
+
+&ps_pms_sram {
+	status = "okay";
+};
+
+&pmp0_dart {
+	status = "okay";
+};
+
+&pmp0_mbox {
+	status = "okay";
+};
+
+&pmp0 {
+	/*
+	 * The K114c's board ID (0x04, T6050_K_BOARD_ID above). The boot loader fills the per-unit
+	 * apple,dram-vendor-id, apple,pmc and apple,pmc-pmgr from this Mac's ADT, as on the J716c;
+	 * without them the PMP does not start and neither the PMC nor the report waits for it.
+	 */
+	apple,board-id = <4>;
+	status = "okay";
+};
+
+&pmp0_report {
+	status = "okay";
+};
+
+&pmc {
+	/* PMP, CLPC and AP agents, once the PMP runs */
+	apple,static-voters = <0 1 3>;
+	apple,pmp = <&pmp0>;
+};
+
+&sgx {
+	power-domains = <&pmp0_gfx>;
+};
+
+#include "t6050-max-pmp-tunables.dtsi"

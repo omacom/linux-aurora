@@ -109,6 +109,7 @@
 		interrupt-parent = <&pinctrl_ap>;
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
+		apple,sleep-ssps;
 	};
 };
 
@@ -211,6 +212,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J415";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Air";
 };
 
@@ -276,13 +279,7 @@
 		firmware-name = "apple/tpmtfw-j415.bin";
 		/* Touch states and path IDs verified from J415 hid-recorder traces (#3565). */
 		apple,touch-states;
-		/*
-		 * Hand classes (6, 7, 8, 12) past 12 mm on two reports, any
-		 * contact past 22 mm at once: J415 fingers peak at 1098 (with
-		 * brief class-12 flickers at 952-975), flat thumbs peak at
-		 * 1865 (class 1), and resting palms report class 7 at 1438-2562.
-		 */
-		apple,palm-tool-area = <1200 2200>;
+		apple,tool-resolution = <100>;
 	};
 
 	keyboard: keyboard {
@@ -327,6 +324,8 @@
 &isp {
 	apple,platform-id = <15>;
 	apple,temporal-filter = <1>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 &pmp_report_isp_sys {

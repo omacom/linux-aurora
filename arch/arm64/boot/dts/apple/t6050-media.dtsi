@@ -5,7 +5,8 @@
  * scalers, with their DARTs and power states. Every T6050 board's ADT has all of them at the same
  * addresses, so every board includes this file after t6050-peripherals.dtsi.
  * The nodes themselves are in t6050-peripherals.dtsi (t6050-ultra.dtsi for
- * the J775D's decoders); this file only enables them.
+ * the J775D's decoders); this file enables them and gives each the SoC rail
+ * floor (pmc_soc_max) as its "perf" power domain, held while it works.
  *
  * Not enabled here:
  * - ave1, the second encoder. The encoder runs firmware that iBoot
@@ -43,6 +44,12 @@
 };
 #endif
 
+/* The die-0 decoder on every board, the J775D's included. */
+&avd {
+	power-domains = <&ps_avd_sys>, <&pmc_soc_max>;
+	power-domain-names = "core", "perf";
+};
+
 /*
  * The ProRes engine (apr0) and its DART, in the SCODEC power state. Its
  * parent fab7-soc also feeds the display pipeline, so it and fab0-piogw above
@@ -67,6 +74,8 @@
 };
 
 &apr0 {
+	power-domains = <&ps_scodec>, <&pmc_soc_max>;
+	power-domain-names = "core", "perf";
 	status = "okay";
 };
 
@@ -118,6 +127,9 @@
 };
 
 &ave0 {
+	power-domains = <&ps_venc0_dma>, <&ps_venc0_pipe4>, <&ps_venc0_pipe5>,
+			<&ps_venc0_me0>, <&ps_venc0_me1>, <&pmc_soc_max>;
+	power-domain-names = "dma", "pipe4", "pipe5", "me0", "me1", "perf";
 	status = "okay";
 };
 
@@ -134,10 +146,14 @@
 };
 
 &jpeg0 {
+	power-domains = <&ps_jpg>, <&pmc_soc_max>;
+	power-domain-names = "core", "perf";
 	status = "okay";
 };
 
 &jpeg1 {
+	power-domains = <&ps_jpg>, <&pmc_soc_max>;
+	power-domain-names = "core", "perf";
 	status = "okay";
 };
 

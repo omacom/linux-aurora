@@ -27,6 +27,14 @@ struct dcp_parse_ctx {
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
 	/*
+	 * An external display's ColorElements, serialized, for timings that
+	 * list no ColorModes of their own. Set only by a processor that opts
+	 * in (M3 Max dcpext, firmware 14.7: shared_colors in iomfb_v14_7.c),
+	 * which rebuilds its catalog when either is published or withdrawn.
+	 */
+	const void *shared_colors;
+	u32 shared_colors_len;
+	/*
 	 * The firmware reports an unreported VRR range of the internal panel
 	 * as zero placeholders (dcp_fw_vrr_live()).
 	 */
@@ -48,6 +56,11 @@ struct dcp_parse_ctx {
 	 * The modeset delegates compression of DSC-required elements to DCP.
 	 */
 	bool pq_dsc;
+	/*
+	 * Safe DSC-required SDR timings may be chosen as the external default
+	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 */
+	bool dsc_default;
 	/*
 	 * Size of the tiled display the sink reported (0 when untiled). Its
 	 * full-size timing needs DSC, which DCP runs itself, so that timing
@@ -182,6 +195,8 @@ struct dcp_display_mode {
 	bool firmware_preferred;
 	/* An SDR color element that is neither unsafe nor DSC only */
 	bool sdr_usable;
+	/* A safe SDR color element that requires DSC (not listed as unsafe) */
+	bool sdr_dsc_safe;
 	/*
 	 * An SDR color element the firmware lists as unsafe, but not DSC
 	 * only, outside the external SDR path
@@ -270,6 +285,7 @@ int dcp_attributes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 u64 dcp_modes_transfer_begin(struct apple_dcp *dcp);
 int dcp_modes_replace(struct apple_dcp *dcp, struct dcp_parse_ctx *handle,
 		      u64 generation);
+int dcp_modes_withdraw(struct apple_dcp *dcp, u64 generation);
 
 int parse_array_count(const struct dcp_parse_ctx *handle, u32 *count);
 

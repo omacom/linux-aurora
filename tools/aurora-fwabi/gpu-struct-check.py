@@ -19,6 +19,9 @@ this check proves:
   SIZES        each root size ends exactly at its role's last written field
                ('end'), or holds every written field ('covers': G18G roots
                are 0xc8 for both roles, which the firmware copies whole)
+  LEVELS       the builder copies one block of 4 bytes and the page-table
+               level descriptors to ROOT_PAGE_SIZE. The three descriptors
+               the driver writes must fill it, rounded up to 8 bytes
   NOT_BUILT    fields the driver writes but the builder does not store to
                directly (written through computed addresses or measured at
                handoff), each with its reason; the check fails if the facts
@@ -136,6 +139,9 @@ SIZES = [
     ('primary', 'G18G_26A428_ROOT_SIZE', 'covers', G18G),
     ('secondary', 'G18G_26A428_ROOT_SIZE', 'end', G18G),
 ]
+# The page-table level descriptors of the root: (the copied block's start, the first descriptor, their count, the
+# size of one).
+LEVELS = ('ROOT_PAGE_SIZE', 'ROOT_LEVELS', 'UAT_LEVEL_COUNT', 'UAT_LEVEL_DESC_SIZE')
 # (object, symbol, addend, width, roles, profiles, reason): driver writes the builder does not store to directly.
 NOT_BUILT = [
     ('main', 'MAIN_CHANNEL_TABLE', 0, 0x20, B, ALL, 'channel-table entries are written per channel through a '
@@ -239,7 +245,8 @@ BANDS = {('policy', 'J873G18G26B123'): ('G18G_26B123_POLICY_BANDS', 'J873G18G26A
 BINDINGS = sorted({('g18/fw/initdata.rs', w[1]) for w in WRITES + UNWRITTEN} |
                   {('g18/fw/initdata.rs', s[1]) for s in SIZES} |
                   {('g18/fw/initdata.rs', c) for h in HW if h[3] != 'not_built' for c in h[1] if '[' not in c} |
-                  {('g18/fw/initdata.rs', a[0]) for a in ALLOC})
+                  {('g18/fw/initdata.rs', a[0]) for a in ALLOC} |
+                  {('g18/fw/initdata.rs', LEVELS[3])})
 # Builders that keep their own copy of these constants (the M5 / G17 table-model initdata). A copy
 # of a constant this check proves must equal it; COPIES_STEM is where the copies live.
 COPY_FILES = ('m5/initdata.rs', 'g17/fw/m5/initdata.rs')
@@ -482,6 +489,15 @@ def check(text, facts):
                 last = max(o + z for o, z in f)
                 if (mode == 'end' and v != last) or (mode == 'covers' and v < last):
                     errs.append(f'{sym} = {v:#x}, but the {where} {role} root ends at {last:#x} ({prof})')
+        block, first, count, size = (val(s) for s in LEVELS)
+        for role in B if None not in (block, first, count, size) else ():
+            f = fields('root', role)
+            end = block
+            while any(o <= end < o + z for o, z in f):
+                end = max(o + z for o, z in f if o <= end < o + z)
+            if -(-(first + count * size) // 8) * 8 != end or size % 8:
+                errs.append(f'UAT_LEVEL_DESC_SIZE = {size:#x}: {count} level descriptors at {first:#x} do not fill the '
+                            f'block the {where} builder copies to {block:#x}..{end:#x} ({role} root, {prof})')
         for o, sym, add, width, roles, profs, why in NOT_BUILT:
             v = val(sym) if prof in profs else None
             for role in roles if v is not None else ():

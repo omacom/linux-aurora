@@ -49,14 +49,15 @@
 /*
  * Wake sources from t6021.dtsi, the same list as this board's ADT pmgr
  * ap-wake-sources: AOP, NUB (the PMU's RTC alarm is 54), SMC, ATC, MTP.
- * Without apple,sleep-tested, deep sleep stays opt-in.
+ * Through full sleeps and wakes: deep sleep by default on J416s.
  */
 &sleep {
+	apple,sleep-tested;
 	status = "okay";
 };
 
 #include "t6020-peripherals.dtsi"
 
-#include "t6020-j416s-peripherals.dtsi"
+#include "t6020-j414s-j416s-peripherals.dtsi"
 
 #include "macbook-pro-16-lcd-camera-cutout.dtsi"

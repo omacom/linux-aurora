@@ -168,13 +168,13 @@ def held_fixture():
     backlog = pairs[at:pairs.index('\n}\n', pairs.index('fn sibling_backlog', at)) + 3]
     state = '\n'.join(item(source, name) for name in [
         'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn owner_released(', 'fn refusal(', 'fn advance(',
-        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn live_owners(', 'fn live_siblings(',
+        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn acquire_for_burst(', 'fn live_owners(', 'fn live_siblings(',
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
         'fn claim_sibling(', 'fn can_reassign_unused_spare(', 'fn reassign_unused_spare(',
         'fn release_unused_sibling(', 'fn cancel_empty_slot(', 'fn can_pick(', 'fn can_pick_for(',
         'fn wide(', 'fn mark_wide(', 'fn can_pick_render(', 'fn can_pick_render_for(',
-        'fn pick(', 'fn pick_for(', 'fn usable(', 'fn join(', 'fn join_for(',
+        'fn pick(', 'fn pick_for(', 'fn pick_for_burst(', 'fn usable(', 'fn join(', 'fn join_for(',
         'fn release(', 'fn set_held(', 'fn retained(', 'fn used(',
         'fn rehabilitate(', 'fn pair_drained(', 'fn reclaim_sibling('])
     pool = '\n'.join(item(source, name) for name in [
@@ -477,7 +477,7 @@ def release_fixture():
     backlog = pairs[at:pairs.index('\n}\n', pairs.index('fn sibling_backlog', at)) + 3]
     state = '\n'.join(item(source, name) for name in [
         'const fn new(', 'fn owns_live(', 'fn has_live_owner(', 'fn exhausted(', 'fn owner_quarantine(', 'fn owner_released(', 'fn refusal(', 'fn advance(',
-        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn live_owners(', 'fn live_siblings(',
+        'fn set_owner(', 'fn take_idle(', 'fn acquire(', 'fn acquire_for(', 'fn acquire_for_burst(', 'fn live_owners(', 'fn live_siblings(',
         'fn reclaimable_siblings_in(', 'fn reclaimable_siblings(', 'fn promotes_reclaimable_sibling(',
         'fn can_lease_slot(', 'fn unavailable_released(', 'fn total_pair_demand(', 'fn pair_demand(',
         'fn claim_sibling(', 'fn usable(', 'fn can_reassign_unused_spare(', 'fn reassign_unused_spare(',

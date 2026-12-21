@@ -59,10 +59,14 @@ timestamp taken when the report arrives. Reports stay off while nobody reads
 them: enabling the buffer starts them and disabling it stops them, while direct
 sysfs reads start them on demand and stop them again once reads go quiet. A
 failed direct-read start backs off for the same idle window so polling clients
-cannot hammer a failing service. The calibration packets are sent once at probe
-and conservatively again after firmware suspend, hibernation or restore, rather
-than on every start or s2idle resume. Around system sleep any active stream is
+cannot hammer a failing service. Around system sleep any active stream is
 stopped and restored on wake only if a buffer is still enabled.
+
+Some services apply calibration on top of the preceding calibration. Send
+the packets once per service in a firmware session, even across driver
+rebinds and sleep. A failed transfer may have reached the sensor. In that
+case the driver leaves that sensor off until a fresh AOP boot. The other
+sensor can still start independently.
 
 If both devices bind but every raw read returns ``ENODATA``, check the AOP
 core's ``nCal`` boot argument for the SoC. The T6040 firmware accepts the

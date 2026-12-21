@@ -323,10 +323,45 @@ static void h17p_surface_element_geometry_hw_data_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_surface_element_geometry(dcp));
 }
 
+static void h17p_interchange_policy_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	set_bit(0, dcp->iomfb_surfaces);
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+
+	/* Single-surface H17P opt-in allows Interchange. */
+	dcp->hw.supports_interchange = true;
+	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+
+	/* A reserved capture indicator slot adds a second swap surface. */
+	dcp->camera_ind.has_surf = true;
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+
+	/* Multiple DRM planes on H17P also stay linear-only. */
+	dcp->camera_ind.has_surf = false;
+	set_bit(1, dcp->iomfb_surfaces);
+	KUNIT_EXPECT_FALSE(test, dcp_supports_interchange(dcp));
+
+	/* Non-H17P profiles keep Interchange even with the capture indicator. */
+	dcp->camera_ind.has_surf = true;
+	dcp->hw.supports_interchange = false;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_TRUE(test, dcp_supports_interchange(dcp));
+}
+
 static struct kunit_case h17p_present_cases[] = {
 	KUNIT_CASE(h17p_surface_wire_test),
 	KUNIT_CASE(h17p_interchange_surface_wire_test),
 	KUNIT_CASE(h17p_surface_element_geometry_hw_data_test),
+	KUNIT_CASE(h17p_interchange_policy_test),
 	KUNIT_CASE(h17p_opaque_x_parameter_test),
 	KUNIT_CASE(h17p_callback_bounds_test),
 	KUNIT_CASE(h17p_present_abort_test),

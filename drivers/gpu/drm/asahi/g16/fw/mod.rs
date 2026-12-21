@@ -27,7 +27,7 @@ impl FwAbi {
     pub(crate) const fn devctl(self) -> &'static channels::devctl::Opcodes {
         match self {
             FwAbi::V25G83 => &channels::devctl::V25G83,
-            FwAbi::V26B123 | FwAbi::V26B123G15S => &channels::devctl::V26B123,
+            FwAbi::V26B123 | FwAbi::V26B123G15S | FwAbi::V26B123G15C => &channels::devctl::V26B123,
         }
     }
 
@@ -35,7 +35,7 @@ impl FwAbi {
     pub(crate) const fn pb_manager(self) -> &'static buffer::pb_manager::Layout {
         match self {
             FwAbi::V25G83 | FwAbi::V26B123 => &buffer::pb_manager::V25G83,
-            FwAbi::V26B123G15S => &buffer::pb_manager::V26B123_G15S,
+            FwAbi::V26B123G15S | FwAbi::V26B123G15C => &buffer::pb_manager::V26B123_G15S,
         }
     }
 
@@ -44,7 +44,7 @@ impl FwAbi {
         match self {
             FwAbi::V25G83 => &graph::qinfo::V25G83,
             FwAbi::V26B123 => &graph::qinfo::V26B123,
-            FwAbi::V26B123G15S => &graph::qinfo::V26B123_G15S,
+            FwAbi::V26B123G15S | FwAbi::V26B123G15C => &graph::qinfo::V26B123_G15S,
         }
     }
 
@@ -53,7 +53,7 @@ impl FwAbi {
         match self {
             FwAbi::V25G83 => &work::ta::V25G83,
             FwAbi::V26B123 => &work::ta::V26B123,
-            FwAbi::V26B123G15S => &work::ta::V26B123_G15S,
+            FwAbi::V26B123G15S | FwAbi::V26B123G15C => &work::ta::V26B123_G15S,
         }
     }
 
@@ -63,6 +63,7 @@ impl FwAbi {
             FwAbi::V25G83 => &work::fs::V25G83,
             FwAbi::V26B123 => &work::fs::V26B123,
             FwAbi::V26B123G15S => &work::fs::V26B123_G15S,
+            FwAbi::V26B123G15C => &work::fs::V26B123_G15C,
         }
     }
 
@@ -72,6 +73,14 @@ impl FwAbi {
             FwAbi::V25G83 => &work::compute::V25G83,
             FwAbi::V26B123 => &work::compute::V26B123,
             FwAbi::V26B123G15S => &work::compute::V26B123_G15S,
+            FwAbi::V26B123G15C => &work::compute::V26B123_G15C,
         }
     }
 }
+
+const _: () = {
+    assert!(matches!(FwAbi::V26B123G15S.ta().profile, work::ta::RegProfile::G15S));
+    assert!(matches!(FwAbi::V26B123G15C.ta().profile, work::ta::RegProfile::G15S));
+    assert!(!matches!(FwAbi::V25G83.ta().profile, work::ta::RegProfile::G15S));
+    assert!(!matches!(FwAbi::V26B123.ta().profile, work::ta::RegProfile::G15S));
+};

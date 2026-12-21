@@ -18,9 +18,15 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The coprocessor's CPU DART. Its address filter is the page at
+	 * 0x40d044000 (ADT dart-ave0 reg[3]), which the bootloader programs.
+	 */
 	ave_dart0: iommu@40d040000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x4 0x0d040000 0 0x4000>;
+		reg = <0x4 0x0d040000 0 0x4000>,
+		      <0x4 0x0d044000 0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1028 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
@@ -93,7 +99,7 @@
 	};
 
 	clvr_spmi0: spmi@28e501100 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x8e501100 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -101,7 +107,7 @@
 	};
 
 	clvr_spmi1: spmi@28e509100 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x8e509100 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -109,7 +115,7 @@
 	};
 
 	clvr_spmi2: spmi@28e511100 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x8e511100 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -525,7 +531,7 @@
 	};
 
 	nub_spmi1: spmi@2920a9300 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x920a9300 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -564,7 +570,7 @@
 	};
 
 	aop_spmi0: spmi@293829300 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x93829300 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -572,7 +578,7 @@
 	};
 
 	aop_spmi1: spmi@29382d300 {
-		compatible = "apple,t6000-spmi", "apple,t8103-spmi";
+		compatible = "apple,t6000-spmi", "apple,spmi";
 		reg = <0x2 0x9382d300 0x0 0x100>;
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -655,6 +661,7 @@
 
 	sep: sep@396400000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x3 0x96400000 0x0 0x6C000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -714,8 +721,15 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@28e580000 {
+		compatible = "apple,t6000-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e580000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@38bc00000 {
 		compatible = "apple,t6000-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
@@ -840,7 +854,6 @@
 		power-domains = <&ps_i2c4>;
 		#address-cells = <0x1>;
 		#size-cells = <0x0>;
-		status = "disabled";
 	};
 
 	i2c5: i2c@39b054000 {
@@ -928,7 +941,7 @@
 	};
 
 	spi4: spi@39b110000 {
-		compatible = "apple,t6000-spi", "apple,t8103-spi";
+		compatible = "apple,t6000-spi", "apple,spi";
 		reg = <0x3 0x9b110000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1110 IRQ_TYPE_LEVEL_HIGH>;
@@ -999,6 +1012,7 @@
 			<0x4 0x4000000 0 0x1000000>;
 		reg-names = "asc", "sgx";
 		mboxes = <&agx_mbox>;
+		apple,clpc = <&clpc>;
 		power-domains = <&ps_gfx>;
 		memory-region = <&uat_ttbs>, <&uat_pagetables>, <&uat_handoff>,
 				<&gpu_hw_cal_a>, <&gpu_hw_cal_b>, <&gpu_globals>;
@@ -1058,9 +1072,15 @@
 		#mbox-cells = <0>;
 	};
 
+	/*
+	 * The ISP's CPU DART. Its address filter is the page at
+	 * 0x3860ec000 (ADT dart-isp0 reg[5]), which the bootloader programs.
+	 */
 	isp_dart0: iommu@3860e8000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x3 0x860e8000 0x0 0x4000>;
+		reg = <0x3 0x860e8000 0x0 0x4000>,
+		      <0x3 0x860ec000 0x0 0x4000>;
+		reg-names = "dart", "dapf";
 		#iommu-cells = <1>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 543 IRQ_TYPE_LEVEL_HIGH>;

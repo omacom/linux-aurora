@@ -43,6 +43,8 @@
 #define T6000_CLUSTER_PACC0		1
 #define T6000_CLUSTER_PACC1		2
 #define T6000_CLUSTER_ANE0		3
+#define T6001_CLUSTER_ANE1		4
+#define T6001_CLUSTER_DISPLAY2		7
 #define T6000_CLUSTER_AFR		5
 #define T6000_CLUSTER_DISPLAY		6
 #define T6000_CLUSTER_AVEMSR		8
@@ -51,6 +53,8 @@
 #define T6000_CLUSTERS_VALID		(T6000_CLUSTERS_CPU | BIT(T6000_CLUSTER_ANE0) | \
 					 BIT(T6000_CLUSTER_AFR) | BIT(T6000_CLUSTER_DISPLAY) | \
 					 BIT(T6000_CLUSTER_AVEMSR))
+#define T6001_CLUSTERS_VALID		(T6000_CLUSTERS_VALID | BIT(T6001_CLUSTER_ANE1) | \
+					 BIT(T6001_CLUSTER_DISPLAY2))
 #define T6000_CLUSTER_PS_TARGET		GENMASK(3, 0)
 #define T6000_CLUSTER_PS_BUSY		BIT(4)
 
@@ -95,10 +99,11 @@
 #define T6000_DCS_PS_SLEEP		5
 
 /*
- * "amcc0".."amcc3": the memory controllers, each with four DCS channel blocks 2 MiB apart from
+ * "amcc0".."amcc3" (through "amcc7" on T6001): four DCS blocks per AMCC, 2 MiB apart from
  * 2 MiB above its base. Bits 12 and 8 enable dynamic low-power gating across the commit.
  */
 #define T6000_AMCCS			4
+#define T6001_AMCCS			8
 #define T6000_AMCC_DRAIN_CTL		0x1c00
 #define T6000_AMCC_DRAIN_COUNT		0x1c04
 #define T6000_AMCC_LOCK			0x10000c
@@ -233,6 +238,9 @@ static const u64 t6000_disp_bridge_pa[] = {
 	0x28a008000ULL, 0x38c008000ULL, 0x28d008000ULL,
 };
 #define T6000_GFX_BRIDGE_PA		0x405008000ULL
+/* T6001's South display bridges, dispext2's and dispext3's, and the DISP2 TVM enable */
+static const u64 t6001_south_bridge_pa[2] = { 0x48c008000ULL, 0x48f008000ULL };
+#define T6001_DISP2_GATE_PA		0x28e0c8800ULL
 /*
  * The enable word of the thermal/voltage monitor in front of the GFX domain, the T6000's
  * counterpart of the T8132 GFX TVM gate. As macOS: 1 before AFR and GFX are powered for the
@@ -256,6 +264,8 @@ static const u64 t6000_sio_stop_pa[] = {
 #define T6000_PMP_DAPF_STRIDE		0x40
 #define T6000_PMP_DAPF_WORDS		6
 #define T6000_PMP_DAPF_IN_USE		GENMASK(1, 0)
+/* apple-dart checks all four M1 enable bits, including non-prefix entries. */
+#define T6001_PMP_DAPF_ENABLE		GENMASK(3, 0)
 #define T6000_PMP_IORVBAR		0x28e850000ULL
 #define T6000_PMP_IORVBAR_VALID		BIT_ULL(0)
 /* Always-on NUB clock generator control, switched at commit and restored on wake */
@@ -335,6 +345,16 @@ static const u64 t6000_quiesce_zero_pa[] = {
 	0x28e0c8200ULL, 0x28e0c8400ULL, 0x28e0c8600ULL, 0x28e0c8000ULL,
 };
 
+/* T6001's own, all required: the South error handlers, South perf and the DISP2 TVM */
+static const u64 t6001_quiesce_zero_pa[] = {
+	0x482000a00ULL, 0x502000a00ULL,
+	0x28e6d0000ULL, 0x28e670000ULL,
+	0x28e0c8800ULL,
+};
+
+#define T6000_ZERO_WORDS	(ARRAY_SIZE(t6000_quiesce_zero_pa) + \
+				 ARRAY_SIZE(t6001_quiesce_zero_pa))
+
 /* ADT /arm-io/pmgr ap-wake-sources on T6000, for wake reporting and SMC-only detection */
 static const struct apple_sleep_wake_name t6000_wake_names[] = {
 	{ 12, "AOP.GPIO.IRQ4" },
@@ -365,6 +385,7 @@ enum {
 	T6000_PS,		/* "ps": pmgr */
 	T6000_PS_EAST,		/* "ps-east": pmgr_east */
 	T6000_PS_AON,		/* "ps-aon": pmgr_mini, the always-on (NUB) domains */
+	T6001_PS_SOUTH,
 	T6000_BLOCKS,
 };
 
@@ -411,6 +432,25 @@ static const struct t6000_ps_word t6000_gate_ane0[] = {
 	{ }
 };
 
+/* The extra T6001 dependencies are all on the South PMGR. */
+static const struct t6000_ps_word t6001_gate_ane1[] = {
+	{ T6001_PS_SOUTH, 0x268 },	/* ane1_sys */
+	{ T6001_PS_SOUTH, 0x270 },	/* ane1_sys_cpu */
+	{ }
+};
+
+static const struct t6000_ps_word t6001_gate_display2[] = {
+	{ T6001_PS_SOUTH, 0x1e8 },	/* dispext2_cpu0 */
+	{ T6001_PS_SOUTH, 0x228 },	/* dispext3_cpu0 */
+	{ }
+};
+
+static const struct t6000_ps_word t6001_gate_media[] = {
+	{ T6001_PS_SOUTH, 0x250 },	/* msr1 */
+	{ T6001_PS_SOUTH, 0x260 },	/* venc1_sys */
+	{ }
+};
+
 static const struct t6000_ps_word t6000_gate_afr[] = {
 	{ T6000_PS, T6000_PS_AFR },
 	{ T6000_PS_EAST, T6000_PS_EAST_GFX },
@@ -434,6 +474,53 @@ static const struct t6000_ps_word t6000_gate_avemsr[] = {
 	{ T6000_PS_EAST, 0x398 },	/* msr0 */
 	{ T6000_PS_EAST, 0x3b0 },	/* venc_sys */
 	{ }
+};
+
+/* The power-state blocks by their reg-names, for the T6001 refusal messages */
+static const char *const t6001_block_names[T6000_BLOCKS] = {
+	[T6000_PS] = "ps",
+	[T6000_PS_EAST] = "ps-east",
+	[T6000_PS_AON] = "ps-aon",
+	[T6001_PS_SOUTH] = "ps-south",
+};
+
+/* dispext2 and dispext3, South: nothing in the entry lowers them */
+static const struct t6000_ps_word t6001_south_disp_ps[] = {
+	{ T6001_PS_SOUTH, 0x1d0 },	/* dispext2_fe */
+	{ T6001_PS_SOUTH, 0x1e8 },	/* dispext2_cpu0 */
+	{ T6001_PS_SOUTH, 0x210 },	/* dispext3_fe */
+	{ T6001_PS_SOUTH, 0x228 },	/* dispext3_cpu0 */
+	{ }
+};
+
+/* DISP0's firmware sub-domains around DISP0_CPU0 (+0x350), virtual in the ADT */
+static const struct t6000_ps_word t6001_disp0_virtual[] = {
+	{ T6000_PS_EAST, 0x330 },	/* disp0_be */
+	{ T6000_PS_EAST, 0x338 },	/* disp0_spi */
+	{ T6000_PS_EAST, 0x340 },	/* disp0_spmi */
+	{ T6000_PS_EAST, 0x348 },	/* disp0_dp */
+	{ T6000_PS_EAST, 0x358 },	/* disp0_gp0 */
+	{ T6000_PS_EAST, 0x360 },	/* disp0_gp1 */
+	{ T6000_PS_EAST, 0x368 },	/* disp0_ppp */
+	{ T6000_PS_EAST, 0x370 },	/* disp0_blc */
+	{ }
+};
+
+/*
+ * The words a T6001 entry refuses on before SEP, with the complex each holds. None is
+ * lowered after SEP: not the t6000_disp_ps[] words, AFR or GFX, which the entry lowers.
+ */
+static const struct {
+	const struct t6000_ps_word *words;
+	const char *what;
+	u8 cluster;
+} t6001_precommit_words[] = {
+	{ t6001_south_disp_ps, "South display", T6001_CLUSTER_DISPLAY2 },
+	{ t6001_disp0_virtual, "DISP0 sub-domain", T6000_CLUSTER_DISPLAY },
+	{ t6000_gate_ane0, "ANE0", T6000_CLUSTER_ANE0 },
+	{ t6001_gate_ane1, "ANE1", T6001_CLUSTER_ANE1 },
+	{ t6001_gate_media, "media", T6000_CLUSTER_AVEMSR },
+	{ t6000_gate_avemsr, "AVE/MSR", T6000_CLUSTER_AVEMSR },
 };
 
 /*
@@ -509,6 +596,16 @@ static const struct {
 	{ T6000_PS_EAST, T6000_PS_EAST_ANS2,       T6000_PS_WORD(true,  0xf, PS_FLAGS, 0xf) },
 };
 
+/* T6001's South fabric link wrappers, handed to the S2R sequencer as AFNC1-3 are */
+static const struct {
+	u8 block;
+	u16 offset;
+	u32 value;
+} t6001_ps_commit_state[] = {
+	{ T6001_PS_SOUTH, 0x1b0, T6000_PS_WORD(true, 0, PS_FLAGS, 0xf) },	/* afnc4_lw0 */
+	{ T6001_PS_SOUTH, 0x1c8, T6000_PS_WORD(true, 0, PS_FLAGS, 0xf) },	/* afnc5_lw0 */
+};
+
 /* How long the late commit writes get to take effect before the S2R timer is written */
 #define T6000_LATE_SETTLE_MS	200
 
@@ -519,6 +616,8 @@ static const struct {
 #define T6000_DOMAINS_MAX	256
 #define T6000_DOMAIN_BLOCKS	8
 #define T6000_DOMAIN_PASSES	30
+/* T6001: how long a domain that doesn't follow is held at 0 before its target again */
+#define T6001_DOMAIN_ZERO_US	100
 
 /*
  * Steps of the entry that were left out or did not finish, kept for the report after the
@@ -531,6 +630,9 @@ static const struct {
 #define T6000_INCOMPLETE_DCS_BUSY	BIT(4)
 #define T6000_INCOMPLETE_PLL_KEPT	BIT(5)
 #define T6000_INCOMPLETE_LATE_MUX	BIT(6)
+/* On T6001, past SEP: what would commit into a held complex, so a panic */
+#define T6001_INCOMPLETE_FATAL		(T6000_INCOMPLETE_PMP | T6000_INCOMPLETE_PMS_SRAM | \
+					 T6000_INCOMPLETE_DCS_KEPT | T6000_INCOMPLETE_DCS_BUSY)
 
 static const char *const t6000_incomplete_names[] = {
 	"SEP not power-gated",
@@ -541,6 +643,16 @@ static const char *const t6000_incomplete_names[] = {
 	"clock mux busy and PLL0 left on",
 	"late clock mux busy",
 };
+
+/* Up to four parents (SIO CPU), indexed once at probe on T6001. */
+static struct t6001_dependency {
+	DECLARE_BITMAP(ancestors, T6000_DOMAINS_MAX);
+	u16 position;
+	u16 parent[4];
+	u16 count;
+} t6001_deps[T6000_DOMAINS_MAX];
+
+static u16 t6001_order[T6000_DOMAINS_MAX];
 
 static struct t6000_domain {
 	struct device_node *np;
@@ -561,16 +673,24 @@ static struct {
 } t6000_domain_blocks[T6000_DOMAIN_BLOCKS];
 
 static struct t6000_sleep {
+	bool is_t6001;
+	bool drain_polled;
+	u8 drain_timeouts;
+	unsigned int amccs;
+	unsigned int clusters_valid;
+	void __iomem *ps_south;
 	void __iomem *ps_east, *sep_pg, *clkgen, *pll0, *dcs, *apcie_q, *ptd;
 	void __iomem *acc[T6000_ACCS];
-	void __iomem *amcc[T6000_AMCCS];
-	void __iomem *dcs_block[T6000_AMCCS][T6000_DCS_PER_AMCC];
+	void __iomem *amcc[T6001_AMCCS];
+	void __iomem *dcs_block[T6001_AMCCS][T6000_DCS_PER_AMCC];
 	void __iomem *disp_bridge[ARRAY_SIZE(t6000_disp_bridge_pa)];
 	void __iomem *gfx_bridge, *afr_gate, *pmp_dapf, *pmp_iorvbar, *nco, *fabric_ps;
 	void __iomem *nub_clkgen;
+	/* T6001: the DISP2 TVM enable and the South display bridges (dispext2, dispext3) */
+	void __iomem *disp2_gate, *south_bridge[2];
 	void __iomem *sio_stop[ARRAY_SIZE(t6000_sio_stop_pa)];
-	void __iomem *zero[ARRAY_SIZE(t6000_quiesce_zero_pa)];
-	/* Where "ps", "ps-east" and "ps-aon" start, by their enum */
+	void __iomem *zero[T6000_ZERO_WORDS];
+	/* Where the power-state blocks start, by their enum */
 	resource_size_t block_start[T6000_BLOCKS];
 
 	unsigned int ndomains, ndomain_blocks;
@@ -594,9 +714,16 @@ static struct t6000_sleep {
 
 	u32 afr_cluster_before;
 	bool afr_cluster_valid;
+	/* T6001: cl[7] (DISPLAY2) before t6001_sleep_disp2_down() lowered it, for the wake */
+	u32 disp2_cluster_before;
+	bool disp2_cluster_valid;
+	/* T6001: what disp2 down and its wake read, for .finish: no console until then */
+	u32 disp2_down_after, disp2_down_stuck, disp2_down_fe[4];
+	u32 disp2_wake_before, disp2_wake_after;
+	bool disp2_down_report, disp2_wake_report;
 
-	u32 dcs_ctl_saved[T6000_AMCCS][T6000_DCS_PER_AMCC];
-	u32 zero_saved[ARRAY_SIZE(t6000_quiesce_zero_pa)];
+	u32 dcs_ctl_saved[T6001_AMCCS][T6000_DCS_PER_AMCC];
+	u32 zero_saved[T6000_ZERO_WORDS];
 	u32 apcie_saved[2];
 	u64 acc_saved[T6000_ACCS][T6000_ACCR_N];
 	u64 relock_saved[2];
@@ -630,7 +757,59 @@ static struct t6000_sleep {
 	unsigned int pmp_dapf_n;
 	u64 pmp_iorvbar_saved;
 	bool pmp_iorvbar_valid;
+	struct apple_sleep_coproc *pmp;
 } t6000_sleep;
+
+/* T6001 window validation */
+/* Exact translated ranges also bound each derived DCS channel within its 16 MiB aperture. */
+static inline int t6001_sleep_check_window(const char *name, resource_size_t start,
+					   resource_size_t size)
+{
+	static const struct {
+		const char *name;
+		resource_size_t start, size;
+	} windows[] = {
+		{ "ps", 0x28e080000ULL, 0x1000 },
+		{ "ps-east", 0x28e580000ULL, 0x1000 },
+		{ "ps-aon", 0x292280000ULL, 0x1000 },
+		{ "cpu-start", 0x28e0d4000ULL, 0x14 },
+		{ "cluster", 0x28e098000ULL, 0x24 },
+		{ "commit", 0x2925c4000ULL, 0x4 },
+		{ "wdt", 0x2922b0000ULL, 0x40 },
+		{ "wake", 0x292004000ULL, 0x40 },
+		{ "sep-pg", 0x28e0cc200ULL, 0x4 },
+		{ "acc0", 0x210e20000ULL, 0x29000 },
+		{ "acc1", 0x211e20000ULL, 0x29000 },
+		{ "acc2", 0x212e20000ULL, 0x29000 },
+		{ "clkgen", 0x28e038000ULL, 0x200 },
+		{ "pll0", 0x28e224000ULL, 0x4 },
+		{ "dcs", 0x28e20c800ULL, 0x4 },
+		{ "apcie-q", 0x58c008000ULL, 0x300 },
+		{ "amcc0", 0x200000000ULL, 0x160000 },
+		{ "amcc1", 0x201000000ULL, 0x160000 },
+		{ "amcc2", 0x202000000ULL, 0x160000 },
+		{ "amcc3", 0x203000000ULL, 0x160000 },
+		{ "ptd", 0x28e3c0000ULL, 0x19000 },
+		{ "spmi", 0x2920a1300ULL, 0x100 },
+		{ "ps-south", 0x28e680000ULL, 0x1000 },
+		{ "amcc4", 0x204000000ULL, 0x160000 },
+		{ "amcc5", 0x205000000ULL, 0x160000 },
+		{ "amcc6", 0x206000000ULL, 0x160000 },
+		{ "amcc7", 0x207000000ULL, 0x160000 },
+	};
+	unsigned int i;
+
+	if (!name)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(windows); i++) {
+		if (strcmp(name, windows[i].name))
+			continue;
+		return start == windows[i].start && size == windows[i].size ? 0 : -EINVAL;
+	}
+	return -EINVAL;
+}
+
+/* End T6001 window validation */
 
 static void __iomem *t6000_map(struct apple_sleep *s, const char *name, struct resource *res)
 {
@@ -639,6 +818,9 @@ static void __iomem *t6000_map(struct apple_sleep *s, const char *name, struct r
 
 	if (index < 0 || of_address_to_resource(np, index, res))
 		return IOMEM_ERR_PTR(-ENODEV);
+	if (t6000_sleep.is_t6001 &&
+	    t6001_sleep_check_window(name, res->start, resource_size(res)))
+		return IOMEM_ERR_PTR(-EINVAL);
 	/* Shared with the drivers of these blocks, so not claimed. */
 	return apple_sleep_map(s->dev, name);
 }
@@ -658,6 +840,7 @@ static void __iomem *t6000_block(struct apple_sleep *s, unsigned int block)
 	switch (block) {
 	case T6000_PS:		return s->ps;
 	case T6000_PS_EAST:	return t6000_sleep.ps_east;
+	case T6001_PS_SOUTH:	return t6000_sleep.ps_south;
 	case T6000_PS_AON:	return s->ps_aon;
 	default:		return NULL;
 	}
@@ -755,6 +938,203 @@ static int t6000_domain_find(struct device_node *np)
 }
 
 /*
+ * Resolve the graph at probe. In particular the two South display front
+ * ends share an AFNC, and VENC1 ME0 depends on both of its pipes.
+ */
+static int t6001_order_domains(struct t6000_sleep *t, struct device_node *afi)
+{
+	DECLARE_BITMAP(ordered, T6000_DOMAINS_MAX);
+	unsigned int i, j, n = 0;
+
+	memset(t6001_deps, 0, sizeof(t6001_deps));
+	for (i = 0; i < t->ndomains; i++) {
+		struct device_node *np = t6000_domains[i].np;
+		struct t6001_dependency *deps = &t6001_deps[i];
+		int count;
+
+		if (!of_property_present(np, "power-domains"))
+			continue;
+		/* PMGR providers on this SoC all have zero argument cells. */
+		count = of_property_count_u32_elems(np, "power-domains");
+		if (count <= 0 || count > ARRAY_SIZE(deps->parent))
+			return -EINVAL;
+		for (j = 0; j < count; j++) {
+			struct device_node *pd = of_parse_phandle(np, "power-domains", j);
+			int index;
+
+			if (!pd)
+				return -EINVAL;
+			/* AFI is firmware-owned, explicitly always-on and never written. */
+			if (pd == afi) {
+				of_node_put(pd);
+				continue;
+			}
+			index = t6000_domain_find(pd);
+			of_node_put(pd);
+			if (index < 0)
+				return -EINVAL;
+			deps->parent[deps->count++] = index;
+		}
+	}
+
+	bitmap_zero(ordered, T6000_DOMAINS_MAX);
+	while (n < t->ndomains) {
+		unsigned int before = n;
+
+		for (i = 0; i < t->ndomains; i++) {
+			struct t6001_dependency *deps = &t6001_deps[i];
+
+			if (test_bit(i, ordered))
+				continue;
+			for (j = 0; j < deps->count; j++)
+				if (!test_bit(deps->parent[j], ordered))
+					break;
+			if (j != deps->count)
+				continue;
+			t6001_order[n] = i;
+			/* Index ancestors in restore order, including shared supplies once. */
+			for (j = 0; j < deps->count; j++) {
+				struct t6001_dependency *parent = &t6001_deps[deps->parent[j]];
+
+				bitmap_or(deps->ancestors, deps->ancestors, parent->ancestors,
+					  T6000_DOMAINS_MAX);
+				__set_bit(parent->position, deps->ancestors);
+			}
+			deps->position = n++;
+			__set_bit(i, ordered);
+		}
+		if (before == n)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+/*
+ * Power-controller offsets are relative to the full PMGR resources,
+ * not the shorter named sleep windows. Only accept the four T6001 blocks.
+ */
+static int t6001_domains_init(struct apple_sleep *s)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	static const u32 sizes[T6000_BLOCKS] = {
+		[T6000_PS] = 0x1c000,
+		[T6000_PS_EAST] = 0xc000,
+		[T6000_PS_AON] = 0x4000,
+		[T6001_PS_SOUTH] = 0x10000,
+	};
+	struct device_node *afi __free(device_node) = NULL;
+	struct device_node *np;
+	unsigned int displays = 0, ane = 0;
+
+	for_each_compatible_node(np, NULL, "apple,pmgr-pwrstate") {
+		struct device_node *parent __free(device_node) = of_get_parent(np);
+		struct t6000_domain *d;
+		struct resource res;
+		resource_size_t start;
+		void __iomem *base;
+		unsigned int b, i;
+		const char *label;
+		u32 reg[2], cells;
+
+		if (!of_device_is_available(np))
+			continue;
+		if (!parent || !of_device_is_available(parent) ||
+		    of_address_to_resource(parent, 0, &res) ||
+		    of_property_read_string(np, "label", &label) ||
+		    of_property_read_u32(np, "#power-domain-cells", &cells) || cells ||
+		    of_property_count_u32_elems(np, "reg") != 2 ||
+		    of_property_read_u32_array(np, "reg", reg, 2))
+			goto invalid;
+		for (b = 0; b < T6000_BLOCKS; b++)
+			if (res.start == t->block_start[b])
+				break;
+		if (b == T6000_BLOCKS || resource_size(&res) != sizes[b] ||
+		    reg[1] != sizeof(u32) || !IS_ALIGNED(reg[0], sizeof(u32)) ||
+		    reg[0] > sizes[b] - sizeof(u32))
+			goto invalid;
+
+		if (b == T6000_PS && reg[0] == 0x1d8) {
+			if (afi || strcmp(label, "afi") ||
+			    !of_property_read_bool(np, "apple,always-on"))
+				goto invalid;
+			afi = of_node_get(np);
+			continue;
+		}
+		if ((b == T6000_PS && reg[0] == 0x1e0) ||
+		    (b == T6000_PS_EAST && reg[0] == T6000_PS_EAST_SEP))
+			continue;
+		if (!strcmp(label, "afi") || !strcmp(label, "afc") || !strcmp(label, "sep") ||
+		    t->ndomains == T6000_DOMAINS_MAX)
+			goto invalid;
+		base = t6000_domain_block(s, parent, &start);
+		if (!base || start != res.start)
+			goto invalid;
+		for (i = 0; i < t->ndomains; i++)
+			if (t6000_domains[i].reg == base + reg[0])
+				goto invalid;
+		d = &t6000_domains[t->ndomains++];
+		d->np = of_node_get(np);
+		d->reg = base + reg[0];
+		d->name = label;
+		d->always_on = b == T6000_PS_AON;
+		for (i = 0; i < ARRAY_SIZE(t6000_disp_ps); i++)
+			if (b == t6000_disp_ps[i].block && reg[0] == t6000_disp_ps[i].offset)
+				d->save_at_begin = true;
+		if (b == T6001_PS_SOUTH) {
+			if (reg[0] == 0x1d0 || reg[0] == 0x1e8 ||
+			    reg[0] == 0x210 || reg[0] == 0x228)
+				d->save_at_begin = true;
+			if (reg[0] == 0x268 || reg[0] == 0x270)
+				ane++;
+		}
+		if (d->save_at_begin)
+			displays++;
+	}
+	if (!afi || t->ndomain_blocks != T6000_BLOCKS ||
+	    displays != ARRAY_SIZE(t6000_disp_ps) + 4)
+		return -EINVAL;
+	/* Never touch the ANE1 gates when firmware left either node disabled. */
+	if (ane != 2)
+		t->clusters_valid &= ~BIT(T6001_CLUSTER_ANE1);
+	return t6001_order_domains(t, afi);
+
+invalid:
+	of_node_put(np);
+	return -EINVAL;
+}
+
+/* Settled, at least as on as it was saved, and out of reset unless it was saved in reset */
+static bool t6001_domain_ready(struct t6000_domain *d, u32 cur)
+{
+	if ((cur & T6000_PS_RESET) && !(d->saved & T6000_PS_RESET))
+		return false;
+	return !(cur & T6000_PS_BUSY) && (cur & PS_ACTUAL) >= (d->saved & PS_ACTUAL);
+}
+
+/* A domain the restore drives: not always on, and saved on with a target */
+static bool t6001_domain_restored(const struct t6000_domain *d)
+{
+	return !d->always_on && (d->saved & PS_ACTUAL) && (d->saved & PS_TARGET);
+}
+
+/* Every ancestor the restore drives seen in this pass, and still ready */
+static bool t6001_parents_ready(struct t6001_dependency *deps, unsigned long *seen)
+{
+	unsigned int pos;
+
+	for_each_set_bit(pos, deps->ancestors, T6000_DOMAINS_MAX) {
+		unsigned int i = t6001_order[pos];
+		struct t6000_domain *d = &t6000_domains[i];
+
+		if (!t6001_domain_restored(d))
+			continue;
+		if (!test_bit(i, seen) || !t6001_domain_ready(d, readl(d->reg)))
+			return false;
+	}
+	return true;
+}
+
+/*
  * One domain back to its saved state, parents first: minimum state, target with AUTO_ENABLE
  * off, then AUTO_ENABLE. A domain that doesn't follow is taken to 0 first on later passes.
  */
@@ -817,6 +1197,75 @@ static void t6000_domain_on(unsigned int i, unsigned int depth, unsigned long *s
 		t->domains_stuck++;
 }
 
+/*
+ * T6001, first phase, parents first: minimum state, then the target and the reset release
+ * with AUTO_ENABLE off, so that no parent gates itself under a child still coming up. A
+ * domain that doesn't follow is taken to 0 first on later passes.
+ */
+static void t6001_domain_on(unsigned int i, unsigned long *seen)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	struct t6000_domain *d = &t6000_domains[i];
+	u32 saved = d->saved, cur, val;
+
+	/* Not this restore's to write, so nothing to wait for */
+	if (!t6001_domain_restored(d)) {
+		__set_bit(i, seen);
+		return;
+	}
+	if (!t6001_parents_ready(&t6001_deps[i], seen)) {
+		t->domains_stuck++;
+		return;
+	}
+	cur = readl(d->reg);
+	if (((cur ^ saved) & T6000_PS_MIN) || (cur & PS_AUTO_ENABLE)) {
+		writel((cur & ~(T6000_PS_LATCHES | T6000_PS_MIN | PS_AUTO_ENABLE)) |
+		       (saved & T6000_PS_MIN), d->reg);
+		cur = readl(d->reg);
+	}
+	if (FIELD_GET(PS_TARGET, cur) != FIELD_GET(PS_TARGET, saved) ||
+	    FIELD_GET(PS_ACTUAL, cur) < FIELD_GET(PS_ACTUAL, saved)) {
+		cur &= ~(T6000_PS_LATCHES | PS_AUTO_ENABLE | PS_TARGET | T6000_PS_AUTO);
+		cur |= saved & T6000_PS_AUTO;
+		if (t->domain_pass && !FIELD_GET(PS_ACTUAL, cur)) {
+			writel(cur & ~PS_ACTUAL, d->reg);
+			udelay(T6001_DOMAIN_ZERO_US);
+		}
+		writel(cur | (saved & PS_TARGET), d->reg);
+		readl_poll_timeout_atomic(d->reg, val, FIELD_GET(PS_ACTUAL, val) >=
+					  FIELD_GET(PS_ACTUAL, saved), 10, 20000);
+		cur = readl(d->reg);
+	}
+	if ((cur & T6000_PS_RESET) && !(saved & T6000_PS_RESET) && FIELD_GET(PS_ACTUAL, cur)) {
+		writel(cur & ~(T6000_PS_RESET | T6000_PS_BUSY | PS_FLAGS | PS_ACTUAL), d->reg);
+		udelay(1);
+		cur = readl(d->reg);
+	}
+	if (t6001_domain_ready(d, cur))
+		__set_bit(i, seen);
+	else
+		t->domains_stuck++;
+}
+
+/* T6001, second phase, children first: AUTO_ENABLE back on each domain that had it */
+static void t6001_domains_auto_enable(void)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	unsigned int i;
+	u32 cur;
+
+	for (i = t->ndomains; i-- > 0;) {
+		struct t6000_domain *d = &t6000_domains[t6001_order[i]];
+		u32 saved = d->saved;
+
+		if (!t6001_domain_restored(d) || !(saved & PS_AUTO_ENABLE))
+			continue;
+		cur = readl(d->reg);
+		if (!(cur & PS_AUTO_ENABLE))
+			writel((cur & ~(T6000_PS_LATCHES | PS_ACTUAL)) | PS_AUTO_ENABLE, d->reg);
+	}
+}
+
 /* Until every domain is back, or T6000_DOMAIN_PASSES passes 10 ms apart */
 static void t6000_domains_restore(void)
 {
@@ -833,11 +1282,17 @@ static void t6000_domains_restore(void)
 		t->domain_pass = pass;
 		t->domains_stuck = 0;
 		bitmap_zero(seen, T6000_DOMAINS_MAX);
-		for (i = 0; i < t->ndomains; i++)
-			t6000_domain_on(i, 0, seen);
+		for (i = 0; i < t->ndomains; i++) {
+			if (t->is_t6001)
+				t6001_domain_on(t6001_order[i], seen);
+			else
+				t6000_domain_on(i, 0, seen);
+		}
 		if (!t->domains_stuck)
 			break;
 	}
+	if (t->is_t6001)
+		t6001_domains_auto_enable();
 }
 
 static void t6000_domains_cleanup(void *data)
@@ -853,11 +1308,21 @@ static void t6000_domains_cleanup(void *data)
 	t->ndomain_blocks = 0;
 }
 
+static bool t6001_pmp_powered(struct apple_sleep *s)
+{
+	u32 mask = PS_ACTUAL | T6000_PS_BUSY | T6000_PS_RESET;
+
+	return (readl(s->ps + T6000_PS_PMP) & mask) == PS_ACTUAL &&
+	       (readl(s->ps + T6000_PS_PMS_SRAM) & mask) == PS_ACTUAL;
+}
+
 static int t6000_sleep_map_regs(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 	static const char *const acc_names[T6000_ACCS] = { "acc0", "acc1", "acc2" };
-	static const char *const amcc_names[T6000_AMCCS] = { "amcc0", "amcc1", "amcc2", "amcc3" };
+	static const char *const amcc_names[T6001_AMCCS] = {
+		"amcc0", "amcc1", "amcc2", "amcc3", "amcc4", "amcc5", "amcc6", "amcc7",
+	};
 	struct resource res, ps_east, ps_aon, amcc;
 	struct device_node *np;
 	unsigned int i, j, a, k;
@@ -866,6 +1331,20 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	memset(t, 0, sizeof(*t));
 	memset(t6000_domain_blocks, 0, sizeof(t6000_domain_blocks));
 	memset(t6000_domains, 0, sizeof(t6000_domains));
+
+	t->is_t6001 = of_device_is_compatible(s->dev->of_node, "apple,t6001-sleep");
+	/* Never enter the T6000 profile through a mixed compatible list. */
+	if (t->is_t6001 && of_device_is_compatible(s->dev->of_node, "apple,t6000-sleep"))
+		return -EINVAL;
+	t->amccs = t->is_t6001 ? T6001_AMCCS : T6000_AMCCS;
+	t->clusters_valid = t->is_t6001 ? T6001_CLUSTERS_VALID : T6000_CLUSTERS_VALID;
+	if (t->is_t6001) {
+		t->ps_south = t6000_map(s, "ps-south", &res);
+		if (IS_ERR(t->ps_south))
+			return dev_err_probe(s->dev, PTR_ERR(t->ps_south),
+					     "invalid South PMGR window\n");
+		t->block_start[T6001_PS_SOUTH] = res.start;
+	}
 
 	s->ps = t6000_map(s, "ps", &s->ps_res);
 	t->ps_east = t6000_map(s, "ps-east", &ps_east);
@@ -902,15 +1381,19 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 			return dev_err_probe(s->dev, PTR_ERR(t->acc[i]), "no %s registers\n",
 					     acc_names[i]);
 	}
-	for (a = 0; a < T6000_AMCCS; a++) {
+	for (a = 0; a < t->amccs; a++) {
 		t->amcc[a] = t6000_map(s, amcc_names[a], &amcc);
 		if (IS_ERR(t->amcc[a]))
 			return dev_err_probe(s->dev, PTR_ERR(t->amcc[a]), "no %s registers\n",
 					     amcc_names[a]);
-		/* Its DCS channel blocks, above the controller's own: left alone if unmapped */
-		for (k = 0; k < T6000_DCS_PER_AMCC; k++)
+		/* Keep optional DCS mappings on T6000. Require all 32 on T6001. */
+		for (k = 0; k < T6000_DCS_PER_AMCC; k++) {
 			t->dcs_block[a][k] = t6000_ioremap(s, amcc.start + T6000_DCS_BLOCK(k),
 							   T6000_DCS_BLOCK_LEN);
+			if (t->is_t6001 && !t->dcs_block[a][k])
+				return dev_err_probe(s->dev, -ENOMEM, "cannot map AMCC%u DCS%u\n",
+						     a, k);
+		}
 	}
 
 	/*
@@ -920,17 +1403,37 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t6000_disp_bridge_pa); i++)
 		t->disp_bridge[i] = t6000_ioremap(s, t6000_disp_bridge_pa[i], T6000_BRIDGE_LEN);
 	t->gfx_bridge = t6000_ioremap(s, T6000_GFX_BRIDGE_PA, T6000_BRIDGE_LEN);
+	if (t->is_t6001) {
+		for (i = 0; i < ARRAY_SIZE(t6001_south_bridge_pa); i++) {
+			t->south_bridge[i] = t6000_ioremap(s, t6001_south_bridge_pa[i],
+							   T6000_BRIDGE_LEN);
+			if (!t->south_bridge[i])
+				return dev_err_probe(s->dev, -ENOMEM, "cannot map bridge %#llx\n",
+						     t6001_south_bridge_pa[i]);
+		}
+		t->disp2_gate = t6000_ioremap(s, T6001_DISP2_GATE_PA, 4);
+		if (!t->disp2_gate)
+			return dev_err_probe(s->dev, -ENOMEM, "cannot map the DISP2 TVM\n");
+	}
 	t->afr_gate = t6000_ioremap(s, T6000_AFR_GATE, 4);
 	t->nub_clkgen = t6000_ioremap(s, T6000_NUB_CLKGEN_PA, 4);
 	for (i = 0; i < ARRAY_SIZE(t6000_sio_stop_pa); i++)
 		t->sio_stop[i] = t6000_ioremap(s, t6000_sio_stop_pa[i], 4);
 	for (i = 0; i < ARRAY_SIZE(t6000_quiesce_zero_pa); i++)
 		t->zero[i] = t6000_ioremap(s, t6000_quiesce_zero_pa[i], 4);
+	for (j = 0; t->is_t6001 && j < ARRAY_SIZE(t6001_quiesce_zero_pa); j++, i++) {
+		t->zero[i] = t6000_ioremap(s, t6001_quiesce_zero_pa[j], 4);
+		if (!t->zero[i])
+			return dev_err_probe(s->dev, -ENOMEM, "cannot map quiesce word %#llx\n",
+					     t6001_quiesce_zero_pa[j]);
+	}
 
 	s->driver_down = devm_bitmap_zalloc(s->dev, resource_size(&s->ps_res) / 4, GFP_KERNEL);
 	if (!s->driver_down)
 		return -ENOMEM;
 
+	if (t->is_t6001 && !t6001_pmp_powered(s))
+		return dev_err_probe(s->dev, -EIO, "PMP or its SRAM unavailable\n");
 	t->pmp_dapf = t6000_ioremap(s, T6000_PMP_DAPF,
 				    T6000_PMP_DAPF_ENTRIES * T6000_PMP_DAPF_STRIDE);
 	if (t->pmp_dapf) {
@@ -961,10 +1464,16 @@ static int t6000_sleep_map_regs(struct apple_sleep *s)
 		t->fabric_ps = t6000_ioremap(s, res.start, 4);
 	of_node_put(np);
 
-	t6000_domains_init(s);
 	ret = devm_add_action_or_reset(s->dev, t6000_domains_cleanup, NULL);
 	if (ret)
 		return ret;
+	if (t->is_t6001) {
+		ret = t6001_domains_init(s);
+		if (ret)
+			return dev_err_probe(s->dev, ret, "invalid T6001 PMGR domain graph\n");
+	} else {
+		t6000_domains_init(s);
+	}
 
 	ret = apple_sleep_alloc_books(s);
 	if (ret)
@@ -1181,7 +1690,13 @@ static int t6000_sleep_begin(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 
+	if (t->is_t6001) {
+		t->drain_polled = false;
+		t->drain_timeouts = 0;
+	}
 	t->ptd_sleep_set = false;
+	t->afr_cluster_valid = false;
+	t->disp2_cluster_valid = false;
 	if (s->dry_run)
 		return 0;
 	/* The display drivers power their domains off in their own suspend. */
@@ -1199,11 +1714,143 @@ static void t6000_before_enclave(struct apple_sleep *s)
 	sleep_note(s, 0x29);
 }
 
+/*
+ * T6001's South display blocks (dispext2, dispext3) and its DISPLAY2 complex (cl[7]). Linux
+ * leaves them uninitialised at boot while cl[7] reads 0x2f, so the complexes' step leaves
+ * cl[7] BUSY (0x10) and the commit never completes. As macOS 27.2, without the South
+ * AXI2AF setups: cl[7] and the DISP2 TVM up, dispext2
+ * and dispext3 raised with PMP requests 29 and 30, dispext3 then dispext2 lowered (their
+ * firmware's sub-domains, PMP request, CPU, bridge handshake while the front end has power,
+ * front end), the TVM cleared, and cl[7] to 0.
+ */
+#define T6001_PSW(en, auto_st, min_st, flags, actual, target) \
+	(((en) ? PS_AUTO_ENABLE : 0) | FIELD_PREP_CONST(T6000_PS_AUTO, (auto_st)) | \
+	 FIELD_PREP_CONST(T6000_PS_MIN, (min_st)) | FIELD_PREP_CONST(PS_FLAGS, (flags)) | \
+	 FIELD_PREP_CONST(PS_ACTUAL, (actual)) | FIELD_PREP_CONST(PS_TARGET, (target)))
+
+static const struct t6001_south_disp {
+	u16 fe, cpu0;
+	u64 request;
+	/* BE's children, BE and DSC: off in this order, before the CPU and front end */
+	u16 sub[6];
+} t6001_south_disp[2] = {
+	{ 0x1d0, 0x1e8, BIT_ULL(29), { 0x208, 0x1e0, 0x1f0, 0x1f8, 0x200, 0x1d8 } },
+	{ 0x210, 0x228, BIT_ULL(30), { 0x248, 0x220, 0x230, 0x238, 0x240, 0x218 } },
+};
+
+/* The sub-domains whose off word keeps an auto state of on */
+static const bool t6001_south_sub_auto[6] = { false, false, true, true, true, false };
+
+static void t6001_south_disp_raise(struct t6000_sleep *t, unsigned int n, u32 *stuck)
+{
+	const struct t6001_south_disp *sd = &t6001_south_disp[n];
+	void __iomem *fe = t->ps_south + sd->fe, *cpu = t->ps_south + sd->cpu0;
+	u32 val;
+
+	writel(T6001_PSW(0, 0, 0, 0, 0, 0xf), fe);
+	if (readl_poll_timeout_atomic(fe, val, FIELD_GET(PS_ACTUAL, val) == 0xf, 1, 50000))
+		*stuck |= BIT(4 * n + 1);
+	writel(T6001_PSW(1, 0, 0, 0, 0, 0xf), fe);
+	writel(T6001_PSW(0, 0xf, 4, 0, 0, 0), cpu);
+	writel(T6001_PSW(0, 0xf, 4, 0, 0, 0xf), cpu);
+	writel(T6001_PSW(1, 0xf, 4, 0, 0, 0xf), cpu);
+	if (t6000_ptd_request(sd->request, true))
+		*stuck |= BIT(4 * n + 2);
+	if (readl_poll_timeout_atomic(cpu, val, FIELD_GET(PS_ACTUAL, val) == 0xf, 1, 50000))
+		*stuck |= BIT(4 * n + 3);
+}
+
+static void t6001_south_disp_lower(struct t6000_sleep *t, unsigned int n, u32 *stuck)
+{
+	const struct t6001_south_disp *sd = &t6001_south_disp[n];
+	void __iomem *fe = t->ps_south + sd->fe, *cpu = t->ps_south + sd->cpu0;
+	unsigned int i;
+	u32 val;
+
+	for (i = 0; i < ARRAY_SIZE(sd->sub); i++) {
+		void __iomem *r = t->ps_south + sd->sub[i];
+
+		writel(T6001_PSW(0, 0, 0, 3, 0, 0) |
+		       (t6001_south_sub_auto[i] ? FIELD_PREP_CONST(T6000_PS_AUTO, 0xf) : 0), r);
+		if (readl_poll_timeout_atomic(r, val, !FIELD_GET(PS_ACTUAL, val), 1, 10000))
+			*stuck |= BIT(8 + 8 * n + i);
+	}
+	if (t6000_ptd_request(sd->request, false))
+		*stuck |= BIT(8 + 8 * n + 6);
+	writel(T6001_PSW(0, 0xf, 4, 0, 0xf, 0xf), cpu);
+	writel(T6001_PSW(0, 0xf, 4, 3, 0xf, 0), cpu);
+	if (readl_poll_timeout_atomic(cpu, val, !FIELD_GET(PS_ACTUAL, val), 1, 10000))
+		*stuck |= BIT(8 + 8 * n + 7);
+	if (t->south_bridge[n] && FIELD_GET(PS_ACTUAL, readl(fe)))
+		t6000_bridge_quiesce(t->south_bridge[n]);
+	writel(T6001_PSW(0, 0, 0, 3, 0xf, 0), fe);
+	if (readl_poll_timeout_atomic(fe, val, !FIELD_GET(PS_ACTUAL, val), 1, 10000))
+		*stuck |= BIT(24 + n);
+}
+
+/*
+ * Returns -ETIMEDOUT if a South display word, a PTD request or cl[7] did not settle: the
+ * caller stops before the commit, which would otherwise wait on it until the watchdog.
+ */
+static int t6001_sleep_disp2_down(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	void __iomem *cl7;
+	u32 val, pre, stuck = 0;
+
+	if (!t->is_t6001 || !t->ps_south || !t->disp2_gate || !s->cluster || !t->ptd)
+		return 0;
+	cl7 = s->cluster + 4 * T6001_CLUSTER_DISPLAY2;
+	pre = readl(cl7);
+	/* The commit reads cl[7] at 0 after this: the wake puts back this value instead. */
+	t->disp2_cluster_before = pre;
+	t->disp2_cluster_valid = true;
+	writel(CLUSTER_ON, cl7);
+	if (readl_poll_timeout_atomic(cl7, val, val & CLUSTER_UP_DONE, 1, 50000))
+		stuck |= BIT(0);
+	writel(CLUSTER_ON | CLUSTER_UP_DONE, cl7);
+	writel(1, t->disp2_gate);
+	readl(t->disp2_gate);
+
+	t6001_south_disp_raise(t, 0, &stuck);
+	t6001_south_disp_raise(t, 1, &stuck);
+	t6001_south_disp_lower(t, 1, &stuck);
+	t6001_south_disp_lower(t, 0, &stuck);
+
+	writel(0, t->disp2_gate);
+	readl(t->disp2_gate);
+	writel(0, cl7);
+	if (readl_poll_timeout_atomic(cl7, val, !(val & T6000_CLUSTER_PS_BUSY), 1, 10000))
+		stuck |= BIT(31);
+	t->disp2_down_after = val;
+	t->disp2_down_stuck = stuck;
+	t->disp2_down_fe[0] = readl(t->ps_south + 0x1d0);
+	t->disp2_down_fe[1] = readl(t->ps_south + 0x1e8);
+	t->disp2_down_fe[2] = readl(t->ps_south + 0x210);
+	t->disp2_down_fe[3] = readl(t->ps_south + 0x228);
+	t->disp2_down_report = true;
+	return stuck ? -ETIMEDOUT : 0;
+}
+
+static void t6001_report_disp2(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	if (t->disp2_down_report)
+		dev_info(s->dev, "T6001: disp2 down: cl7 %#x -> %#x, stuck %#x, e2 %#x/%#x, e3 %#x/%#x\n",
+			 t->disp2_cluster_before, t->disp2_down_after, t->disp2_down_stuck,
+			 t->disp2_down_fe[0], t->disp2_down_fe[1], t->disp2_down_fe[2],
+			 t->disp2_down_fe[3]);
+	if (t->disp2_wake_report)
+		dev_info(s->dev, "T6001: disp2 wake: cl7 back to %#x (before %#x)\n",
+			 t->disp2_wake_after, t->disp2_wake_before);
+	t->disp2_down_report = false;
+	t->disp2_wake_report = false;
+}
+
 static int t6000_sleep_display_off(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
 	unsigned int k, i;
 	u32 val, stuck = 0;
+	int ret;
 
 	/* Before anything in .enter touches the hardware */
 	t6000_wdt_arm(s, 20);
@@ -1269,11 +1916,19 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 		if (readl_poll_timeout_atomic(reg, val, !FIELD_GET(PS_ACTUAL, val), 1, 10000))
 			stuck |= BIT(i);
 	}
-
 	/* Past the enclave's stop: the caller cannot refuse the sleep any more, and stops here. */
 	if (stuck) {
 		dev_err(s->dev, "T6000: display power words still on (mask %#x)\n", stuck);
 		return -EBUSY;
+	}
+	if (t->is_t6001) {
+		ret = t6001_sleep_disp2_down(s, t);
+		if (ret) {
+			dev_err(s->dev, "T6001: disp2 down did not settle: cl7 %#x -> %#x, stuck %#x\n",
+				t->disp2_cluster_before, t->disp2_down_after,
+				t->disp2_down_stuck);
+			return ret;
+		}
 	}
 	t6000_wdt_arm(s, 80);
 	return 0;
@@ -1341,8 +1996,117 @@ static int t6000_display_cycle(struct apple_sleep *s, unsigned int display)
 	return ret ?: back;
 }
 
+/*
+ * Require a complete, unchanged boot snapshot before commit. Only on wake
+ * may a previously active entry or the reset vector need restoring.
+ */
+static bool t6001_pmp_matches(struct t6000_sleep *t, bool allow_lost)
+{
+	unsigned int i, j;
+	u64 vector;
+
+	if (!t->pmp_iorvbar || !t->pmp_iorvbar_valid ||
+	    !(t->pmp_iorvbar_saved & T6000_PMP_IORVBAR_VALID) ||
+	    !t->pmp_dapf || !t->pmp_dapf_n || t->pmp_dapf_n > T6000_PMP_DAPF_ENTRIES)
+		return false;
+	vector = readq(t->pmp_iorvbar);
+	if (vector != t->pmp_iorvbar_saved && (!allow_lost || (vector & T6000_PMP_IORVBAR_VALID)))
+		return false;
+	for (i = 0; i < T6000_PMP_DAPF_ENTRIES; i++) {
+		void __iomem *entry = t->pmp_dapf + i * T6000_PMP_DAPF_STRIDE;
+		u32 control = readl(entry);
+
+		if (i >= t->pmp_dapf_n) {
+			if (control & T6001_PMP_DAPF_ENABLE)
+				return false;
+			continue;
+		}
+		if (!(t->pmp_dapf_saved[i][0] & T6000_PMP_DAPF_IN_USE))
+			return false;
+		if (allow_lost && !(control & T6001_PMP_DAPF_ENABLE))
+			continue;
+		if (control != t->pmp_dapf_saved[i][0])
+			return false;
+		for (j = 1; j < T6000_PMP_DAPF_WORDS; j++)
+			if (readl(entry + 4 * j) != t->pmp_dapf_saved[i][j])
+				return false;
+	}
+	return true;
+}
+
+static int t6001_pmp_check(struct apple_sleep *s)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	struct apple_sleep_coproc *pmp = NULL;
+	unsigned int i;
+
+	t->pmp = NULL;
+	for (i = 0; i < SLEEP_COPROCS; i++) {
+		struct apple_sleep_coproc *c = &apple_sleep_coprocs[i];
+
+		if (!c->dev || !of_device_is_compatible(c->dev->of_node, "apple,t6000-pmp-v2"))
+			continue;
+		if (pmp || !c->ready || c->stopped || c->wake_err || !c->asc || !c->last_stop)
+			return -EBUSY;
+		pmp = c;
+	}
+	if (!pmp)
+		return -ENODEV;
+	if (!t6001_pmp_powered(s) || !t6001_pmp_matches(t, false))
+		return -EIO;
+	t->pmp = pmp;
+	return 0;
+}
+
+/*
+ * Before SEP, reading only: a complex in a transition or a domain that keeps one on would
+ * be committed into as a kept complex. Refuse while every step can still be undone.
+ */
+static int t6001_precommit_check(struct apple_sleep *s)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	const struct t6000_ps_word *word;
+	unsigned int i;
+	u32 val;
+
+	for (i = 0; i < T6000_CLUSTERS; i++) {
+		if (!(t->clusters_valid & BIT(i)) || (T6000_CLUSTERS_CPU & BIT(i)))
+			continue;
+		if (readl_poll_timeout_atomic(s->cluster + 4 * i, val,
+					      !(val & T6000_CLUSTER_PS_BUSY), 1, 10000)) {
+			dev_warn(s->dev, "T6001: complex %u busy: cluster+%#x reads %#x\n",
+				 i, 4 * i, val);
+			return -EBUSY;
+		}
+	}
+
+	for (i = 0; i < ARRAY_SIZE(t6001_precommit_words); i++) {
+		if (!(t->clusters_valid & BIT(t6001_precommit_words[i].cluster)))
+			continue;
+		for (word = t6001_precommit_words[i].words; word->offset; word++) {
+			val = readl(t6000_ps_reg(s, *word));
+			if (!FIELD_GET(PS_ACTUAL, val))
+				continue;
+			dev_warn(s->dev, "T6001: complex %u held: %s word %s+%#x reads %#x\n",
+				 t6001_precommit_words[i].cluster, t6001_precommit_words[i].what,
+				 t6001_block_names[word->block], word->offset, val);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
 static int t6000_sleep_final_check(struct apple_sleep *s)
 {
+	if (t6000_sleep.is_t6001) {
+		int ret = t6001_precommit_check(s);
+
+		if (!ret)
+			ret = t6001_pmp_check(s);
+		if (ret)
+			return ret;
+	}
+
 	/*
 	 * An armed IRQ or FIQ that arrived after local interrupts were disabled would
 	 * otherwise race the irreversible SEP/display/SMC/PMP stops and keep the final WFI
@@ -1405,10 +2169,32 @@ static void t6000_sleep_undo_regs(struct apple_sleep *s)
 	}
 }
 
+static bool t6000_gate_off(struct apple_sleep *s, const struct t6000_ps_word *word)
+{
+	for (; word->offset; word++)
+		if (FIELD_GET(PS_ACTUAL, readl(t6000_ps_reg(s, *word))))
+			return false;
+	return true;
+}
+
 /* A complex's target goes off only with every domain it powers reading off. */
 static bool t6000_cluster_gate_ok(struct apple_sleep *s, unsigned int cluster)
 {
 	const struct t6000_ps_word *word;
+
+	if (t6000_sleep.is_t6001) {
+		switch (cluster) {
+		case T6001_CLUSTER_ANE1:
+			return t6000_gate_off(s, t6001_gate_ane1);
+		case T6001_CLUSTER_DISPLAY2:
+			return t6000_gate_off(s, t6001_gate_display2);
+		case T6000_CLUSTER_AFR:
+		case T6000_CLUSTER_AVEMSR:
+			if (!t6000_gate_off(s, t6001_gate_media))
+				return false;
+			break;
+		}
+	}
 
 	switch (cluster) {
 	case T6000_CLUSTER_ANE0:
@@ -1427,10 +2213,7 @@ static bool t6000_cluster_gate_ok(struct apple_sleep *s, unsigned int cluster)
 		return true;
 	}
 
-	for (; word->offset; word++)
-		if (FIELD_GET(PS_ACTUAL, readl(t6000_ps_reg(s, *word))))
-			return false;
-	return true;
+	return t6000_gate_off(s, word);
 }
 
 static bool t6000_dcs_set(u32 state)
@@ -1569,6 +2352,10 @@ static void t6000_commit_late_state(struct apple_sleep *s)
 		writel(t6000_ps_commit_state[i].value,
 		       t6000_block(s, t6000_ps_commit_state[i].block) +
 		       t6000_ps_commit_state[i].offset);
+	for (i = 0; t->is_t6001 && i < ARRAY_SIZE(t6001_ps_commit_state); i++)
+		writel(t6001_ps_commit_state[i].value,
+		       t6000_block(s, t6001_ps_commit_state[i].block) +
+		       t6001_ps_commit_state[i].offset);
 
 	for (i = 0; i < ARRAY_SIZE(t6000_clkgen_late_mux); i++) {
 		void __iomem *reg = t->clkgen + t6000_clkgen_late_mux[i].offset;
@@ -1634,7 +2421,7 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 
 	/* 1. The memory controllers: enable DCS low-power gating, then drain */
 	t->mcc_done = true;
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		for (i = 0; i < T6000_DCS_PER_AMCC; i++)
 			if (t->dcs_block[a][i]) {
 				t->dcs_ctl_saved[a][i] =
@@ -1642,19 +2429,23 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 				writel(t->dcs_ctl_saved[a][i] | T6000_DCS_CTL_LP,
 				       t->dcs_block[a][i] + T6000_DCS_CTL);
 			}
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(1, t->amcc[a] + T6000_AMCC_LOCK);
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(0, t->amcc[a] + T6000_AMCC_DRAIN_CTL);
-	for (a = 0; a < T6000_AMCCS; a++)
+	for (a = 0; a < t->amccs; a++)
 		writel(0, t->amcc[a] + T6000_AMCC_LOCK);
-	for (a = 0; a < T6000_AMCCS; a++)
-		readl_poll_timeout_atomic(t->amcc[a] + T6000_AMCC_DRAIN_COUNT, val, !val,
-					  1, 20000);
+	/* After commit: record only. Do not log, retry or change the sequence. */
+	for (a = 0; a < t->amccs; a++)
+		if (readl_poll_timeout_atomic(t->amcc[a] + T6000_AMCC_DRAIN_COUNT, val,
+					      !val, 1, 20000) && t->is_t6001)
+			t->drain_timeouts |= BIT(a);
+	if (t->is_t6001)
+		t->drain_polled = t->amccs == T6001_AMCCS;
 
 	/* 2. The error handlers, counters and voltage monitors */
 	t->zeros_done = true;
-	for (i = 0; i < ARRAY_SIZE(t6000_quiesce_zero_pa); i++) {
+	for (i = 0; i < ARRAY_SIZE(t->zero); i++) {
 		if (!t->zero[i])
 			continue;
 		t->zero_saved[i] = readl(t->zero[i]);
@@ -1722,7 +2513,7 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 	for (i = 1; i < T6000_CLUSTERS; i++) {
 		void __iomem *reg = s->cluster + 4 * i;
 
-		if (!(T6000_CLUSTERS_VALID & BIT(i)))
+		if (!(t->clusters_valid & BIT(i)))
 			continue;
 		if (!t6000_cluster_gate_ok(s, i)) {
 			t->clusters_kept |= BIT(i);
@@ -1731,10 +2522,15 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 		t->cluster_saved[i] = readl(reg);
 		writel(t->cluster_saved[i] & ~T6000_CLUSTER_PS_TARGET, reg);
 		t->cluster_written |= BIT(i);
-		if (!(T6000_CLUSTERS_CPU & BIT(i)))
-			readl_poll_timeout_atomic(reg, val, !(val & T6000_CLUSTER_PS_BUSY),
-						  1, 10000);
+		if (!(T6000_CLUSTERS_CPU & BIT(i)) &&
+		    readl_poll_timeout_atomic(reg, val, !(val & T6000_CLUSTER_PS_BUSY),
+					      1, 10000))
+			t->clusters_kept |= BIT(i);
 	}
+	/* No refusal past SEP: a logged panic, never a commit into a held complex */
+	if (t->is_t6001 && (t->clusters_kept || (t->incomplete & T6001_INCOMPLETE_FATAL)))
+		panic("T6001: complexes %#x kept, incomplete %#x\n", t->clusters_kept,
+		      t->incomplete);
 
 	sleep_note(s, 0x78);
 	/*
@@ -1802,10 +2598,52 @@ skip_pll:
 	t6000_wdt_arm(s, 150);
 }
 
+static void t6000_pmp_restore(struct apple_sleep *s)
+{
+	struct t6000_sleep *t = &t6000_sleep;
+	unsigned int i, j;
+
+	if (t->is_t6001) {
+		if (!t->pmp || t->pmp->wake_err)
+			return;
+		/* Block resume_early until the restart state has been checked. */
+		t->pmp->wake_err = -EIO;
+		if (!t->pmp->stopped || t->pmp->stop_ret || !t6001_pmp_powered(s) ||
+		    !t6001_pmp_matches(t, true))
+			return;
+	}
+	for (i = 0; t->pmp_dapf && i < t->pmp_dapf_n; i++) {
+		void __iomem *entry = t->pmp_dapf + i * T6000_PMP_DAPF_STRIDE;
+
+		if (t->is_t6001 && (readl(entry) & T6001_PMP_DAPF_ENABLE))
+			continue;
+		for (j = 1; j < T6000_PMP_DAPF_WORDS; j++)
+			writel(t->pmp_dapf_saved[i][j], entry + 4 * j);
+		/* Do not enable a T6001 entry with a partial payload. */
+		if (t->is_t6001) {
+			for (j = 1; j < T6000_PMP_DAPF_WORDS; j++)
+				if (readl(entry + 4 * j) != t->pmp_dapf_saved[i][j])
+					return;
+			if (readl(entry) & T6001_PMP_DAPF_ENABLE)
+				return;
+		}
+		writel(t->pmp_dapf_saved[i][0], entry);
+		if (t->is_t6001)
+			for (j = 0; j < T6000_PMP_DAPF_WORDS; j++)
+				if (readl(entry + 4 * j) != t->pmp_dapf_saved[i][j])
+					return;
+	}
+	if (t->pmp_iorvbar_valid &&
+	    !(readq(t->pmp_iorvbar) & T6000_PMP_IORVBAR_VALID))
+		writeq(t->pmp_iorvbar_saved, t->pmp_iorvbar);
+	if (t->is_t6001 && t6001_pmp_powered(s) && t6001_pmp_matches(t, false))
+		t->pmp->wake_err = 0;
+}
+
 static void t6000_sleep_wake(struct apple_sleep *s)
 {
 	struct t6000_sleep *t = &t6000_sleep;
-	unsigned int a, i, j, r;
+	unsigned int a, i, r;
 	u32 val;
 	u64 qval;
 
@@ -1826,7 +2664,7 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 
 	/* The DCS channels' control as before the commit */
 	if (t->mcc_done) {
-		for (a = 0; a < T6000_AMCCS; a++)
+		for (a = 0; a < t->amccs; a++)
 			for (i = 0; i < T6000_DCS_PER_AMCC; i++)
 				if (t->dcs_block[a][i])
 					writel(t->dcs_ctl_saved[a][i],
@@ -1887,12 +2725,40 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 		    !(t->cluster_saved[i] & T6000_CLUSTER_PS_TARGET)) {
 			if ((readl(reg) ^ t->afr_cluster_before) & T6000_CLUSTER_PS_TARGET)
 				writel(t->afr_cluster_before, reg);
+		} else if (t->is_t6001 && i == T6001_CLUSTER_DISPLAY2 &&
+			   t->disp2_cluster_valid &&
+			   !(t->cluster_saved[i] & T6000_CLUSTER_PS_TARGET)) {
+			/*
+			 * As AFR: cl[7] was already 0 when the commit read it, after
+			 * t6001_sleep_disp2_down(). A quiesce restore of 0 leaves the next
+			 * sleep's disp2 down to start from a complex the boot never left.
+			 */
+			if ((readl(reg) ^ t->disp2_cluster_before) & T6000_CLUSTER_PS_TARGET)
+				writel(t->disp2_cluster_before, reg);
 		} else {
 			writel(t->cluster_saved[i], reg);
 		}
 		readl_poll_timeout_atomic(reg, val, !(val & T6000_CLUSTER_PS_BUSY), 1, 10000);
 	}
+	/* cl[7] lowered by disp2 down but kept out of the commit's step 6: back as well */
+	if (t->is_t6001 && t->disp2_cluster_valid && s->cluster &&
+	    !(t->cluster_written & BIT(T6001_CLUSTER_DISPLAY2))) {
+		void __iomem *reg = s->cluster + 4 * T6001_CLUSTER_DISPLAY2;
+
+		if ((readl(reg) ^ t->disp2_cluster_before) & T6000_CLUSTER_PS_TARGET) {
+			writel(t->disp2_cluster_before, reg);
+			readl_poll_timeout_atomic(reg, val, !(val & T6000_CLUSTER_PS_BUSY),
+						  1, 10000);
+		}
+	}
+	if (t->is_t6001 && t->disp2_cluster_valid && s->cluster) {
+		t->disp2_wake_before = t->disp2_cluster_before;
+		t->disp2_wake_after = readl(s->cluster + 4 * T6001_CLUSTER_DISPLAY2);
+		t->disp2_wake_report = true;
+	}
 	t->cluster_written = 0;
+	t->afr_cluster_valid = false;
+	t->disp2_cluster_valid = false;
 
 	if (t->afr_done) {
 		writel(t->afr_saved, s->ps + T6000_PS_AFR);
@@ -1939,7 +2805,7 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	}
 
 	if (t->zeros_done) {
-		for (i = ARRAY_SIZE(t6000_quiesce_zero_pa); i-- > 0;)
+		for (i = ARRAY_SIZE(t->zero); i-- > 0;)
 			if (t->zero[i])
 				writel(t->zero_saved[i], t->zero[i]);
 		t->zeros_done = false;
@@ -1962,18 +2828,7 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	/* Every other PMGR domain that was on, back on */
 	t6000_domains_restore();
 
-	/* The PMP's address filter and reset vector, before its driver restarts it */
-	for (i = 0; t->pmp_dapf && i < t->pmp_dapf_n; i++) {
-		void __iomem *entry = t->pmp_dapf + i * T6000_PMP_DAPF_STRIDE;
-
-		for (j = 1; j < T6000_PMP_DAPF_WORDS; j++)
-			writel(t->pmp_dapf_saved[i][j], entry + 4 * j);
-		writel(t->pmp_dapf_saved[i][0], entry);
-	}
-	if (t->pmp_iorvbar_valid &&
-	    !(readq(t->pmp_iorvbar) & T6000_PMP_IORVBAR_VALID))
-		writeq(t->pmp_iorvbar_saved, t->pmp_iorvbar);
-
+	t6000_pmp_restore(s);
 	t6000_nco_restore();
 
 	/* SEP's domain up before its DART resumes: automatic state and target 0xf */
@@ -2027,6 +2882,27 @@ static void t6000_report_incomplete(struct apple_sleep *s)
 	t->clusters_kept = 0;
 }
 
+/* .finish can run twice and also runs on refusal. Consume each sample once. */
+static void t6001_report_drain(struct apple_sleep *s, struct t6000_sleep *t)
+{
+	unsigned int mask = t->drain_timeouts;
+	bool polled = t->drain_polled;
+
+	t->drain_polled = false;
+	t->drain_timeouts = 0;
+	if (!polled || t->amccs != T6001_AMCCS || s->dry_run ||
+	    !s->entry_committed || !s->returned || !pm_resume_via_firmware() ||
+	    s->resumes_after <= s->resumes_before ||
+	    s->resumes_after - s->resumes_before != 1)
+		return;
+
+	/* One sampled count per AMCC. No claim about the other planes. */
+	if (mask)
+		dev_warn(s->dev, "T6001: AMCC drain poll timeout mask %#x\n", mask);
+	else
+		dev_info(s->dev, "T6001: no AMCC drain poll timed out\n");
+}
+
 /* At .wake and again at .end: what the entry changed in the PMP and the watchdog, once */
 static void t6000_sleep_finish(struct apple_sleep *s)
 {
@@ -2054,6 +2930,10 @@ static void t6000_sleep_finish(struct apple_sleep *s)
 	if (s->returned)
 		t6000_wdt_arm(s, T6000_WDT_RESUME_SECS);
 
+	if (t->is_t6001) {
+		t6001_report_disp2(s, t);
+		t6001_report_drain(s, t);
+	}
 	t6000_report_incomplete(s);
 	if (t->dcs_floors) {
 		dev_dbg(s->dev, "T6000: minimum state cleared in %u dcs power words at the first sleep\n",

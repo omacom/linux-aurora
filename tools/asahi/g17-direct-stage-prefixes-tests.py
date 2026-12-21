@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""Host test for staged and compute-prefixed renders on the G17 direct render path.
+"""Host test for staged, compute-prefixed, and 2-pair sibling renders on G17 render_direct.
 
-Compiles production `Pair::own_dependencies()` (`queue/render.rs`),
-`Registry::has_other_pair_dependencies()` (`runtime/render/dependencies.rs`),
+Compiles production `Pair::own_dependencies()` and `RenderDependencies::extend_render()`
+(`queue/render.rs`), `SiblingRenderDependencies` and
+`Registry::sibling_render_dependencies()` (`runtime/render/dependencies.rs`),
 and `Registry::render_dependencies()` (`runtime/render/submit.rs`), and
 inspects `render_direct()` / `lend_render()` (`runtime/render/direct.rs`) to
 verify:
-1. `render_direct()` admits both `stage_prefixes` and compute-prefixed renders.
-2. `lend_render()` checks `has_other_pair_dependencies()` before sampling host
+1. `render_direct()` admits staged, compute-prefixed, and 2-pair sibling renders.
+2. `lend_render()` snapshots sibling-pair prefix dependencies before sampling host
    growth, resolves both `tiling_wait_through[1]` and `wait_through[1]` across
    every compute queue owned by `owner` under the device mutex (returning
    `Ok(None)` on `EAGAIN` or non-zero recovery state), and `render_direct()`
-   copies those resolved dependencies into `RenderDependencies`.
-3. Direct-vs-mutex parity: when no sibling pair holds prefix-covered work,
-   `Pair::own_dependencies()` produces identical `(render, render_tiling,
-   tiling)` to `Registry::render_dependencies()` for both staged and plain
-   renders.
-4. Sibling-pair fallback: when another render pair of the same owner (either a
-   live resident pair or a borrowed pair via `borrowed_dependencies`) holds
-   work covered by `wait_through[0]` OR `tiling_wait_through[0]` (including a
-   live or borrowed sibling whose dependency belongs to the tiling prefix),
-   `has_other_pair_dependencies()` returns `true` so `lend_render()` falls back
-   to `Registry::render_dependencies()`, which captures the sibling's
-   dependencies that `Pair::own_dependencies()` alone cannot see.
+   merges the sibling snapshot and copies compute dependencies into
+   `RenderDependencies`.
+3. Direct-vs-mutex parity: on 1-pair and 2-pair setups (live resident sibling,
+   borrowed sibling via `borrowed_dependencies`, tiling-only prefix, staged and
+   fragment_barriers renders, and failed sibling predecessors), merging
+   `Pair::own_dependencies()` with `Registry::sibling_render_dependencies()`
+   produces identical `(render, render_tiling, tiling)` sets to
+   `Registry::render_dependencies()`.
 """
 import argparse
 import os
@@ -41,7 +38,7 @@ MUTATIONS = [
     'skip-tiling-prefix',
     'skip-compute-resolve',
     'skip-eagain-fallback',
-    'skip-other-pair-guard',
+    'skip-sibling-merge',
     'skip-borrowed-sibling',
     'skip-tiling-sibling',
 ]
@@ -67,7 +64,9 @@ def build_harness(mutation=None):
     own_fn = item(render_src, 'pub(crate) fn own_dependencies(')
     lend_fn = item(direct_src, 'fn lend_render(')
     direct_fn = item(direct_src, 'pub(in crate::g17::runtime) fn render_direct(')
-    other_fn = item(deps_src, 'pub(in crate::g17::runtime) fn has_other_pair_dependencies(')
+    sib_struct = item(deps_src, 'pub(in crate::g17::runtime) struct SiblingRenderDependencies')
+    sib_impl = item(deps_src, 'impl SiblingRenderDependencies {')
+    sib_fn = item(deps_src, 'pub(in crate::g17::runtime) fn sibling_render_dependencies(')
     reg_deps_fn = item(submit_src, 'fn render_dependencies(')
 
     if mutation == 'reject-staged':
@@ -90,19 +89,22 @@ def build_harness(mutation=None):
         old = 'Err(error) if error == EAGAIN => return Ok(None),'
         assert old in lend_fn
         lend_fn = lend_fn.replace(old, 'Err(error) if error == EAGAIN => return Err(error),', 1)
-    elif mutation == 'skip-other-pair-guard':
-        old = 'if self.queues.has_other_pair_dependencies(slot, owner, packet)? {'
-        assert old in lend_fn
-        lend_fn = lend_fn.replace(old, 'if false {', 1)
+    elif mutation == 'skip-sibling-merge':
+        old = 'loan.sibling.merge_into(&mut dependencies)?;'
+        assert old in direct_fn
+        direct_fn = direct_fn.replace(old, 'let _ = &loan.sibling;', 1)
     elif mutation == 'skip-borrowed-sibling':
         old = 'else if let Some(dependencies) = entry.borrowed_dependencies.as_ref() {'
-        assert old in other_fn
-        other_fn = other_fn.replace(old, 'else if false { let _ = entry.borrowed_dependencies.as_ref(); if let Some(dependencies) = None::<&BorrowedDeps> {', 1)
-        other_fn = other_fn.replace('                if !frontier.as_slice().is_empty() {', '                }\n                if !frontier.as_slice().is_empty() {', 1)
+        assert old in sib_fn
+        sib_fn = sib_fn.replace(
+            old,
+            'else if let Some(dependencies) = None::<&BorrowedDeps> {',
+            1,
+        )
     elif mutation == 'skip-tiling-sibling':
         old = 'packet.order.tiling_wait_through[0],'
-        assert old in other_fn
-        other_fn = other_fn.replace(old, 'None,', 1)
+        assert sib_fn.count(old) == 2, sib_fn.count(old)
+        sib_fn = sib_fn.replace(old, 'None,')
 
     guard_end = direct_fn.index('return None;\n        }')
     direct_guard = direct_fn[:guard_end]
@@ -111,10 +113,11 @@ def build_harness(mutation=None):
         and 'wait_through[1]' not in direct_guard
         and 'tiling_wait_through[1]' not in direct_guard
     )
-    guards_other_pairs_before_growth = (
-        'if self.queues.has_other_pair_dependencies(slot, owner, packet)? {' in lend_fn
-        and lend_fn.index('has_other_pair_dependencies(slot, owner, packet)')
+    snapshots_sibling_before_growth = (
+        'let sibling = self.queues.sibling_render_dependencies(slot, owner, packet)?;' in lend_fn
+        and lend_fn.index('sibling_render_dependencies(slot, owner, packet)')
         < lend_fn.index('host_growth_target(packet)')
+        and 'loan.sibling.merge_into(&mut dependencies)?;' in direct_fn
     )
     resolves_compute_in_lend = (
         'packet.order.tiling_wait_through[1]' in lend_fn
@@ -130,7 +133,16 @@ def build_harness(mutation=None):
         .replace('pub(crate) ', '')
         .replace('crate::g17::dependency::Frontier', 'Frontier')
     )
-    other_host = other_fn.replace('pub(in crate::g17::runtime) ', '')
+    sib_struct_host = (
+        sib_struct
+        .replace('pub(in crate::g17::runtime) ', '')
+    )
+    sib_impl_host = (
+        sib_impl
+        .replace('pub(in crate::g17::runtime) ', '')
+        .replace('crate::g17::queue::render::RenderDependencies', 'RenderDependencies')
+    )
+    sib_fn_host = sib_fn.replace('pub(in crate::g17::runtime) ', '')
     reg_deps_host = (
         reg_deps_fn
         .replace('crate::g17::queue::render::RenderDependencies', 'RenderDependencies')
@@ -141,7 +153,14 @@ def build_harness(mutation=None):
 use std::sync::Arc;
 
 const EOVERFLOW: i32 = -75;
+const ECANCELED: i32 = -125;
 type Result<T = ()> = std::result::Result<T, i32>;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct KickDependency(u64);
+impl KickDependency {{
+    const ZERO: Self = Self(0);
+}}
 
 struct Pass {{
     stage_prefixes: bool,
@@ -168,55 +187,75 @@ struct Packet {{
     completion: Completion,
 }}
 
-struct Frontier(Vec<u64>);
+struct Frontier(Vec<KickDependency>);
 impl Frontier {{
     fn new() -> Self {{ Self(Vec::new()) }}
-    fn as_slice(&self) -> &[u64] {{ &self.0 }}
+    fn as_slice(&self) -> &[KickDependency] {{ &self.0 }}
 }}
+
+{sib_struct_host}
+{sib_impl_host}
 
 #[derive(Debug, PartialEq, Eq)]
 struct RenderDependencies {{
-    render: [u64; 4],
+    render: [KickDependency; 2],
     render_count: usize,
-    render_tiling: [u64; 4],
+    render_tiling: [KickDependency; 2],
     render_tiling_count: usize,
-    tiling: [u64; 4],
+    tiling: [KickDependency; 2],
     tiling_count: usize,
-    compute: [u64; 3],
+    compute: [KickDependency; 3],
     compute_count: usize,
-    fragment_compute: [u64; 3],
+    fragment_compute: [KickDependency; 3],
     fragment_compute_count: usize,
 }}
 
 impl RenderDependencies {{
     const EMPTY: Self = Self {{
-        render: [0; 4],
+        render: [KickDependency::ZERO; 2],
         render_count: 0,
-        render_tiling: [0; 4],
+        render_tiling: [KickDependency::ZERO; 2],
         render_tiling_count: 0,
-        tiling: [0; 4],
+        tiling: [KickDependency::ZERO; 2],
         tiling_count: 0,
-        compute: [0; 3],
+        compute: [KickDependency::ZERO; 3],
         compute_count: 0,
-        fragment_compute: [0; 3],
+        fragment_compute: [KickDependency::ZERO; 3],
         fragment_compute_count: 0,
     }};
+    fn normalized(&self) -> (Vec<KickDependency>, Vec<KickDependency>, Vec<KickDependency>) {{
+        let mut r = self.render[..self.render_count].to_vec();
+        let mut rt = self.render_tiling[..self.render_tiling_count].to_vec();
+        let mut t = self.tiling[..self.tiling_count].to_vec();
+        r.sort();
+        rt.sort();
+        t.sort();
+        (r, rt, t)
+    }}
 }}
 
 #[derive(Clone)]
 struct Pair {{
     owner: u64,
-    seqs: Vec<u64>,
+    qid_base: u64,
+    seqs: Vec<(u64, i32)>,
 }}
 
 impl Pair {{
     fn collect_dependencies(&self, owner: u64, _status: u32, prefix: Option<u64>, out: &mut Frontier, _compute: bool) -> Result {{
         if self.owner != owner {{ return Ok(()); }}
         if let Some(p) = prefix {{
-            for &s in &self.seqs {{
+            let mut latest: Option<u64> = None;
+            for &(s, st) in &self.seqs {{
                 if s <= p {{
-                    out.0.push(100 + s);
+                    if st < 0 {{ return Err(ECANCELED); }}
+                    if st == 0 {{
+                        latest = Some(latest.map_or(s, |prev| prev.max(s)));
+                    }}
                 }}
+            }}
+            if let Some(s) = latest {{
+                out.0.push(KickDependency(self.qid_base + 100 + s));
             }}
         }}
         Ok(())
@@ -224,10 +263,17 @@ impl Pair {{
     fn collect_tiling_dependencies(&self, owner: u64, _status: u32, prefix: Option<u64>, out: &mut Frontier) -> Result {{
         if self.owner != owner {{ return Ok(()); }}
         if let Some(p) = prefix {{
-            for &s in &self.seqs {{
+            let mut latest: Option<u64> = None;
+            for &(s, st) in &self.seqs {{
                 if s <= p {{
-                    out.0.push(200 + s);
+                    if st < 0 {{ return Err(ECANCELED); }}
+                    if st == 0 {{
+                        latest = Some(latest.map_or(s, |prev| prev.max(s)));
+                    }}
                 }}
+            }}
+            if let Some(s) = latest {{
+                out.0.push(KickDependency(self.qid_base + 200 + s));
             }}
         }}
         Ok(())
@@ -273,7 +319,7 @@ impl RenderState {{
 struct ComputeQueue;
 impl ComputeQueue {{
     fn owner(&self) -> Option<u64> {{ None }}
-    fn dependency(&self, _owner: u64, _status: u32, _prefix: Option<u64>, _state: u32) -> Result<Option<u64>> {{
+    fn dependency(&self, _owner: u64, _status: u32, _prefix: Option<u64>, _state: u32) -> Result<Option<KickDependency>> {{
         Ok(None)
     }}
 }}
@@ -313,8 +359,15 @@ impl Registry {{
         }}
         Ok(frontier)
     }}
-    {other_host}
+    {sib_fn_host}
     {reg_deps_host}
+}}
+
+fn direct_combined(reg: &Registry, slot: u8, own: &Pair, owner: u64, pkt: &Arc<Packet>) -> Result<RenderDependencies> {{
+    let sib = reg.sibling_render_dependencies(slot, owner, pkt)?;
+    let mut deps = own.own_dependencies(owner, pkt)?;
+    sib.merge_into(&mut deps)?;
+    Ok(deps)
 }}
 
 fn staged_pkt(whole: Option<u64>, tiling: Option<u64>) -> Arc<Packet> {{
@@ -327,11 +380,11 @@ fn staged_pkt(whole: Option<u64>, tiling: Option<u64>) -> Arc<Packet> {{
 
 fn main() {{
     assert!({str(admits_staged_and_compute).lower()}, "render_direct must admit staged and compute-prefixed renders");
-    assert!({str(guards_other_pairs_before_growth).lower()}, "lend_render must guard cross-pair dependencies before host_growth_target");
+    assert!({str(snapshots_sibling_before_growth).lower()}, "lend_render must snapshot sibling dependencies before host_growth_target and render_direct must merge them");
     assert!({str(resolves_compute_in_lend).lower()}, "lend_render must resolve all owner compute prefixes with EAGAIN fallback");
 
-    // 1. Single-pair staged render: direct own_dependencies() == mutex Registry::render_dependencies().
-    let slot1_pair = Pair {{ owner: 1, seqs: vec![3, 5] }};
+    // 1. Single-pair staged render: direct == mutex.
+    let slot1_pair = Pair {{ owner: 1, qid_base: 1000, seqs: vec![(3, 0), (5, 0)] }};
     let reg_single = Registry {{
         render: RenderState::from_entries(vec![
             None,
@@ -340,13 +393,12 @@ fn main() {{
         compute: vec![],
     }};
     let staged = staged_pkt(Some(5), Some(3));
-    assert!(!reg_single.has_other_pair_dependencies(1, 1, &staged).unwrap());
-    let direct_deps = slot1_pair.own_dependencies(1, &staged).unwrap();
+    let direct_deps = direct_combined(&reg_single, 1, &slot1_pair, 1, &staged).unwrap();
     let mutex_deps = reg_single.render_dependencies(1, &staged, 0).unwrap();
-    assert_eq!(direct_deps, mutex_deps, "direct and mutex staged dependencies must match on one pair");
-    assert_eq!(&direct_deps.render[..direct_deps.render_count], &[103, 105]);
-    assert_eq!(&direct_deps.render_tiling[..direct_deps.render_tiling_count], &[103]);
-    assert_eq!(&direct_deps.tiling[..direct_deps.tiling_count], &[203, 205]);
+    assert_eq!(direct_deps.normalized(), mutex_deps.normalized());
+    assert_eq!(&direct_deps.render[..direct_deps.render_count], &[KickDependency(1105)]);
+    assert_eq!(&direct_deps.render_tiling[..direct_deps.render_tiling_count], &[KickDependency(1103)]);
+    assert_eq!(&direct_deps.tiling[..direct_deps.tiling_count], &[KickDependency(1205)]);
 
     // 2. Non-staged render without fragment_barriers keeps render_tiling and tiling empty.
     let plain = Arc::new(Packet {{
@@ -354,16 +406,16 @@ fn main() {{
         order: Order {{ wait_through: [Some(5), None], tiling_wait_through: [Some(5), None] }},
         completion: Completion,
     }});
-    let plain_direct = slot1_pair.own_dependencies(1, &plain).unwrap();
+    let plain_direct = direct_combined(&reg_single, 1, &slot1_pair, 1, &plain).unwrap();
     let plain_mutex = reg_single.render_dependencies(1, &plain, 0).unwrap();
-    assert_eq!(plain_direct, plain_mutex);
+    assert_eq!(plain_direct.normalized(), plain_mutex.normalized());
     assert_eq!(plain_direct.render_tiling_count, 0);
     assert_eq!(plain_direct.tiling_count, 0);
 
-    // 3. Live resident sibling pair (slot 2) holds seq 3 belonging to tiling_wait_through[0]:
-    //    direct own_dependencies(slot 1) misses seq 3, while mutex sees it — guard MUST fall back!
-    let slot1_only5 = Pair {{ owner: 1, seqs: vec![5] }};
-    let sib_seq3 = Pair {{ owner: 1, seqs: vec![3] }};
+    // 3. 2-pair live resident sibling (slot 2) holding seq 3 belonging to wait_through[0] & tiling_wait_through[0]:
+    //    direct_combined MUST capture both pairs' exact KickDependencies and match Registry::render_dependencies().
+    let slot1_only5 = Pair {{ owner: 1, qid_base: 1000, seqs: vec![(5, 0)] }};
+    let sib_seq3 = Pair {{ owner: 1, qid_base: 2000, seqs: vec![(3, 0)] }};
     let reg_live_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
@@ -372,34 +424,70 @@ fn main() {{
         ]),
         compute: vec![],
     }};
-    let direct_miss = slot1_only5.own_dependencies(1, &staged).unwrap();
-    let mutex_full = reg_live_sib.render_dependencies(1, &staged, 0).unwrap();
-    assert_ne!(direct_miss, mutex_full, "direct alone cannot see live sibling tiling prefix");
-    assert_eq!(&mutex_full.render_tiling[..mutex_full.render_tiling_count], &[103]);
-    assert!(reg_live_sib.has_other_pair_dependencies(1, 1, &staged).unwrap(),
-            "live sibling holding tiling prefix must force fallback to mutex path");
+    let direct_two = direct_combined(&reg_live_sib, 1, &slot1_only5, 1, &staged).unwrap();
+    let mutex_two = reg_live_sib.render_dependencies(1, &staged, 0).unwrap();
+    assert_eq!(direct_two.normalized(), mutex_two.normalized(), "2-pair live sibling direct must match mutex");
+    assert_eq!(&direct_two.render_tiling[..direct_two.render_tiling_count], &[KickDependency(2103)]);
+    assert_eq!(direct_two.render_count, 2);
+    assert_eq!(direct_two.tiling_count, 2);
 
     // 4. Tiling-only prefix scope (wait_through[0]=None, tiling_wait_through[0]=Some(3)) on live sibling:
     let tiling_only = staged_pkt(None, Some(3));
-    assert!(reg_live_sib.has_other_pair_dependencies(1, 1, &tiling_only).unwrap(),
-            "tiling_wait_through[0] alone must trigger sibling fallback");
+    let direct_to = direct_combined(&reg_live_sib, 1, &slot1_only5, 1, &tiling_only).unwrap();
+    let mutex_to = reg_live_sib.render_dependencies(1, &tiling_only, 0).unwrap();
+    assert_eq!(direct_to.normalized(), mutex_to.normalized());
+    assert_eq!(&direct_to.render_tiling[..direct_to.render_tiling_count], &[KickDependency(2103)]);
+    assert_eq!(direct_to.render_count, 0);
 
     // 5. Borrowed sibling pair (slot 2 lent out, pair=None, borrowed_dependencies=Some) holding seq 3:
     let reg_borrowed_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
             Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
-            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, borrowed_dependencies: Some(BorrowedDeps {{ pair: sib_seq3 }}) }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: None, borrowed_dependencies: Some(BorrowedDeps {{ pair: sib_seq3.clone() }}) }}),
         ]),
         compute: vec![],
     }};
-    let mutex_borrowed = reg_borrowed_sib.render_dependencies(1, &staged, 0).unwrap();
-    assert_eq!(&mutex_borrowed.render_tiling[..mutex_borrowed.render_tiling_count], &[103]);
-    assert!(reg_borrowed_sib.has_other_pair_dependencies(1, 1, &staged).unwrap(),
-            "borrowed sibling holding tiling prefix must force fallback to mutex path");
+    let direct_bor = direct_combined(&reg_borrowed_sib, 1, &slot1_only5, 1, &staged).unwrap();
+    let mutex_bor = reg_borrowed_sib.render_dependencies(1, &staged, 0).unwrap();
+    assert_eq!(direct_bor.normalized(), mutex_bor.normalized(), "borrowed sibling direct must match mutex");
+    assert_eq!(&direct_bor.render_tiling[..direct_bor.render_tiling_count], &[KickDependency(2103)]);
 
-    // 6. Sibling pair holding only newer work (seq 10 > wait_through[0]=5): direct allowed and matches mutex.
-    let sib_newer = Pair {{ owner: 1, seqs: vec![10] }};
+    // 6. fragment_barriers=true, stage_prefixes=false where own pair is empty and sibling holds seq 3:
+    let slot1_empty = Pair {{ owner: 1, qid_base: 1000, seqs: vec![] }};
+    let reg_frag_bar = Registry {{
+        render: RenderState::from_entries(vec![
+            None,
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_empty.clone()), borrowed_dependencies: None }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_seq3), borrowed_dependencies: None }}),
+        ]),
+        compute: vec![],
+    }};
+    let frag_bar = Arc::new(Packet {{
+        command: Validated::Render {{ pass: Pass {{ stage_prefixes: false, fragment_barriers: true }} }},
+        order: Order {{ wait_through: [Some(5), None], tiling_wait_through: [None, None] }},
+        completion: Completion,
+    }});
+    let direct_fb = direct_combined(&reg_frag_bar, 1, &slot1_empty, 1, &frag_bar).unwrap();
+    let mutex_fb = reg_frag_bar.render_dependencies(1, &frag_bar, 0).unwrap();
+    assert_eq!(direct_fb.normalized(), mutex_fb.normalized(), "fragment_barriers sibling-only must match mutex");
+    assert_eq!(&direct_fb.render[..direct_fb.render_count], &[KickDependency(2103)]);
+    assert_eq!(&direct_fb.tiling[..direct_fb.tiling_count], &[KickDependency(2203)]);
+
+    // 7. Failed sibling predecessor propagates ECANCELED.
+    let sib_failed = Pair {{ owner: 1, qid_base: 2000, seqs: vec![(3, -5)] }};
+    let reg_failed_sib = Registry {{
+        render: RenderState::from_entries(vec![
+            None,
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(slot1_only5.clone()), borrowed_dependencies: None }}),
+            Some(RenderEntry {{ reservation: Reservation {{ owner: 1 }}, pair: Some(sib_failed), borrowed_dependencies: None }}),
+        ]),
+        compute: vec![],
+    }};
+    assert_eq!(reg_failed_sib.sibling_render_dependencies(1, 1, &staged).err(), Some(ECANCELED));
+
+    // 8. Sibling pair holding only newer work (seq 10 > wait_through[0]=5): sibling empty, matches mutex.
+    let sib_newer = Pair {{ owner: 1, qid_base: 2000, seqs: vec![(10, 0)] }};
     let reg_newer_sib = Registry {{
         render: RenderState::from_entries(vec![
             None,
@@ -408,12 +496,16 @@ fn main() {{
         ]),
         compute: vec![],
     }};
-    assert!(!reg_newer_sib.has_other_pair_dependencies(1, 1, &staged).unwrap(),
-            "sibling with only newer sequences must not block direct render");
-    assert_eq!(slot1_pair.own_dependencies(1, &staged).unwrap(),
-               reg_newer_sib.render_dependencies(1, &staged, 0).unwrap());
+    let sib_empty = reg_newer_sib.sibling_render_dependencies(1, 1, &staged).unwrap();
+    assert_eq!(sib_empty.render_count, 0);
+    assert_eq!(sib_empty.render_tiling_count, 0);
+    assert_eq!(sib_empty.tiling_count, 0);
+    assert_eq!(
+        direct_combined(&reg_newer_sib, 1, &slot1_pair, 1, &staged).unwrap().normalized(),
+        reg_newer_sib.render_dependencies(1, &staged, 0).unwrap().normalized()
+    );
 
-    println!("PASS g17 direct render stage_prefixes + compute prefixes + sibling guard");
+    println!("PASS g17 direct render stage_prefixes + compute prefixes + 2-pair sibling merge");
 }}
 '''
 

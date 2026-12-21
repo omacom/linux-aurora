@@ -97,6 +97,7 @@ typedef int32_t s32;
 #define PORT_STATUS_READY (1U << 0)
 #define PORT_LINKSTS 0x24
 #define PORT_LINKSTS_UP (1U << 0)
+#define PORT_LINKSTS_BUSY (1U << 2)
 
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define PTR_ERR(p) ((long)(intptr_t)(p))
@@ -206,12 +207,13 @@ struct apple_pcie_port {
 	int idx;
 	bool hib_link_up;
 	bool hib_cold;
+	bool managed;
 };
 
 static struct fwnode_handle fake_fwnode;
 static struct gpio_desc reset_desc, aux0_desc, pwren_desc;
 static int reset_err, aux0_err, pwren_err, link_pwren_err;
-static int get_gpiod_calls, link_pwren_calls, refclk_calls, info_calls, err_calls;
+static int get_gpiod_calls, link_pwren_calls, refclk_calls, dbg_calls, info_calls, err_calls;
 static int commit_arm_calls;
 static struct device_node *last_armed_perst_np;
 static struct apple_sleep_pcie_pwren last_armed_pwren;
@@ -367,6 +369,7 @@ static void usleep_range(unsigned long min, unsigned long max) {}
 #define readl_relaxed_poll_timeout(addr, val, cond, delay, timeout) \
 	({ (val) = *(u32 *)(addr); (cond) ? 0 : -ETIMEDOUT; })
 
+#define dev_dbg(...) (dbg_calls++)
 #define dev_info(...) (info_calls++)
 #define dev_err(...) (err_calls++)
 
@@ -386,6 +389,7 @@ static void reset_env(void)
 	get_gpiod_calls = 0;
 	link_pwren_calls = 0;
 	refclk_calls = 0;
+	dbg_calls = 0;
 	info_calls = 0;
 	err_calls = 0;
 	commit_arm_calls = 0;
@@ -438,6 +442,7 @@ int main(void)
 	assert(port.num_aux_resets == 0);
 	assert(get_gpiod_calls == 3);
 	assert(link_pwren_calls == 1);
+	assert(dbg_calls == 0);
 	assert(info_calls == 0);
 
 	/* 2. Resume after deep sleep uses cached GPIOs, sets output direction, never links PWREN again */
@@ -504,7 +509,8 @@ int main(void)
 	assert(last_reset_flags == GPIOD_OUT_HIGH);
 	assert(reset_desc.is_output && reset_desc.val == 1);
 	assert(link_pwren_calls == 0);
-	assert(info_calls == 1);
+	assert(dbg_calls == 1);
+	assert(info_calls == 0);
 
 	/* 8. Active non-wakeup reinit port arms commit-only PWREN without touching HW in suspend_noirq */
 	reset_env();
@@ -608,6 +614,8 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     for forbidden in ("gpiod_set_value", "gpiod_direction_output", "PORT_PERST_OFF"):
         if forbidden in arm_fn or forbidden in arm_quiesce_fn or forbidden in suspend_noirq:
             raise AssertionError(f"suspend_noirq must not perform {forbidden} before sleep commit")
+    if "apple_pcie_hib_port_wakeup_armed(" in arm_quiesce_fn:
+        raise AssertionError("apple_pcie_hib_arm_commit_quiesce must not skip active ports on wakeup state")
 
     t8103_hw_start = src.find("static const struct hw_info t8103_hw = {")
     t8103_hw_end = src.find("};", t8103_hw_start) if t8103_hw_start >= 0 else -1
@@ -616,6 +624,20 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     t8103_hw_block = src[t8103_hw_start:t8103_hw_end]
     if ".port_pme_turn_off\t= PORT_PME_TURN_OFF," not in t8103_hw_block:
         raise AssertionError("t8103_hw must use conventional PORT_PME_TURN_OFF (0x88)")
+
+    t8103_s2r_start = src.find("static const struct hw_info t8103_s2r_hw = {")
+    t8103_s2r_end = src.find("};", t8103_s2r_start) if t8103_s2r_start >= 0 else -1
+    if t8103_s2r_start < 0 or t8103_s2r_end < 0:
+        raise AssertionError("t8103_s2r_hw definition missing")
+    t8103_s2r_block = src[t8103_s2r_start:t8103_s2r_end]
+    if ".port_pme_turn_off\t= PORT_PME_TURN_OFF," not in t8103_s2r_block:
+        raise AssertionError("t8103_s2r_hw must use conventional PORT_PME_TURN_OFF (0x88)")
+    if ".s2r_noirq\t\t= true," not in t8103_s2r_block:
+        raise AssertionError("t8103_s2r_hw must set s2r_noirq = true")
+    idx_t8103_match = src.find('{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },')
+    idx_fallback_match = src.find('{ .compatible = "apple,pcie",\t\t.data = &t8103_hw },')
+    if idx_t8103_match < 0 or idx_fallback_match < 0 or idx_t8103_match > idx_fallback_match:
+        raise AssertionError("apple,t8103-pcie must match t8103_s2r_hw before apple,pcie fallback")
 
     quiesce_fn = extract_function(sleep_src, "apple_sleep_pcie_ports_quiesce")
     if "s->pcie_quiesce_l2_timeout++" not in quiesce_fn:
@@ -701,7 +723,7 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         assert old in src
         return src.replace(old, "\treturn __SMC_KEY('g', 'P', '0', '0') | (hex_asc_hi(offset) << 8) | hex_asc_lo(offset);", 1), sleep_src, smc_src
     if mutation == "restore-perst-high-while-unpowered":
-        old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
+        old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||\n\t\t    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
         assert old in sleep_src
         return src, sleep_src.replace(old, "", 1), smc_src
     if mutation == "pre-commit-port-quiesce":
@@ -718,6 +740,10 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         old = "\t.port_pme_turn_off\t= PORT_PME_TURN_OFF,"
         assert old in src
         return src.replace(old, "\t.port_pme_turn_off\t= PORT_T6050_PCIEC_PME_TURN_OFF,", 1), sleep_src, smc_src
+    if mutation == "drop-t8103-s2r-noirq":
+        old = '{ .compatible = "apple,t8103-pcie",\t.data = &t8103_s2r_hw },'
+        assert old in src
+        return src.replace(old, "", 1), sleep_src, smc_src
     raise ValueError(f"unknown mutation {mutation}")
 
 
@@ -738,6 +764,7 @@ def main() -> int:
         "pre-commit-port-quiesce",
         "quiesce-after-perst",
         "wrong-pme-turn-off-offset",
+        "drop-t8103-s2r-noirq",
     ])
     args = ap.parse_args()
 

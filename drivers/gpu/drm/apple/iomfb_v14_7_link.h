@@ -15,9 +15,7 @@
 #define DCP_V14_LINK_MAX_EVENTS		32
 #define DCP_V14_LINK_MAX_CALLBACKS	8
 
-/* Method and callback tags: 'A' or 'D' followed by three decimal digits. */
-#define DCP_V14_TAG(c, n) (((u32)(c) << 24) | ((u32)('0' + (n) / 100) << 16) | \
-			   ((u32)('0' + (n) / 10 % 10) << 8) | (u32)('0' + (n) % 10))
+#define DCP_V14_TAG APPLE_DCP_LINK_TAG
 
 struct apple_rtkit;
 struct work_struct;

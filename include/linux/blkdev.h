@@ -357,6 +357,9 @@ typedef unsigned int __bitwise blk_features_t;
 #define BLK_FEAT_RAID_PARTIAL_STRIPES_EXPENSIVE \
 	((__force blk_features_t)(1u << 15))
 
+/* Prefer issuer-side software encryption for large writes to this device. */
+#define BLK_FEAT_INLINE_CRYPT_WRITES	((__force blk_features_t)(1u << 16))
+
 /*
  * Flags automatically inherited when stacking limits.
  */
@@ -1573,6 +1576,10 @@ struct block_device_operations {
 	void (*submit_bio)(struct bio *bio);
 	int (*poll_bio)(struct bio *bio, struct io_comp_batch *iob,
 			unsigned int flags);
+	bool (*can_poll_direct)(struct block_device *bdev);
+	void (*poll_bdev_wait)(struct block_device *bdev,
+			       struct task_struct *const *waiter,
+			       ktime_t deadline);
 	int (*open)(struct gendisk *disk, blk_mode_t mode);
 	void (*release)(struct gendisk *disk);
 	int (*ioctl)(struct block_device *bdev, blk_mode_t mode,

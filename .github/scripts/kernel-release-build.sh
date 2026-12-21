@@ -88,9 +88,17 @@ fi
 grep -qx 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"' "$O/.config"
 echo "::endgroup::"
 
+# Clean up on packaging failures as well as successful builds.
+trap 'rm -f "$O/certs/signing_key.pem"' EXIT
 echo "::group::build"
 build_started=$SECONDS
-mk Image.gz modules dtbs
+# Use a single boot target. Parallel Image.gz and vmlinuz.efi builds
+# would run separate sub-makes that both write arch/arm64/boot/Image.
+image_target=Image
+if grep -qx 'CONFIG_EFI_ZBOOT=y' "$O/.config" && grep -qx 'CONFIG_KERNEL_ZSTD=y' "$O/.config"; then
+	image_target=vmlinuz.efi
+fi
+mk "$image_target" modules dtbs
 printf 'Kernel compile and link: %s seconds\n' "$((SECONDS - build_started))"
 echo "::endgroup::"
 
@@ -105,53 +113,38 @@ if [[ $PKGBASE == linux-aurora-edge-bin ]]; then
 	export PACMAN_KERNEL_VERSION="${KREL%"$LV"}-aurora-edge"
 fi
 
-ARCH_RUNTIME=
 package_started=$SECONDS
 echo "::group::pacman-pkg"
-if command -v makepkg >/dev/null; then
-	rm -f "$O"/*.pkg.tar.*
-	# make pacman-pkg takes pkgrel from scripts/build-version, which
-	# prints .version + 1.
-	echo $((REVISION - 1)) > "$O/.version"
-	# Debian/Ubuntu's makepkg.conf defaults to .pkg.tar.gz.
-	if PKGEXT=.pkg.tar.zst mk PACMAN_PKGBASE="$PKGBASE" PACMAN_EXTRAPACKAGES=headers \
-		MAKEPKGOPTS="--nodeps --noconfirm" pacman-pkg; then
-		runtimes=("$O"/"$PKGBASE"-[0-9]*.pkg.tar.zst)
-		headers=("$O"/"$PKGBASE"-headers-[0-9]*.pkg.tar.zst)
-		if [[ ${#runtimes[@]} -ne 1 || ! -f ${runtimes[0]} ||
-		      ${#headers[@]} -ne 1 || ! -f ${headers[0]} ]]; then
-			echo "::error::expected one Arch runtime and one headers package"; exit 1
-		fi
-		ARCH_RUNTIME=${runtimes[0]}
-		ARCH_HEADERS=${headers[0]}
-		cp "$ARCH_RUNTIME" "$ARCH_HEADERS" "$D/"
-	else
-		echo "::warning::make pacman-pkg failed; release ships without the Arch package"
-	fi
-else
-	echo "::warning::makepkg not installed; skipping the Arch package"
+rm -f "$O"/*.pkg.tar.*
+# make pacman-pkg takes pkgrel from scripts/build-version (.version + 1).
+echo $((REVISION - 1)) > "$O/.version"
+# Debian/Ubuntu's makepkg.conf defaults to .pkg.tar.gz.
+PKGEXT=.pkg.tar.zst mk PACMAN_PKGBASE="$PKGBASE" PACMAN_EXTRAPACKAGES=headers \
+	MAKEPKGOPTS="--nodeps --noconfirm" pacman-pkg
+runtimes=("$O"/"$PKGBASE"-[0-9]*.pkg.tar.zst)
+headers=("$O"/"$PKGBASE"-headers-[0-9]*.pkg.tar.zst)
+if [[ ${#runtimes[@]} -ne 1 || ! -s ${runtimes[0]} ||
+      ${#headers[@]} -ne 1 || ! -s ${headers[0]} ]]; then
+	echo "::error::expected one Arch runtime and one headers package"
+	exit 1
 fi
+cp "${runtimes[0]}" "${headers[0]}" "$D/"
 echo "::endgroup::"
 
-if [[ -n $ARCH_RUNTIME ]]; then
-	member="usr/lib/modules/$KREL/build"
-	tar --zstd -xOf "$ARCH_HEADERS" "$member/.config" > "$D/config-$KREL"
-	tar --zstd -xOf "$ARCH_HEADERS" "$member/System.map" > "$D/System.map-$KREL"
-	bash "$S/.github/scripts/kernel-release-stage-arch.sh" \
-		"$ARCH_RUNTIME" "$KREL" "$D/System.map-$KREL" "$D"
-else
-	M=$O/modroot
-	rm -rf "$M"
-	mk INSTALL_MOD_PATH="$M" INSTALL_MOD_STRIP=1 modules_install
-	rm -f "$M/lib/modules/$KREL/build" "$M/lib/modules/$KREL/source"
-
-	TAR=(tar --sort=name --mtime="$KBUILD_BUILD_TIMESTAMP" --owner=0 --group=0 --numeric-owner)
-	cp "$O/arch/arm64/boot/Image.gz" "$D/Image-$KREL.gz"
-	cp "$O/.config" "$D/config-$KREL"
-	cp "$O/System.map" "$D/System.map-$KREL"
-	"${TAR[@]}" --zstd -C "$M" -cf "$D/modules-$KREL.tar.zst" "lib/modules/$KREL"
-	"${TAR[@]}" --zstd -C "$O/arch/arm64/boot/dts" -cf "$D/dtbs-$KREL.tar.zst" \
-		$(cd "$O/arch/arm64/boot/dts" && find . -name '*.dtb' | sort)
+member="usr/lib/modules/$KREL/build"
+for file in include/config/kernel.release Module.symvers; do
+	if [[ ! -s $O/$file ]] || ! tar --zstd -xOf "${headers[0]}" "$member/$file" | cmp - "$O/$file"; then
+		echo "::error::Arch headers missing or mismatched $file"
+		exit 1
+	fi
+done
+tar --zstd -xOf "${headers[0]}" "$member/.config" > "$D/config-$KREL"
+tar --zstd -xOf "${headers[0]}" "$member/System.map" > "$D/System.map-$KREL"
+bash "$S/.github/scripts/kernel-release-stage-arch.sh" \
+	"${runtimes[0]}" "$KREL" "$D/System.map-$KREL" "$D"
+if [[ $image_target == vmlinuz.efi ]]; then
+	python3 "$S/.github/scripts/kernel-release-zboot.py" "$O/arch/arm64/boot" \
+		"$D/Image-$KREL.gz" "$D/zboot-$KREL.efi"
 fi
 cp "$O/certs/signing_key.x509" "$D/module-signing-cert-$KREL.der"
 git -C "$S" rev-parse HEAD > "$D/source.commit"
@@ -171,6 +164,7 @@ for f in "$D"/*.tar.* ; do
 done
 
 (cd "$D" && sha256sum $(ls | grep -v -x SHA256SUMS) > SHA256SUMS)
+bash "$S/.github/scripts/kernel-smoke-packages.sh" "$D" "$PKGBASE"
 cat "$D/SHA256SUMS"
 printf 'Package and verify artifacts: %s seconds\n' "$((SECONDS - package_started))"
 echo "BUILD-OK $KREL"

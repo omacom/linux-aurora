@@ -49,7 +49,7 @@ mod render;
 mod render_desc;
 mod render_target;
 mod resources;
-mod sksm;
+pub(crate) use crate::sksm;
 mod submission;
 mod vm_layout;
 

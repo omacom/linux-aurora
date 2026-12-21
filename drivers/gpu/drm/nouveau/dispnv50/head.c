@@ -511,14 +511,20 @@ nv50_head_late_register(struct drm_crtc *crtc)
 	return nv50_head_crc_late_register(nv50_head(crtc));
 }
 
+void
+nv50_head_fini_hw(struct nv50_head *head)
+{
+	nvif_event_dtor(&head->base.vblank);
+	nvif_head_dtor(&head->base.head);
+	nv50_lut_fini(&head->olut);
+}
+
 static void
 nv50_head_destroy(struct drm_crtc *crtc)
 {
 	struct nv50_head *head = nv50_head(crtc);
 
-	nvif_event_dtor(&head->base.vblank);
-	nvif_head_dtor(&head->base.head);
-	nv50_lut_fini(&head->olut);
+	nv50_head_fini_hw(head);
 	drm_crtc_cleanup(crtc);
 	kfree(head);
 }

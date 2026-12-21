@@ -50,6 +50,8 @@ void *gp100_ram_dtor(struct nvkm_ram *ram);
 int gp100_ram_init(struct nvkm_ram *ram);
 void gp100_ram_fb_active_get(struct nvkm_ram *ram);
 void gp100_ram_fb_active_put(struct nvkm_ram *ram);
+void gp100_ram_fb_pause_lock(struct nvkm_ram *ram);
+void gp100_ram_fb_pause_unlock(struct nvkm_ram *ram);
 
 /* RAM type-specific MR calculation routines */
 int nvkm_sddr2_calc(struct nvkm_ram *);

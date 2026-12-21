@@ -273,6 +273,7 @@ static bool iomfb_retire_stalled_present_h17p(struct apple_dcp *dcp)
 	return false;
 }
 
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_peer_transport_idle(struct apple_dcp *dcp)
 {
 	return !READ_ONCE(dcp->peer_unbinding);

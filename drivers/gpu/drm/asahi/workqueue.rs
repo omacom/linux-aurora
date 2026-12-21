@@ -275,6 +275,9 @@ pub(crate) struct RetiredContext {
     /// Firmware structures of the context's queues. They must not be freed, and so must not be
     /// reused, until firmware has powered off after the invalidation completed.
     pub(crate) retained: KVec<RetainedObject>,
+    /// Firmware epoch this context was created for. Contexts from an earlier epoch belong to a
+    /// firmware instance that was cold-restarted and must be dropped without sending invalidation.
+    pub(crate) fw_epoch: u32,
 }
 
 /// A GPU context tracking structure, which must be explicitly invalidated when dropped.
@@ -288,6 +291,7 @@ pub(crate) struct GpuContext {
     dev: driver::AsahiDevice,
     data: Option<KBox<GpuObject<fw::workqueue::GpuContextData>>>,
     retained: Pin<KBox<Mutex<KVec<RetainedObject>>>>,
+    fw_epoch: u32,
 }
 no_debug!(GpuContext);
 
@@ -297,6 +301,7 @@ impl GpuContext {
         dev: driver::AsahiDevice,
         alloc: &mut gpu::KernelAllocators,
         buffer: Arc<dyn core::any::Any + Send + Sync>,
+        fw_epoch: u32,
     ) -> Result<GpuContext> {
         Ok(GpuContext {
             dev,
@@ -314,6 +319,7 @@ impl GpuContext {
                 ),
                 GFP_KERNEL,
             )?,
+            fw_epoch,
         })
     }
 
@@ -333,6 +339,7 @@ impl Drop for GpuContext {
     fn drop(&mut self) {
         let data = self.data.take().unwrap();
         let retained = core::mem::take(&mut *self.retained.lock());
+        let fw_epoch = self.fw_epoch;
 
         let Some(guard) = self.dev.registration_guard() else {
             return;
@@ -342,7 +349,11 @@ impl Drop for GpuContext {
             // A context only exists for the manager whose allocators created it, so the manager is
             // always present.
             if let Some(gpu) = reg_data.gpu.manager() {
-                gpu.free_context(RetiredContext { data, retained });
+                gpu.free_context(RetiredContext {
+                    data,
+                    retained,
+                    fw_epoch,
+                });
             }
         })
     }

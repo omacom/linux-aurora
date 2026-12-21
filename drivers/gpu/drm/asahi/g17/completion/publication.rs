@@ -841,12 +841,10 @@ mod tests {
     use super::*;
     use crate::g17::{
         completion::Destinations,
-        fence::{independent, Aggregate},
+        fence::{independent, test_contexts, Aggregate},
         job::fence_status,
     };
-    use kernel::{c_str, dma_fence::{Fence, FenceContexts}, sync::LockClassKey};
-
-    static KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+    use kernel::dma_fence::{Fence, FenceContexts};
 
     fn make_pub(
         contexts: &FenceContexts,
@@ -867,7 +865,7 @@ mod tests {
 
     #[test]
     fn link_units_come_back_with_the_links_block() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_charge"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_charge");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let budget = crate::g17::queue::budget::Budget::with_limit(1).unwrap();
         let (producer, _producer_fence) = make_pub(&contexts, &status, true);
@@ -897,7 +895,7 @@ mod tests {
 
     #[test]
     fn consumer_retiring_before_delayed_producer_failure_inherits_error() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_test"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, prod_fence) = make_pub(&contexts, &status, true);
         let (consumer, cons_fence) = make_pub(&contexts, &status, false);
@@ -931,7 +929,7 @@ mod tests {
 
     #[test]
     fn clean_producer_settles_timestamp_free_chain_while_in_flight() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_settle"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_settle");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, prod_fence) = make_pub(&contexts, &status, true);
         let (consumer, cons_fence) = make_pub(&contexts, &status, false);
@@ -967,7 +965,7 @@ mod tests {
 
     #[test]
     fn settled_publication_failing_later_delivers_error_to_late_successor() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_settle_err"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_settle_err");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, _) = make_pub(&contexts, &status, true);
         let (consumer, cons_fence) = make_pub(&contexts, &status, false);
@@ -999,7 +997,7 @@ mod tests {
 
     #[test]
     fn in_order_writer_finish_drains_zero_deferred_links() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_lazy"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_lazy");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, prod_fence) = make_pub(&contexts, &status, true);
         Prepared::new(producer.clone(), core::iter::empty()).unwrap().activate();
@@ -1027,7 +1025,7 @@ mod tests {
 
     #[test]
     fn deep_deferred_chain_releases_waiter_when_writer_finishes() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_sub"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_sub");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (writer, _) = make_pub(&contexts, &status, true);
         Prepared::new(writer.clone(), core::iter::empty()).unwrap().activate();
@@ -1059,7 +1057,7 @@ mod tests {
 
     #[test]
     fn late_attachment_while_error_publish_in_flight_waits_for_error() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_err_win"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_err_win");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, _) = make_pub(&contexts, &status, true);
         let (consumer, cons_fence) = make_pub(&contexts, &status, false);
@@ -1114,7 +1112,7 @@ mod tests {
 
     #[test]
     fn timestamp_free_failing_after_clean_producer_without_probe_clears_pending() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_noprobe"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_noprobe");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (producer, _) = make_pub(&contexts, &status, true);
         let (consumer, cons_fence) = make_pub(&contexts, &status, false);
@@ -1141,7 +1139,7 @@ mod tests {
     #[test]
     fn consumer_links_are_one_charged_allocation() {
         assert!(LINK_FLAGS.contains(GFP_KERNEL_ACCOUNT));
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_block"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_block");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (a, _) = make_pub(&contexts, &status, true);
         let (b, _) = make_pub(&contexts, &status, true);
@@ -1170,7 +1168,7 @@ mod tests {
 
     #[test]
     fn link_block_is_freed_once_on_release_and_drop_paths() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_pub_block_free"), KEY).unwrap();
+        let contexts = test_contexts!("asahi_pub_block_free");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Release: timestamp-free consumer settles when both producers publish cleanly.

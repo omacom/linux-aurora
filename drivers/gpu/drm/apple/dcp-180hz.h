@@ -19,6 +19,7 @@ struct dcp_180hz_fact {
 struct dcp_180hz_proof {
 	u64 sequence, connection_sequence, catalog_sequence, retry_generation;
 	unsigned int retries;
+	bool retry_needed;
 	struct dcp_180hz_fact rate, lanes;
 };
 struct dcp_180hz_token dcp_180hz_config_begin(struct apple_epic_service *service, bool lanes);

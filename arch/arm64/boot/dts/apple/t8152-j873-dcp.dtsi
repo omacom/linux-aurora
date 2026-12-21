@@ -273,11 +273,12 @@
 		dcp_iboot: display@286e00000 {
 			compatible = "apple,t8152-dcp-iboot";
 			reg = <0x2 0x86e00000 0x0 0x74000>,
+			      <0x3 0x03a12600 0x0 0xc0>,
 			      <0x3 0x00020044 0x0 0x1c>,
 			      <0x3 0x1a760000 0x0 0x4000>,
 			      <0x3 0x00700460 0x0 0x4>;
 			/* aux: ADT dptx0-aux, aux-ps: PMGR GLOBAL_AUX_CTRL0 */
-			reg-names = "coproc", "dp-clock", "aux", "aux-ps";
+			reg-names = "coproc", "coproc-psd", "dp-clock", "aux", "aux-ps";
 			#address-cells = <2>;
 			#size-cells = <2>;
 			ranges;

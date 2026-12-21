@@ -811,6 +811,17 @@ config APPLE_AIC
 	  Support for the Apple Interrupt Controller found on Apple Silicon SoCs,
 	  such as the M1.
 
+config APPLE_AIC_KUNIT_TEST
+	bool "KUnit tests for Apple Interrupt Controller (AIC)" if !KUNIT_ALL_TESTS
+	depends on APPLE_AIC && KUNIT=y && PM_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple Interrupt Controller driver into the
+	  kernel. They verify syscore suspend/resume and hibernation restore
+	  gating without accessing real hardware.
+
+	  If unsure, say N.
+
 config MCHP_EIC
 	bool "Microchip External Interrupt Controller"
 	depends on ARCH_AT91 || COMPILE_TEST

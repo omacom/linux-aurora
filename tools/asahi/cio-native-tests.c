@@ -388,6 +388,9 @@ static void apple_pcie_tunnel_link_up(struct apple_pcie *p)
 static void apple_pcie_tunnel_wait_ready(struct apple_pcie *p)
 {
 }
+static void apple_pcie_tunnel_wait_resume_ready(struct apple_pcie *p)
+{
+}
 static int *take(int *l)
 {
 	assert(!*l);

@@ -169,6 +169,9 @@ int pm_notifier_call_chain_robust(unsigned long val_up, unsigned long val_down)
 {
 	int ret;
 
+	if (val_up == PM_HIBERNATION_PREPARE || val_up == PM_RESTORE_PREPARE ||
+	    val_up == PM_SUSPEND_PREPARE)
+		hibernate_clear_restored();
 	if (val_up == PM_RESTORE_PREPARE)
 		hibernate_set_loading(true);
 

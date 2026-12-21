@@ -605,11 +605,30 @@ impl G18FirmwareMemory {
     }
 
     /// As [`Self::retire_application_compute`] for a dispatch a recovery ended.
-    pub(crate) fn retire_recovered_application_compute(&mut self, generation: u32) -> Result {
+    /// When `binding_verified` is true, [`G18QueueProbe::compute_unready`] has
+    /// already verified the live firmware queue counters, scheduler, and pool
+    /// table for `(job.binding, context)`, so the owner can advance
+    /// `bound_context`, drop any superseded `previous_pool`, and allow later
+    /// clients to replace the pool normally. Otherwise keep `previous_pool`
+    /// retained and disallow further replacement while the caller quarantines
+    /// compute.
+    pub(crate) fn retire_recovered_application_compute(
+        &mut self,
+        generation: u32,
+        context: u32,
+        binding_verified: bool,
+    ) -> Result {
         let job = &mut **self.application_compute.as_mut().ok_or(EIO)?;
         if job.retired || job.generation != generation { return Err(EINVAL); }
         self.compute.retire_recovered()?;
-        job.successful_retirement = false;
+        if binding_verified {
+            job.bound_context = context;
+            job.successful_retirement = true;
+            job.previous_pool = None;
+            job.previous_binding = None;
+        } else {
+            job.successful_retirement = false;
+        }
         job.retired = true;
         job.aliases.clear();
         job.driver_preempt = None;

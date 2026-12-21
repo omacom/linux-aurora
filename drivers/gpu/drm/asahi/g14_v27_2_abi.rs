@@ -286,6 +286,28 @@ pub(crate) const fn guard_releasable(live: bool, kept: bool) -> bool {
     !live && !kept
 }
 
+/// Publications a pending packet may wait before its queue ranks one priority level higher
+/// ([`pending_rank`]). Under sustained load a lower-priority queue still runs at least once per
+/// `PENDING_AGE_TURNS` publications for each level it is behind, matching G16's queue aging.
+pub(crate) const PENDING_AGE_TURNS: u64 = 64;
+
+/// Pick rank of a pending packet, smaller wins: effective priority (`3 - urgency`, raised one
+/// level for every [`PENDING_AGE_TURNS`] publications since the packet entered `pending` or its
+/// queue was last served, whichever is later), then the turn its queue was last served.
+pub(crate) const fn pending_rank(
+    urgency: u8,
+    entered: u64,
+    queue_served: u64,
+    turn: u64,
+) -> (u8, u64) {
+    let base = 3u8.saturating_sub(urgency);
+    let since = if queue_served > entered { queue_served } else { entered };
+    let waited = turn.saturating_sub(since);
+    let boost = waited / PENDING_AGE_TURNS;
+    let effective = if boost >= base as u64 { 0 } else { base - boost as u8 };
+    (effective, queue_served)
+}
+
 /// Event ring record kinds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EventKind {
@@ -323,11 +345,14 @@ pub(crate) const fn event_kind(kind: u32) -> EventKind {
 /// shared 0xe48-byte 27.2 Globals hold at the same offsets as the M3 and M4 27.2 runtimes write
 /// them (`m3_power_26`, `g16/fw/initdata`), with the 13.5 names: 0x24 relaxed compute kill
 /// timeout (ms), 0x78 command submission enabled, 0x998/0x99c/0x9a0 progress-check intervals
-/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch timeout (ms), 0x9cc compute
-/// kill timeout (ms), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15 layout's
-/// `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in HwDataB)
-/// times out TA and compute work that runs past a poll within a second or two. The TA interval
-/// is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
+/// of 3D/TA/compute (firmware polls), 0x9c8 compute context-switch / soft-preempt watchdog
+/// (~4 ms/tick, raised from 40 to 750 / ~3.0 s matching `g16/fw/initdata`), 0x9cc compute kill
+/// / primary recovery watchdog (~4 ms/tick, raised from 50 to 800 / ~3.2 s so legitimate long
+/// compute dispatches complete while real hangs still trigger firmware recovery well before
+/// the 5 s host fail-stop), 0x9b8/0x9bc/0x9c0 the compute back-off words (0x9bc is the G15
+/// layout's `cdm_backoff_timeout`), 0xe28. Left zero, the firmware's progress recovery (armed in
+/// HwDataB) times out TA and compute work that runs past a poll within a second or two. The TA
+/// interval is the 100 polls the M3 runtime uses for long vertex loops (`m3_config`), not 10.
 pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x24, 3000),
     (0x78, 1),
@@ -337,8 +362,8 @@ pub(crate) const GLOBALS_PROGRESS: [(usize, u32); 11] = [
     (0x9b8, 2),
     (0x9bc, 40),
     (0x9c0, 5),
-    (0x9c8, 40),
-    (0x9cc, 50),
+    (0x9c8, 750),
+    (0x9cc, 800),
     (0xe28, 3),
 ];
 
@@ -920,6 +945,13 @@ pub(crate) fn spare_buffer(published: u64, slot: usize) -> bool {
     published & (1 << slot) == 0
 }
 
+/// Whether slot `slot`'s last published command used its second buffer: the complement of
+/// [`spare_buffer`], used by retirement and registration queries to inspect the published
+/// tracking record and cursor while leaving the spare untouched.
+pub(crate) fn published_buffer(published: u64, slot: usize) -> bool {
+    published & (1 << slot) != 0
+}
+
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
 /// the boot job already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1382,7 +1414,7 @@ pub(crate) const RENDER_G14G: RenderLayout = RenderLayout {
         registers: None,
         start: &[shift(0, 0x1b4, 0)],
         start_bytes: 0x1b4,
-        statistics: 4,
+        statistics: 8,
         wait_for_idle: 0x1_0000,
     },
     scene_bytes: 0x48,
@@ -1410,7 +1442,7 @@ pub(crate) const RENDER_G14G: RenderLayout = RenderLayout {
 ///   and +0xc50 where the G14G one reads +0x908, +0x918, +0x930.. and +0x968.
 /// - StartVertex 0x1a4 and StartFragment 0x1bc bytes: the register list address at +0x14, the
 ///   G14G words from there on 8 bytes later, the G14G job-parameter pointers (+0x4, +0xc)
-///   zero. StartFragment and FinalizeFragment name the 3D statistics record +8 (G14G +4). The
+///   zero. StartFragment and FinalizeFragment name the 3D statistics record +8 (as on G14G). The
 ///   wait for idle is the one word 1 in both; G14G waits on the pipe (0x100, 0x10000).
 /// - Scene 0x10 bytes longer at the front, as the 13.5 G14X scene: StartFragment names
 ///   scene +0x4c (G14G +0x3c); the G14S firmware reads scene +0x38 where G14G reads +0x28 and
@@ -1572,8 +1604,8 @@ pub(crate) const LAYOUT_G14G: Layout = Layout {
 ///   count +0x268c; the G13G/G14G words +0x268c, +0x26d0..+0x2700, +0x2724, +0x2754 and
 ///   +0x277c/+0x2780 at +0x2694, +0x26d8..+0x2708,
 ///   +0x272c, +0x275c and +0x2784/+0x2788; the firmware reads the G14G +0x2690/+0x2698/+0x2720/
-///   +0x277e words at +0x2698/+0x26a0/+0x2728/+0x2786, and the stall-check flag at +0x2786
-///   stays zero as on G14G). +0xfa0 (sgx_sram_ptr) is the firmware VA of a separate mapping of the
+///   +0x277e words at +0x2698/+0x26a0/+0x2728/+0x2786, and the shader-core progress-monitor
+///   enable at +0x2786 is set to 1 as on G14G (+0x277e) and G16 26B123). +0xfa0 (sgx_sram_ptr) is the firmware VA of a separate mapping of the
 ///   Fender scratch SRAM, SGX +0xd60000 (0x20000 bytes), the SRAM the 13.5 T602x data names.
 ///   Left zero, the firmware's first SRAM access after InitData faults at VA 0x800.
 /// - Runtime directory: the controller pointer is at +0x475 and the 0xff marker at +0x3d4
@@ -1683,12 +1715,119 @@ pub(crate) fn g14x_kick_masks(id_unk18: u32) -> [u32; 3] {
     ]
 }
 
+/// The G13 tiler, fragment and compute kick masks (hardware +0x2668/+0x266c/+0x2670), from
+/// ID registers +0xd04018 (nibbles 4/5/6) and +0xd0401c (nibbles 0/1/2).
+pub(crate) fn g13_kick_masks(id_unk18: u32, id_clusters: u32) -> [u32; 3] {
+    let n18 = |shift: u32| (id_unk18 >> shift) & 0xf;
+    let n1c = |shift: u32| (id_clusters >> shift) & 0xf;
+    [
+        engine_mask(n18(16) * n1c(0)),
+        engine_mask(n18(20) * n1c(4)),
+        engine_mask(n18(24) * n1c(8)),
+    ]
+}
+
+/// Validates a chip's fast-die sensor selection and inventory masks against the layout's
+/// sensor-entry capacity and die-1 support. Every selected sensor must lie in the chip's
+/// inventory, and any bit outside `[0, sensor_entries)` (or on die 1 when `!has_die1`) is refused.
+pub(crate) fn sensor_masks_valid(
+    sensors: [u64; 2],
+    inventory: [u64; 2],
+    sensor_entries: usize,
+    has_die1: bool,
+) -> bool {
+    if sensors[0] == 0 || sensor_entries == 0 || sensor_entries > 128 {
+        return false;
+    }
+    if (0..2).any(|die| (sensors[die] & !inventory[die]) != 0) {
+        return false;
+    }
+    if !has_die1 && (sensors[1] | inventory[1]) != 0 {
+        return false;
+    }
+    let die0_limit = sensor_entries.min(64);
+    let die0_allowed = if die0_limit == 64 { u64::MAX } else { (1u64 << die0_limit) - 1 };
+    if ((sensors[0] | inventory[0]) & !die0_allowed) != 0 {
+        return false;
+    }
+    let die1_limit = sensor_entries.saturating_sub(64).min(64);
+    let die1_allowed = if die1_limit == 64 { u64::MAX } else { (1u64 << die1_limit) - 1 };
+    if ((sensors[1] | inventory[1]) & !die1_allowed) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Physical/virtual layout of one 27.2 firmware register-table slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RegisterWindowLayout {
+    pub(crate) subpage: usize,
+    pub(crate) range_span: usize,
+    pub(crate) total_span: usize,
+    pub(crate) total_size: u32,
+    pub(crate) range_size: u32,
+    pub(crate) second_physical: Option<u64>,
+}
+
+/// Computes the mapping span and 40-byte record sizes for a register-table slot.
+///
+/// Single-range slots (`die_stride == 0`) allow sub-page physical offsets and map one rounded
+/// page span (`total_size == range_size == size`). Dual-die slots (`die_stride != 0`) require
+/// page-aligned `physical`, `size`, and `die_stride`, map `[physical, physical + size)` followed
+/// contiguously in firmware VA by `[physical + die_stride, physical + die_stride + size)`, and
+/// record `total_size = 2 * size`, `range_size = size`.
+pub(crate) fn register_window_layout(
+    physical: u64,
+    size: u32,
+    die_stride: u64,
+    page_mask: usize,
+) -> Option<RegisterWindowLayout> {
+    if size == 0 {
+        return None;
+    }
+    let subpage = (physical as usize) & page_mask;
+    if die_stride == 0 {
+        let range_span = subpage.checked_add(size as usize)?.checked_add(page_mask)? & !page_mask;
+        return Some(RegisterWindowLayout {
+            subpage,
+            range_span,
+            total_span: range_span,
+            total_size: size,
+            range_size: size,
+            second_physical: None,
+        });
+    }
+    if subpage != 0 || ((size as usize) & page_mask) != 0 || ((die_stride as usize) & page_mask) != 0 {
+        return None;
+    }
+    let second_physical = physical.checked_add(die_stride)?;
+    let total_size = size.checked_mul(2)?;
+    let range_span = size as usize;
+    let total_span = range_span.checked_mul(2)?;
+    Some(RegisterWindowLayout {
+        subpage: 0,
+        range_span,
+        total_span,
+        total_size,
+        range_size: size,
+        second_physical: Some(second_physical),
+    })
+}
+
 /// The 13.5 per-cluster coefficient of fast-die sensor `sid`: the 27.2 tables are indexed by
-/// sensor id, 16 per cluster, the cluster's first sensor id 7 (T6020 sensors 8, 10, 11, 26
-/// and 27 take the 13.5 T602x unk_coef_a rows {0, 8.2, 0, 6.9, 6.9} and {0, 0, 0, 6.9, 6.9}).
-pub(crate) fn sensor_coefficient<T: Copy>(rows: &[&[T]], sid: usize) -> Option<T> {
-    let row = rows.get(sid / 16)?;
-    row.get((sid % 16).checked_sub(7)?).copied()
+/// sensor id, `per_cluster` per cluster (8 on G13, 16 on G14), with each cluster's first
+/// sensor id at 7 (T600x sensor 7/15/... takes row 0/1/... index 0; T6020 sensors 8, 10, 11,
+/// 26 and 27 take the 13.5 T602x unk_coef_a rows {0, 8.2, 0, 6.9, 6.9} and {0, 0, 0, 6.9, 6.9}).
+pub(crate) fn sensor_coefficient<T: Copy>(
+    rows: &[&[T]],
+    sid: usize,
+    per_cluster: usize,
+) -> Option<T> {
+    if per_cluster <= 7 {
+        return None;
+    }
+    let row = rows.get(sid / per_cluster)?;
+    row.get((sid % per_cluster).checked_sub(7)?).copied()
 }
 
 /// One word of the 27.2 power controller's operating-point decision (directory +0x485 on G14G,
@@ -1908,7 +2047,7 @@ mod tests {
 
     #[test]
     fn g14g_layout_is_the_identity() {
-        for offset in [0, 0x267c, 0x2684, 0x2754, 0x2787] {
+        for offset in [0, 0x267c, 0x2684, 0x2754, 0x277e, 0x2787] {
             assert_eq!(LAYOUT_G14G.hardware_at(offset), Some(offset));
         }
         for offset in [0x2278, 0x2880, 0x2f28, 0x3b98, 0x62ac, 0x6ac8] {
@@ -1925,6 +2064,7 @@ mod tests {
         assert_eq!(l.hardware_at(0x2684), Some(0x268c));
         assert_eq!(l.hardware_at(0x2724), Some(0x272c));
         assert_eq!(l.hardware_at(0x2754), Some(0x275c));
+        assert_eq!(l.hardware_at(0x277e), Some(0x2786));
         assert_eq!(l.hardware_at(0x2787).map(|o| o + 1), Some(l.hardware_bytes));
         // Controller anchors.
         assert_eq!(l.controller_at(0x2278), Some(0x2278));
@@ -2093,18 +2233,26 @@ mod tests {
         let a0: &[u32] = &[0, 82, 0, 69, 69];
         let a1: &[u32] = &[0, 0, 0, 69, 69];
         let rows = [a0, a1];
-        // T6020 fast-die sensors 0x0c000d00.
-        assert_eq!(sensor_coefficient(&rows, 8), Some(82));
-        assert_eq!(sensor_coefficient(&rows, 10), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 11), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 26), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 27), Some(69));
-        assert_eq!(sensor_coefficient(&rows, 6), None);
-        assert_eq!(sensor_coefficient(&rows, 40), None);
+        // T6020 fast-die sensors 0x0c000d00 (16 sensors per cluster).
+        assert_eq!(sensor_coefficient(&rows, 8, 16), Some(82));
+        assert_eq!(sensor_coefficient(&rows, 10, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 11, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 26, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 27, 16), Some(69));
+        assert_eq!(sensor_coefficient(&rows, 6, 16), None);
+        assert_eq!(sensor_coefficient(&rows, 40, 16), None);
         // T8112: one cluster, the old sensor id - 7 index.
         let t8112: &[u32] = &[0, 0, 0, 0, 53, 0, 53, 53];
-        assert_eq!(sensor_coefficient(&[t8112], 11), Some(53));
-        assert_eq!(sensor_coefficient(&[t8112], 14), Some(53));
+        assert_eq!(sensor_coefficient(&[t8112], 11, 16), Some(53));
+        assert_eq!(sensor_coefficient(&[t8112], 14, 16), Some(53));
+        // T6000/T6001: 8 sensors per cluster, one sensor at index 7 per cluster.
+        let g13x_a0: &[u32] = &[9838];
+        let g13x_a1: &[u32] = &[9819];
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 7, 8), Some(9838));
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 15, 8), Some(9819));
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 6, 8), None);
+        assert_eq!(sensor_coefficient(&[g13x_a0, g13x_a1], 23, 8), None);
+        assert_eq!(sensor_coefficient(&[g13x_a0], 7, 7), None);
     }
 
     #[test]
@@ -2122,11 +2270,16 @@ mod tests {
                 owner[c] = slot;
                 // Never the buffer the slot last published.
                 assert_ne!(c, last[slot]);
+                assert_ne!(spare_buffer(published, slot), published_buffer(published, slot));
+                if last[slot] != usize::MAX {
+                    assert_eq!(pool_command(slot, published_buffer(published, slot)), last[slot]);
+                }
                 // Every third slot's publication fails once: the retry takes the same spare.
                 if (slot + round) % 3 == 0 {
                     assert_eq!(pool_command(slot, spare_buffer(published, slot)), c);
                 }
                 published ^= 1 << slot;
+                assert_eq!(pool_command(slot, published_buffer(published, slot)), c);
                 last[slot] = c;
             }
         }
@@ -2405,6 +2558,43 @@ mod tests {
         for at in [0x998, 0x99c, 0x9a0] {
             assert!(GLOBALS_PROGRESS.iter().any(|&(o, v)| o == at && v != 0));
         }
+        // DM2 compute progress watchdogs (~4 ms/tick) must allow 1.5 s dispatches while
+        // still recovering before the 5 s host command timeout, matching g16/fw/initdata.
+        let soft = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9c8).unwrap().1;
+        let kill = GLOBALS_PROGRESS.iter().find(|&&(o, _)| o == 0x9cc).unwrap().1;
+        assert_eq!(soft, 750);
+        assert_eq!(kill, 800);
+        assert!(soft < kill);
+    }
+
+    #[test]
+    fn pending_rank_ages_waiting_lower_priority_without_reordering_one_queue() {
+        // One level behind (LOW=0 vs NORMAL=1): busy NORMAL wins for PENDING_AGE_TURNS - 1 turns.
+        let before = PENDING_AGE_TURNS - 1;
+        assert!(pending_rank(1, 0, before, before) < pending_rank(0, 0, 0, before));
+        // At PENDING_AGE_TURNS, LOW ages one level to NORMAL and wins on older last_served.
+        let at = PENDING_AGE_TURNS;
+        assert!(pending_rank(0, 0, 0, at) < pending_rank(1, 0, at, at));
+        // Once LOW is served, a second waiting LOW packet resets its wait and NORMAL resumes.
+        assert!(pending_rank(1, 0, at, at + 1) < pending_rank(0, 0, at + 1, at + 1));
+
+        // Sustained 3-priority load (HIGH=2, NORMAL=1, LOW=0): every queue makes bounded progress.
+        let mut served = [0u64; 3];
+        let mut counts = [0u64; 3];
+        let mut turn = 0u64;
+        for _ in 0..500 {
+            let best = (0..3usize)
+                .min_by_key(|&u| pending_rank(u as u8, 0, served[u], turn))
+                .unwrap();
+            turn += 1;
+            served[best] = turn;
+            counts[best] += 1;
+        }
+        assert!(counts[2] > counts[1] && counts[1] > 0 && counts[0] > 0);
+
+        // Two packets from the same queue keep submission order (earlier entered <= later entered).
+        assert!(pending_rank(0, 10, 0, 100) <= pending_rank(0, 20, 0, 100));
+        assert!(pending_rank(0, 10, 50, 100) <= pending_rank(0, 20, 50, 100));
     }
 
     /// Size of the 27.2 compute command.
@@ -3098,7 +3288,7 @@ mod tests {
         assert_eq!(v.stream(), [0x19c, 0x1e8, 0x1ec, 0x238]);
         assert_eq!(f.stream(), [0x1b4, 0x200, 0x204, 0x250]);
         assert_eq!((v.wait_for_idle, f.wait_for_idle), (0x100, 0x1_0000));
-        assert_eq!((v.statistics, f.statistics), (4, 4));
+        assert_eq!((v.statistics, f.statistics), (4, 8));
         assert_eq!(r.scene_bytes, 0x48);
         for offset in [0x18, 0x30, 0x3c] {
             assert_eq!(r.scene_at(offset), Some(offset));
@@ -3417,5 +3607,106 @@ mod tests {
             assert_eq!(at % 4, 0);
             assert!(at + 4 <= POWER_RECORD_BYTES);
         }
+    }
+
+    #[test]
+    fn g13_kick_masks_decode_id_registers() {
+        // Real J316s (T6000) hardware ID registers +0x18 / +0x1c -> 2 TA, 3 3D, 3 CL.
+        assert_eq!(g13_kick_masks(0x0132_0200, 0x0020_2311), [0x3, 0x7, 0x7]);
+        // Dual-die doubling (4 TA, 6 3D, 6 CL).
+        assert_eq!(g13_kick_masks(0x0264_0200, 0x0020_2311), [0xf, 0x3f, 0x3f]);
+        assert_eq!(g13_kick_masks(0, 0), [0, 0, 0]);
+    }
+
+    #[test]
+    fn sensor_masks_accept_t6002_and_t6022_and_reject_invalid() {
+        // T6002 (M1 Ultra, G13D): 64-bit die0 mask fits LAYOUT_G14G's 64 sensor entries.
+        assert!(sensor_masks_valid(
+            [0x8080_8080_8080_8080, 0],
+            [0x9090_9090_9090_9090, 0],
+            LAYOUT_G14G.sensor_entries,
+            LAYOUT_G14G.die1_words.is_some(),
+        ));
+        // T6022 (M2 Ultra, G14D): 128-bit die0+die1 masks fit LAYOUT_G14X's 128 sensor entries.
+        assert!(sensor_masks_valid(
+            [0x0400_0500_0c00_0d00, 0x0d00_0c00_0500_0400],
+            [0x1400_1500_1d00_1d00, 0x1d00_1c00_1500_1400],
+            LAYOUT_G14X.sensor_entries,
+            LAYOUT_G14X.die1_words.is_some(),
+        ));
+        // Die-1 bits are rejected when the layout has no die-1 fields.
+        assert!(!sensor_masks_valid([0x8080, 0x8080], [0x9090, 0x9090], 64, false));
+        // Any selected sensor outside the chip's inventory is rejected.
+        assert!(!sensor_masks_valid([0x8081, 0], [0x9090, 0], 64, false));
+        assert!(!sensor_masks_valid([0x0400, 0x0d01], [0x1400, 0x1d00], 128, true));
+        // Sensor bit past the layout's coefficient capacity is rejected.
+        assert!(!sensor_masks_valid([1 << 32, 0], [1 << 32, 0], 32, false));
+    }
+
+    #[test]
+    fn dual_die_sensor_coefficients_cover_all_eight_clusters() {
+        // T6002: 8 clusters, 8 sensors/cluster, sensor index 7 in each cluster.
+        let t6002_a: [&[u32]; 8] = [
+            &[9838], &[9819], &[9826], &[9799], &[9799], &[9826], &[9819], &[9838],
+        ];
+        let mut count = 0;
+        for sid in 0..64 {
+            if (0x8080_8080_8080_8080u64 & (1u64 << sid)) != 0 {
+                assert_eq!(sensor_coefficient(&t6002_a, sid, 8), Some(t6002_a[sid / 8][0]));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 8);
+
+        // T6022: 8 clusters (4 per die), 16 sensors/cluster, die 1 starts at sid 64.
+        let t6022_a: [&[u32]; 8] = [
+            &[0, 82, 0, 69, 69],
+            &[0, 0, 0, 69, 69],
+            &[0, 82, 0, 69, 0],
+            &[0, 0, 0, 69, 0],
+            &[0, 0, 0, 69, 0],
+            &[0, 82, 0, 69, 0],
+            &[0, 0, 0, 69, 69],
+            &[0, 82, 0, 69, 69],
+        ];
+        let masks = [0x0400_0500_0c00_0d00u64, 0x0d00_0c00_0500_0400u64];
+        let mut hits = 0;
+        for sid in 0..128 {
+            if (masks[sid / 64] & (1u64 << (sid % 64))) != 0 {
+                let v = sensor_coefficient(&t6022_a, sid, 16);
+                assert!(matches!(v, Some(69 | 82)));
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 16);
+    }
+
+    #[test]
+    fn register_window_layout_handles_single_and_dual_die_ranges() {
+        const PAGE_MASK: usize = 0x3fff;
+        // Single-range subpage offset (e.g. NIA idle at 0x2643c4000, 0x1000).
+        let single = register_window_layout(0x2_643c_4000, 0x1000, 0, PAGE_MASK).unwrap();
+        assert_eq!(single.subpage, 0);
+        assert_eq!(single.range_span, 0x4000);
+        assert_eq!(single.total_span, 0x4000);
+        assert_eq!(single.total_size, 0x1000);
+        assert_eq!(single.range_size, 0x1000);
+        assert_eq!(single.second_physical, None);
+
+        // Dual-die page-aligned (e.g. T6002/T6022 temp sensor or T6022 AFR clock gen).
+        let dual = register_window_layout(0x2_8e47_8000, 0x4000, 0x20_0000_0000, PAGE_MASK).unwrap();
+        assert_eq!(dual.subpage, 0);
+        assert_eq!(dual.range_span, 0x4000);
+        assert_eq!(dual.total_span, 0x8000);
+        assert_eq!(dual.total_size, 0x8000);
+        assert_eq!(dual.range_size, 0x4000);
+        assert_eq!(dual.second_physical, Some(0x22_8e47_8000));
+
+        // Dual-die requires page-aligned physical, size, and stride, and rejects overflow/zero.
+        assert_eq!(register_window_layout(0x2_8e47_9000, 0x4000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0x1000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0x4000, 0x1000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(u64::MAX - 0x3fff, 0x4000, 0x20_0000_0000, PAGE_MASK), None);
+        assert_eq!(register_window_layout(0x2_8e47_8000, 0, 0, PAGE_MASK), None);
     }
 }

@@ -78,6 +78,15 @@ use kernel::{
 use core::ffi::c_void;
 
 unsafe extern "C" {
+    fn asahi_trace_memory_refused(
+        bytes: u64,
+        used: u64,
+        kernel: u64,
+        limit: u64,
+        device: bool,
+        unreclaimable: bool,
+        transfer: bool,
+    );
     fn asahi_memcg_get() -> *mut c_void;
     fn asahi_memcg_root() -> *mut c_void;
     fn asahi_memcg_put(memcg: *mut c_void);
@@ -98,7 +107,7 @@ pub(crate) struct Ledger {
     pub(crate) user_resident: AtomicU64,
     /// Size of the live kernel objects whose backing the GPU holds.
     pub(crate) kernel_resident: AtomicU64,
-    /// User object creations refused by a limit.
+    /// Reservations and transfers refused by a limit.
     pub(crate) refused: AtomicU64,
     /// Device-wide limit on user committed plus kernel resident bytes (0: none).
     pub(crate) limit: AtomicU64,
@@ -198,42 +207,63 @@ pub(crate) fn limits_for(total_ram: u64, device_pct: u32, client_pct: u32) -> Li
     Limits { device, client }
 }
 
+/// The inputs of the failing comparison. A later sample can miss a short peak.
+struct Refusal {
+    bytes: u64,
+    used: u64,
+    limit: u64,
+    /// Only the device check includes kernel memory, even when it is zero.
+    kernel: Option<u64>,
+}
+
+enum Budget {
+    Committed,
+    Unreclaimable,
+}
+
+enum Operation {
+    Reserve,
+    Transfer,
+}
+
 /// Adds `bytes` to `counter` unless the result would exceed `limit` (0: no limit).
-///
-/// Returns whether the bytes were added. Concurrent callers cannot overshoot.
-fn try_add_within(counter: &AtomicU64, bytes: u64, limit: u64, extra: u64) -> bool {
+/// Concurrent callers cannot overshoot. A device check also counts `kernel`.
+fn try_add_within(
+    counter: &AtomicU64,
+    bytes: u64,
+    limit: u64,
+    kernel: Option<u64>,
+) -> Result<(), Refusal> {
     let mut cur = counter.load(Ordering::Relaxed);
     loop {
-        let Some(new) = cur.checked_add(bytes) else {
-            return false;
+        let refused = || Refusal {
+            bytes,
+            used: cur,
+            limit,
+            kernel,
         };
-        if limit != 0 && new.saturating_add(extra) > limit {
-            return false;
+        let new = cur.checked_add(bytes).ok_or_else(refused)?;
+        if limit != 0 && new.saturating_add(kernel.unwrap_or(0)) > limit {
+            return Err(refused());
         }
         match counter.compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return true,
+            Ok(_) => return Ok(()),
             Err(actual) => cur = actual,
         }
     }
 }
 
-/// Adds `bytes` to a client's and the device's counter if both stay within `limits`, the
-/// device's together with `extra`; otherwise adds nothing. Returns whether the bytes were added.
+/// Adds `bytes` to the client's and device's counters if both stay within their limits.
+/// A failed device check rolls back the client's charge before reporting the refusal.
 fn try_add_both(
     client: &AtomicU64,
     device: &AtomicU64,
     bytes: u64,
     limits: Limits,
-    extra: u64,
-) -> bool {
-    if !try_add_within(client, bytes, limits.client, 0) {
-        return false;
-    }
-    if !try_add_within(device, bytes, limits.device, extra) {
-        sub(client, bytes);
-        return false;
-    }
-    true
+    kernel: u64,
+) -> Result<(), Refusal> {
+    try_add_within(client, bytes, limits.client, None)?;
+    try_add_within(device, bytes, limits.device, Some(kernel)).inspect_err(|_| sub(client, bytes))
 }
 
 fn sub(counter: &AtomicU64, bytes: u64) {
@@ -445,22 +475,41 @@ impl Ledger {
     fn reserve(&self, client: &Client, bytes: u64, reclaimable: bool) -> Result {
         // Kernel objects share the device limits but are never refused.
         let kernel = self.kernel_resident.load(Ordering::Relaxed);
-        if try_add_both(&client.committed, &self.user_committed, bytes, self.limits(), kernel) {
-            if reclaimable
-                || try_add_both(
-                    &client.unreclaimable,
-                    &self.user_unreclaimable,
-                    bytes,
-                    self.unreclaimable_limits(),
-                    kernel,
-                )
-            {
-                return Ok(());
-            }
-            self.release(client, bytes, true);
+        try_add_both(&client.committed, &self.user_committed, bytes, self.limits(), kernel)
+            .map_err(|r| self.refuse(r, Budget::Committed, Operation::Reserve))?;
+        if !reclaimable {
+            try_add_both(
+                &client.unreclaimable,
+                &self.user_unreclaimable,
+                bytes,
+                self.unreclaimable_limits(),
+                kernel,
+            )
+            .map_err(|r| {
+                self.release(client, bytes, true);
+                self.refuse(r, Budget::Unreclaimable, Operation::Reserve)
+            })?;
         }
+        Ok(())
+    }
+
+    /// Count and trace the same failures, after undoing any partial reservation.
+    #[cold]
+    fn refuse(&self, r: Refusal, budget: Budget, operation: Operation) -> Error {
         self.refused.fetch_add(1, Ordering::Relaxed);
-        Err(ENOMEM)
+        // SAFETY: The tracepoint only copies these scalar arguments.
+        unsafe {
+            asahi_trace_memory_refused(
+                r.bytes,
+                r.used,
+                r.kernel.unwrap_or(0),
+                r.limit,
+                r.kernel.is_some(),
+                matches!(budget, Budget::Unreclaimable),
+                matches!(operation, Operation::Transfer),
+            );
+        }
+        ENOMEM
     }
 
     /// Takes back what [`Self::reserve`] added.
@@ -662,7 +711,7 @@ impl Client {
     /// `limit` (which must not be 0); the returned [`WindowShare`] gives them back when dropped.
     /// Concurrent callers cannot overshoot.
     pub(crate) fn take_window(client: &Arc<Self>, bytes: u64, limit: u64) -> Option<WindowShare> {
-        if limit == 0 || !try_add_within(&client.timestamp_window, bytes, limit, 0) {
+        if limit == 0 || try_add_within(&client.timestamp_window, bytes, limit, None).is_err() {
             return None;
         }
         Some(WindowShare {
@@ -858,17 +907,13 @@ impl Charge {
         let ledger = commit.ledger;
         let reclaimable = commit.reclaimable;
         let unreclaimable_limit = ledger.unreclaimable_limits().client;
-        let mut moved = try_add_within(&to.committed, bytes, ledger.limits().client, 0);
-        if moved
-            && !reclaimable
-            && !try_add_within(&to.unreclaimable, bytes, unreclaimable_limit, 0)
-        {
-            sub(&to.committed, bytes);
-            moved = false;
-        }
-        if !moved {
-            ledger.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(ENOMEM);
+        try_add_within(&to.committed, bytes, ledger.limits().client, None)
+            .map_err(|r| ledger.refuse(r, Budget::Committed, Operation::Transfer))?;
+        if !reclaimable {
+            try_add_within(&to.unreclaimable, bytes, unreclaimable_limit, None).map_err(|r| {
+                sub(&to.committed, bytes);
+                ledger.refuse(r, Budget::Unreclaimable, Operation::Transfer)
+            })?;
         }
         if held != 0 {
             to.resident.fetch_add(held, Ordering::AcqRel);
@@ -969,16 +1014,19 @@ mod tests {
     #[test]
     fn try_add_respects_limit_and_extra() {
         let c = AtomicU64::new(0);
-        assert!(try_add_within(&c, 6, 10, 0));
-        assert!(!try_add_within(&c, 5, 10, 0));
-        assert!(try_add_within(&c, 4, 10, 0));
+        assert!(try_add_within(&c, 6, 10, None).is_ok());
+        let refused = try_add_within(&c, 5, 10, None).unwrap_err();
+        assert_eq!((refused.used, refused.bytes, refused.limit, refused.kernel), (6, 5, 10, None));
+        assert!(try_add_within(&c, 4, 10, None).is_ok());
         assert_eq!(c.load(Ordering::Relaxed), 10);
         let d = AtomicU64::new(0);
-        assert!(!try_add_within(&d, 6, 10, 5));
-        assert!(try_add_within(&d, 5, 10, 5));
+        let refused = try_add_within(&d, 6, 10, Some(5)).unwrap_err();
+        assert_eq!((refused.used, refused.kernel), (0, Some(5)));
+        assert!(try_add_within(&d, 5, 10, Some(5)).is_ok());
         let e = AtomicU64::new(u64::MAX - 1);
-        assert!(!try_add_within(&e, 2, 0, 0));
-        assert!(try_add_within(&e, 1, 0, 0));
+        let refused = try_add_within(&e, 2, 0, None).unwrap_err();
+        assert_eq!((refused.used, refused.limit), (u64::MAX - 1, 0));
+        assert!(try_add_within(&e, 1, 0, None).is_ok());
     }
 
     static ADMIT: Ledger = Ledger::new();
@@ -1078,7 +1126,10 @@ mod tests {
         let shared = UNRECLAIMABLE.admit(&b, GIB)?;
         // A charge moves to another client within that client's share only.
         let mut moving = Charge::user(pinned, None);
+        let before = UNRECLAIMABLE.refused.load(Ordering::Relaxed);
         assert_eq!(moving.transfer(&b), Err(ENOMEM));
+        assert_eq!(UNRECLAIMABLE.refused.load(Ordering::Relaxed), before + 1);
+        assert_eq!(b.committed(), GIB);
         drop(shared);
         moving.transfer(&b)?;
         let again = UNRECLAIMABLE.admit(&a, MIB)?;
@@ -1385,6 +1436,7 @@ mod tests {
         let other = MOVE.admit(&b, 30 * MIB)?;
         // b is within 60 MiB only without the 40 MiB: refused, and nothing moved.
         assert_eq!(charge.transfer(&b), Err(ENOMEM));
+        assert_eq!(MOVE.refused.load(Ordering::Relaxed), 1);
         assert_eq!((a.committed(), a.resident(), b.committed()), (40 * MIB, 40 * MIB, 30 * MIB));
         drop(other);
         charge.transfer(&b)?;

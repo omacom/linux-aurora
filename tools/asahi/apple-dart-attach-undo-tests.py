@@ -59,7 +59,7 @@ struct apple_dart {
 	int num_streams;
 	unsigned long managed_sids;
 	int managed_lock;
-	bool managed_failed, locked, live_mtp, retained_mtp, supports_bypass;
+	bool managed_failed, locked, live_mtp, retained_mtp, retained_mtp_narrow, supports_bypass;
 	struct device *dev;
 };
 struct apple_dart_stream_map { struct apple_dart *dart; DECLARE_BITMAP(sidmap, DART_MAX_STREAMS); };

@@ -24,14 +24,20 @@ struct spihid_apple_of {
 static int spihid_apple_of_power_on(struct spihid_apple_ops *ops)
 {
 	struct spihid_apple_of *sh_of = container_of(ops, struct spihid_apple_of, ops);
+	int err;
 
-	/* reset the controller on boot */
-	gpiod_direction_output(sh_of->enable_gpio, 1);
+	/* Reset the controller before turning it on. */
+	err = gpiod_direction_output(sh_of->enable_gpio, 1);
+	if (err)
+		return err;
 	msleep(5);
-	gpiod_direction_output(sh_of->enable_gpio, 0);
+	err = gpiod_direction_output(sh_of->enable_gpio, 0);
+	if (err)
+		return err;
 	msleep(5);
-	/* turn SPI device on */
-	gpiod_direction_output(sh_of->enable_gpio, 1);
+	err = gpiod_direction_output(sh_of->enable_gpio, 1);
+	if (err)
+		return err;
 	msleep(50);
 
 	return 0;
@@ -118,7 +124,12 @@ static int spihid_apple_of_probe(struct spi_device *spi)
 		return err;
 	}
 
-	return spihid_apple_core_probe(spi, &spihid_of->ops);
+	err = spihid_apple_core_probe(spi, &spihid_of->ops);
+	if (err)
+		return err;
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 static const struct of_device_id spihid_apple_of_match[] = {

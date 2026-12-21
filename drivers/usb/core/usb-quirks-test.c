@@ -75,6 +75,20 @@ static void usb_quirks_other_via_hub_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, usb_hub_id_quirks(&t->intf), 0UL);
 }
 
+/*
+ * The internal Apple front USB-C hub on the M6 Mac mini (J873g, 05ac:800f USB2
+ * and 05ac:8010 USB3.1) fails to wake on hotplug while runtime-suspended. Keep
+ * both hub interfaces out of autosuspend without touching other hubs.
+ */
+static void usb_quirks_apple_front_hub_test(struct kunit *test)
+{
+	struct usb_quirks_test *usb2 = usb_quirks_test_hub(test, 0x05ac, 0x800f);
+	struct usb_quirks_test *usb3 = usb_quirks_test_hub(test, 0x05ac, 0x8010);
+
+	KUNIT_EXPECT_TRUE(test, usb_hub_id_quirks(&usb2->intf) & HUB_QUIRK_DISABLE_AUTOSUSPEND);
+	KUNIT_EXPECT_TRUE(test, usb_hub_id_quirks(&usb3->intf) & HUB_QUIRK_DISABLE_AUTOSUSPEND);
+}
+
 /* A hub that no table names gets no quirks. */
 static void usb_quirks_generic_hub_test(struct kunit *test)
 {
@@ -88,6 +102,7 @@ static struct kunit_case usb_quirks_test_cases[] = {
 	KUNIT_CASE(usb_quirks_vl122_test),
 	KUNIT_CASE(usb_quirks_vl822_test),
 	KUNIT_CASE(usb_quirks_other_via_hub_test),
+	KUNIT_CASE(usb_quirks_apple_front_hub_test),
 	KUNIT_CASE(usb_quirks_generic_hub_test),
 	{}
 };

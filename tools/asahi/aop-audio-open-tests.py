@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the production aop_pcm_open() unwind logic against host mocks.
+"""Run the array PCM open, prepare and trigger callbacks against host mocks.
 
 Extracts aop_pcm_open() verbatim from sound/soc/apple/aop_audio.rs and builds
 it with rustc --test to verify that every error path after POWER_STATE_IDLE
@@ -124,6 +124,8 @@ enum Event {
     PcmCloseRelease,
     IndicatorOn,
     IndicatorOff,
+    Trigger(u32),
+    SyncStop,
 }
 
 #[derive(Default)]
@@ -165,6 +167,7 @@ struct SndSocAopData {
     regate: AtomicBool,
     stop_unconfirmed: AtomicBool,
     deferred: AtomicBool,
+    dma_paused: AtomicBool,
 }
 
 impl SndSocAopData {
@@ -230,6 +233,13 @@ mod bindings {
     pub const SNDRV_PCM_INFO_MMAP: u32 = 1;
     pub const SNDRV_PCM_INFO_MMAP_VALID: u32 = 2;
     pub const SNDRV_PCM_INFO_INTERLEAVED: u32 = 4;
+    pub const SNDRV_PCM_INFO_PAUSE: u32 = 0x80000;
+    pub const SNDRV_PCM_TRIGGER_STOP: u32 = 0;
+    pub const SNDRV_PCM_TRIGGER_START: u32 = 1;
+    pub const SNDRV_PCM_TRIGGER_PAUSE_PUSH: u32 = 2;
+    pub const SNDRV_PCM_TRIGGER_PAUSE_RELEASE: u32 = 3;
+    pub const SNDRV_PCM_TRIGGER_SUSPEND: u32 = 4;
+    pub const SNDRV_PCM_TRIGGER_RESUME: u32 = 5;
     pub const BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE: u64 = 1 << 14;
     pub const SNDRV_PCM_RATE_48000: u32 = 1 << 7;
     pub const SNDRV_DMA_TYPE_UNKNOWN: i32 = 0;
@@ -266,6 +276,7 @@ mod bindings {
     }
     pub struct snd_pcm_runtime {
         pub hw: snd_pcm_hardware,
+        pub info: u32,
     }
     pub struct snd_pcm_substream {
         pub private_data: *mut c_void,
@@ -342,6 +353,14 @@ mod bindings {
         push_event(Event::PcmCloseRelease);
         0
     }
+    pub unsafe fn snd_dmaengine_pcm_trigger(_substream: *mut snd_pcm_substream, cmd: i32) -> i32 {
+        push_event(Event::Trigger(cmd as u32));
+        0
+    }
+    pub unsafe fn snd_dmaengine_pcm_sync_stop(_substream: *mut snd_pcm_substream) -> i32 {
+        push_event(Event::SyncStop);
+        0
+    }
 }
 
 __AOP_PCM_OPEN__
@@ -351,6 +370,13 @@ fn run_open(plan: FaultPlan) -> (i32, u32, Vec<Event>) {
 }
 
 fn run_open_held(plan: FaultPlan) -> ((i32, u32, Vec<Event>), bool) {
+    with_pcm(plan, |stream, data| {
+        let ret = unsafe { aop_pcm_open(stream) };
+        ((ret, data.open_streams.load(Relaxed), take_events()), data.indicator_held.load(Relaxed))
+    })
+}
+
+fn with_pcm<T>(plan: FaultPlan, run: impl FnOnce(&mut bindings::snd_pcm_substream, &SndSocAopData) -> T) -> T {
     take_events();
     PLAN.with(|p| *p.borrow_mut() = plan);
     let data = SndSocAopData {
@@ -361,9 +387,11 @@ fn run_open_held(plan: FaultPlan) -> ((i32, u32, Vec<Event>), bool) {
         regate: AtomicBool::new(false),
         stop_unconfirmed: AtomicBool::new(false),
         deferred: AtomicBool::new(false),
+        dma_paused: AtomicBool::new(false),
     };
     let mut runtime = bindings::snd_pcm_runtime {
         hw: bindings::snd_pcm_hardware::default(),
+        info: bindings::SNDRV_PCM_INFO_PAUSE,
     };
     let mut substream = bindings::snd_pcm_substream {
         private_data: (&data as *const SndSocAopData as *mut c_void),
@@ -374,8 +402,82 @@ fn run_open_held(plan: FaultPlan) -> ((i32, u32, Vec<Event>), bool) {
         },
         runtime: &mut runtime,
     };
-    let ret = unsafe { aop_pcm_open(&mut substream) };
-    ((ret, data.open_streams.load(Relaxed), take_events()), data.indicator_held.load(Relaxed))
+    run(&mut substream, &data)
+}
+
+fn trigger(stream: &mut bindings::snd_pcm_substream, cmd: u32) {
+    assert_eq!(unsafe { aop_pcm_trigger(stream, cmd as i32) }, 0);
+}
+
+#[test]
+fn prepare_after_suspend_retires_the_paused_transfer_before_start() {
+    use bindings::*;
+    for pause in [SNDRV_PCM_TRIGGER_SUSPEND, SNDRV_PCM_TRIGGER_PAUSE_PUSH] {
+        with_pcm(FaultPlan::default(), |stream, _| {
+            assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+            trigger(stream, SNDRV_PCM_TRIGGER_START);
+            // A stream already paused at suspend receives no extra trigger.
+            trigger(stream, pause);
+            take_events();
+            // ALSA skips STOP when going from SUSPENDED to SETUP.
+            assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+            assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+            trigger(stream, SNDRV_PCM_TRIGGER_START);
+            assert_eq!(take_events(), vec![
+                Event::Trigger(SNDRV_PCM_TRIGGER_STOP), Event::SyncStop,
+                Event::Trigger(SNDRV_PCM_TRIGGER_START),
+            ]);
+        });
+    }
+}
+
+#[test]
+fn resume_reuses_the_transfer_and_normal_stop_needs_no_extra_stop() {
+    use bindings::*;
+    for (pause, resume) in [(SNDRV_PCM_TRIGGER_SUSPEND, SNDRV_PCM_TRIGGER_RESUME),
+                            (SNDRV_PCM_TRIGGER_PAUSE_PUSH, SNDRV_PCM_TRIGGER_PAUSE_RELEASE)] {
+        with_pcm(FaultPlan::default(), |stream, _| {
+            assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+            take_events();
+            assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+            trigger(stream, SNDRV_PCM_TRIGGER_START);
+            trigger(stream, pause);
+            trigger(stream, resume);
+            trigger(stream, SNDRV_PCM_TRIGGER_STOP);
+            assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+            assert_eq!(take_events(), vec![
+                Event::Trigger(SNDRV_PCM_TRIGGER_START), Event::Trigger(pause),
+                Event::Trigger(resume), Event::Trigger(SNDRV_PCM_TRIGGER_STOP),
+            ]);
+        });
+    }
+}
+
+#[test]
+fn suspend_without_pause_already_terminated_the_transfer() {
+    use bindings::*;
+    with_pcm(FaultPlan::default(), |stream, _| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        unsafe { (*stream.runtime).info = 0 };
+        trigger(stream, SNDRV_PCM_TRIGGER_START);
+        trigger(stream, SNDRV_PCM_TRIGGER_SUSPEND);
+        take_events();
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert!(take_events().is_empty());
+    });
+}
+
+#[test]
+fn refused_capture_has_no_dma_to_retire() {
+    use bindings::*;
+    with_pcm(FaultPlan { refuse_indicator: true, ..Default::default() }, |stream, _| {
+        assert_eq!(unsafe { aop_pcm_open(stream) }, 0);
+        take_events();
+        assert_eq!(unsafe { aop_pcm_prepare(stream) }, 0);
+        assert_eq!(unsafe { aop_pcm_trigger(stream, SNDRV_PCM_TRIGGER_START as i32) }, EPERM.to_errno());
+        trigger(stream, SNDRV_PCM_TRIGGER_STOP);
+        assert_eq!(take_events(), vec![Event::IndicatorOn]);
+    });
 }
 
 #[test]
@@ -612,6 +714,8 @@ def main() -> int:
     src = AOP_AUDIO.read_text(encoding='utf-8')
     fn_src = extract_fn(src, 'unsafe extern "C" fn aop_pcm_open(')
     fn_src = apply_mutation(fn_src, args.mutation)
+    for name in ('aop_pcm_discard_pause', 'aop_pcm_prepare', 'aop_pcm_trigger'):
+        fn_src += '\n' + extract_fn(src, f'unsafe extern "C" fn {name}(')
     code = HARNESS.replace('__AOP_PCM_OPEN__', fn_src).replace('__HQAI_CONSTS__', hqai_consts(src))
 
     rustc = os.environ.get('RUSTC', 'rustc')

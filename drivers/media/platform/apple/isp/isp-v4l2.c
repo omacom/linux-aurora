@@ -5,8 +5,7 @@
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/soc/apple/capture-privacy.h>
-#include <linux/soc/apple/display.h>
+#include <linux/capture_privacy.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
@@ -257,7 +256,8 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 			buf->vb.vb2_buf.timestamp = ktime_get_ns();
 			buf->vb.sequence = isp->sequence++;
 			buf->vb.field = V4L2_FIELD_NONE;
-			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER)
+			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER &&
+			    !READ_ONCE(isp->privacy_revoked))
 				state = VB2_BUF_STATE_DONE;
 			if (isp_is_p010(isp)) {
 				buf->return_state = state;
@@ -573,12 +573,6 @@ static void isp_vb2_buf_queue(struct vb2_buffer *vb)
 static void apple_isp_capture_notify(struct apple_isp *isp)
 {
 	sysfs_notify(&isp->dev->kobj, NULL, "capture_active");
-	if (!isp->capture_indicator_required)
-		return;
-	if (video_is_registered(&isp->vdev))
-		sysfs_notify(&isp->vdev.dev.kobj, NULL, "capture_privacy_indicator");
-	if (video_is_registered(&isp->desk_vdev))
-		sysfs_notify(&isp->desk_vdev.dev.kobj, NULL, "capture_privacy_indicator");
 }
 
 static int apple_isp_start_streaming(struct apple_isp *isp)
@@ -586,10 +580,19 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	unsigned long flags;
 	int err;
 
+	/*
+	 * Admitted before the firmware gets any buffer: a refusal returns
+	 * them to the queue untouched, with nothing to complete.
+	 */
+	err = apple_isp_capture_admit(isp);
+	if (err)
+		return err;
+
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
 		isp_ane_stream_failed(isp);
+		apple_isp_capture_unadmit(isp);
 		return err;
 	}
 
@@ -646,6 +649,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 
 stop_camera:
 	apple_isp_stop_camera(isp);
+	apple_isp_capture_unadmit(isp);
 	return err;
 }
 
@@ -1313,21 +1317,9 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
-static int isp_v4l2_open(struct file *file)
-{
-	struct apple_isp *isp = video_drvdata(file);
-	int ret;
-
-	ret = v4l2_fh_open(file);
-	if (!ret && apple_isp_indicator_unsupported(isp))
-		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
-
-	return ret;
-}
-
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = isp_v4l2_open,
+	.open = v4l2_fh_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
@@ -1391,7 +1383,7 @@ static int isp_vb2_init_queue(struct apple_isp *isp, struct vb2_queue *vbq)
 {
 	vbq->drv_priv = isp;
 	vbq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	vbq->io_modes = VB2_MMAP;
+	vbq->io_modes = VB2_MMAP | VB2_DMABUF;
 	vbq->dev = isp->dev;
 	vbq->ops = &isp_vb2_ops;
 	vbq->mem_ops = &vb2_dma_sg_memops;
@@ -1473,9 +1465,10 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 }
 
 /*
- * Present on the capture nodes of a camera that the board gates on the
- * display's indicator. During capture, "kernel" requires confirmed coverage
- * on the built-in panel. See
+ * Present on a camera next to a panel: "kernel" while capture_privacy.mode
+ * gates it (no frame without the indicator confirmed on that panel), "none"
+ * in mode 0, where no display driver can show it (nomodeset), and on a camera
+ * with its own in-use light unless capture_privacy.camera=on. See
  * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
  */
 static ssize_t capture_privacy_indicator_show(struct device *dev,
@@ -1483,14 +1476,11 @@ static ssize_t capture_privacy_indicator_show(struct device *dev,
 {
 	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
 
-	if (apple_capture_privacy_bypassed() || apple_isp_indicator_unsupported(isp))
-		return sysfs_emit(buf, "none\n");
-
-	if (test_bit(ISP_STATE_STREAMING, &isp->state) &&
-	    !apple_dcp_capture_indicator_visible(READ_ONCE(isp->dcp), APPLE_DCP_CAPTURE_CAMERA))
-		return sysfs_emit(buf, "none\n");
-
-	return sysfs_emit(buf, "kernel\n");
+	return sysfs_emit(buf, "%s\n",
+			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np),
+						 CAPTURE_PRIVACY_CAMERA) &&
+			  capture_privacy_camera_gated(isp->camera_light) ?
+			  "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
@@ -1510,8 +1500,8 @@ static const struct attribute_group *apple_isp_owner_groups[] = {
 
 static bool apple_isp_indicator_owned(struct apple_isp *isp)
 {
-	return isp->capture_indicator_required &&
-	       apple_dcp_capture_owned_of(isp->dev->of_node, "apple,camera-indicator");
+	/* In strict mode no frame is delivered without the indicator. */
+	return isp->capture_indicator_required && isp->dcp_np;
 }
 
 int apple_isp_setup_video(struct apple_isp *isp)

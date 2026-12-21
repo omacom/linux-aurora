@@ -1149,4 +1149,8 @@ impl PowerTarget {
     pub(crate) fn pending(&self) -> bool {
         self.pending
     }
+    /// A cap is in force or its restore is still owed.
+    pub(crate) fn engaged(&self) -> bool {
+        self.engaged
+    }
 }

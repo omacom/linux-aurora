@@ -236,6 +236,7 @@ int __must_check media_devnode_register(struct media_device *mdev,
 	dev_set_name(&devnode->dev, "media%d", devnode->minor);
 	dev_set_drvdata(&devnode->dev, mdev);
 	device_initialize(&devnode->dev);
+	device_enable_async_suspend(&devnode->dev);
 
 	/* Part 2: Initialize the character device */
 	cdev_init(&devnode->cdev, &media_devnode_fops);
@@ -308,6 +309,7 @@ static int __init media_devnode_init(void)
 		return -EIO;
 	}
 
+	media_debugfs_root = debugfs_create_dir(MEDIA_NAME, NULL);
 	return 0;
 }
 

@@ -369,7 +369,35 @@ static void tipd_pr_swap_reg_access_timeout_does_not_poll_test(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, t->tps.port->pwr_role, TYPEC_SOURCE);
 }
 
+static void tipd_dr_swap_unplug_test(struct kunit *test)
+{
+	struct tipd_pr_swap_test *t = tipd_pr_swap_fixture(test, TYPEC_SOURCE);
+	struct typec_port *port = t->tps.port;
+
+	typec_set_data_role(port, TYPEC_HOST);
+	/* SWUF completes, but the cable leaves before the STATUS read. */
+	t->ctrl.status = 0;
+	KUNIT_EXPECT_EQ(test, tps6598x_dr_set(port, TYPEC_DEVICE), -EPROTO);
+	KUNIT_EXPECT_MEMEQ(test, t->ctrl.last_cmd, "SWUF", 4);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_HOST);
+
+	t->ctrl.status = TPS_STATUS_PLUG_PRESENT;
+	KUNIT_ASSERT_EQ(test, tps6598x_dr_set(port, TYPEC_DEVICE), 0);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_DEVICE);
+
+	/* A stale host bit alone cannot confirm SWDF either. */
+	t->ctrl.status = TPS_STATUS_DATAROLE;
+	KUNIT_EXPECT_EQ(test, tps6598x_dr_set(port, TYPEC_HOST), -EPROTO);
+	KUNIT_EXPECT_MEMEQ(test, t->ctrl.last_cmd, "SWDF", 4);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_DEVICE);
+
+	t->ctrl.status |= TPS_STATUS_PLUG_PRESENT;
+	KUNIT_ASSERT_EQ(test, tps6598x_dr_set(port, TYPEC_HOST), 0);
+	KUNIT_EXPECT_EQ(test, port->data_role, TYPEC_HOST);
+}
+
 static struct kunit_case tipd_pr_swap_cases[] = {
+	KUNIT_CASE(tipd_dr_swap_unplug_test),
 	KUNIT_CASE_SLOW(tipd_pr_swap_slow_cmd_succeeds_test),
 	KUNIT_CASE(tipd_pr_swap_task_timeout_then_settles_test),
 	KUNIT_CASE(tipd_pr_swap_host_timeout_then_settles_test),

@@ -7,6 +7,7 @@ config SND_SOC_APPLE_AOP_AUDIO
 	depends on INPUT
 	depends on RUST
 	select APPLE_AOP
+	select CAPTURE_PRIVACY
 	select SND_DMAENGINE_PCM
 	help
 	  This option enables an ASoC driver for sound devices connected to the AOP
@@ -20,6 +21,7 @@ config SND_SOC_APPLE_T8152_AOP_AUDIO
 	depends on INPUT
 	depends on RUST
 	select APPLE_AOP
+	select CAPTURE_PRIVACY
 	select SND_DMAENGINE_PCM
 	help
 	  This option enables a driver for the audio paths owned by the AOP

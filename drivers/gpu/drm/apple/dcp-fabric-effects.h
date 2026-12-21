@@ -102,33 +102,44 @@ struct dcp_fabric_hdmi_ops {
 	void (*rebalance)(void *ctx);
 	void (*waiting)(void *ctx);
 	void (*observed)(void *ctx, bool high, bool debounced);
-	void (*connect_fixed)(void *ctx);
+	bool (*connect_fixed)(void *ctx);
 };
 
-static inline void dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
-				       void *ctx)
+/* Return the last fixed HPD sample, or a negative value if unavailable. */
+static inline int dcp_fabric_run_hdmi(const struct dcp_fabric_hdmi_ops *ops,
+				       void *ctx, bool from_irq)
 {
-	bool connected;
+	int connected;
 
 	if (ops->borrowed(ctx)) {
-		if (ops->keep_order(ctx) && ops->read_hpd(ctx)) {
+		if (ops->keep_order(ctx) && ops->read_hpd(ctx) > 0) {
 			ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
-			if (ops->read_hpd(ctx))
+			if (ops->read_hpd(ctx) > 0)
 				ops->rebalance(ctx);
-		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx)) {
+		} else if (!ops->dual_stream(ctx) && ops->read_hpd(ctx) > 0) {
 			ops->waiting(ctx);
 		}
-		return;
+		return -1;
 	}
 	connected = ops->read_hpd(ctx);
+	if (connected < 0)
+		return connected;
 	ops->observed(ctx, connected, false);
 	if (connected) {
 		ops->wait(ctx, DCP_HDMI_HPD_DEBOUNCE_MS);
 		connected = ops->read_hpd(ctx);
+		if (connected < 0)
+			return connected;
 		ops->observed(ctx, connected, true);
 	}
-	if (connected)
-		ops->connect_fixed(ctx);
+	/*
+	 * A fixed GPIO can fall after debounce but before AP HPD.
+	 * Propagate that low only if the request was released. The worker
+	 * keeps the confirmed high so it cannot trigger itself on failure.
+	 */
+	if (connected && ops->connect_fixed(ctx) && from_irq)
+		return 0;
+	return connected;
 }
 
 struct dcp_fabric_deactivate_ops {
@@ -307,6 +318,76 @@ static inline bool dcp_fabric_run_t6030_link(const struct dcp_fabric_link_ops *o
 	t6030 = ops->t6030_soc(ctx) && ops->t6020_xbar(ctx);
 	ops->record_soc(ctx, t6030);
 	return dcp_fabric_t6030_link(ops->tunnel(ctx), true, t6030);
+}
+
+/*
+ * HPD high on a direct route whose earlier HPD low the firmware did not
+ * acknowledge: the port kept its HPD and its route, while the host already
+ * let the display go (@pending). The sink is a new one. Finish that release
+ * first, or the sink is never connected; until the firmware acknowledges it,
+ * the port keeps its HPD and its route, and the next update tries again.
+ */
+static inline int dcp_fabric_finish_unplug(bool *port_hpd, bool pending,
+					   int (*unplug)(void *ctx), void *ctx)
+{
+	int ret;
+
+	if (!*port_hpd || !pending)
+		return 0;
+	ret = unplug(ctx);
+	if (!ret)
+		*port_hpd = false;
+	return ret;
+}
+
+/*
+ * Whether a release is pending after a drop that returned @ret: only a
+ * physical unplug (@unplugged) the firmware refused leaves one, any drop it
+ * acknowledges ends it. A logical drop it refused, such as the relink's,
+ * leaves it as it was: its display stays attached.
+ */
+static inline bool dcp_fabric_unplug_pending(bool pending, bool unplugged, int ret)
+{
+	return unplugged ? ret != 0 : pending && ret;
+}
+
+/* Only the drop itself, which starts a new generation, came since @before. */
+static inline bool dcp_fabric_drop_only(u64 before, u64 now)
+{
+	return now == before + 1;
+}
+
+struct dcp_fabric_sink_irq_ops {
+	u64 (*generation)(void *ctx);
+	int (*forward)(void *ctx);
+	int (*drop)(void *ctx);
+	/* Connect the attachment of @generation, unless it was revoked. */
+	int (*connect)(void *ctx, u64 generation);
+	void (*reattach)(void *ctx, u64 generation, int error);
+};
+
+/*
+ * A sink's IRQ_HPD the firmware did not take: connect the display anew. If
+ * the firmware keeps the link through the drop, or the connect fails, the
+ * display is still attached: reattach it, unless a detach or another
+ * attachment came since the IRQ, so that its recovery may release the link
+ * and connect it, and report the failure. The attachment is sampled before
+ * the IRQ is forwarded, so that one revoked meanwhile is not restored.
+ */
+static inline int dcp_fabric_run_sink_irq(const struct dcp_fabric_sink_irq_ops *ops,
+					  void *ctx)
+{
+	u64 generation = ops->generation(ctx);
+	int ret = ops->forward(ctx);
+
+	if (!ret)
+		return 0;
+	ret = ops->drop(ctx);
+	if (!ret)
+		ret = ops->connect(ctx, generation);
+	if (ret)
+		ops->reattach(ctx, generation, ret);
+	return ret;
 }
 
 #endif /* __APPLE_DCP_FABRIC_EFFECTS_H__ */

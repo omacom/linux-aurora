@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S (26B123) and T8122 G15G
-//! (26B123). T6031 G15C (26B123) is admitted and not started yet (see [`hw::t6031`]).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031 G15C and T8122 G15G
+//! (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -884,6 +884,9 @@ impl Gpu {
         if let Err(error) = shared.start_engine() {
             dev_warn!(dev.as_ref(), "G16: no aurora-g16 debugfs ({:?})\n", error);
         }
+        // Run an initial idle poll so housekeeping samples thermal telemetry and arms
+        // backstop confirmation/release without waiting for the first userspace submission.
+        shared.poll_now();
         let stats = Arc::new(
             crate::stats::StatsSnapshot {
                 qualified_reader: Some(crate::stats::QualifiedReader::G16(stats::Reader(
@@ -978,11 +981,20 @@ impl Firmware {
             let compute_cmds = resources::ComputeCmds::new()?;
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
+            let compute_layout = booted.init.abi.compute();
+            let cluster_meta_size = if cfg.supports_vertex_clustering(booted.init.abi) {
+                hw::cluster_meta_capacity(cfg.num_clusters)
+            } else {
+                0
+            };
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                compute_layout,
+                cfg.wide_render_scs(),
+                cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1048,6 +1060,19 @@ impl Firmware {
         }
         Ok((firmware, private_factory, client_aliases))
     }
+}
+
+// VM_CREATE also supplies the range used by the file's kernel allocators.
+// User bind exclusions alone cannot keep those allocations out of the wide map.
+fn check_scs_kernel_range(wide: bool, range: &Range<u64>) -> Result {
+    if wide
+        && vm::reserved_ranges()
+            .iter()
+            .any(|r| range.start < r.end && r.start < range.end)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 impl gpu::Gpu for Gpu {
@@ -1135,16 +1160,13 @@ impl gpu::Gpu for Gpu {
         true
     }
 
-    fn prepare_new_objects(&self) -> bool {
-        true
-    }
-
     // VM_BIND operations per call at most.
     fn bind_batch_limit(&self) -> Option<u32> {
         Some(params::MAX_BINDS)
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, 0, None)
     }
     fn new_vm_for_file(
@@ -1153,6 +1175,7 @@ impl gpu::Gpu for Gpu {
         file_id: u64,
         memory: &Arc<crate::memacct::Client>,
     ) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {

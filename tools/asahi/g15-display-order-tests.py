@@ -39,21 +39,11 @@ def c_source(root):
     glue = (root / GLUE).read_text()
     glue16 = (root / GLUE16).read_text()
     state = [line for line in apple.splitlines()
-             if line in ("static DEFINE_MUTEX(apple_g15_display_lock);",
-                         "static struct device *apple_t6030_display;",
-                         "static struct device *apple_t6031_display;",
-                         "static struct device *apple_t8132_display;",
+             if line in ("static DEFINE_MUTEX(apple_drm_display_lock);",
                          "#define APPLE_DRM_PUBLISHED_MAX 8",
                          "static struct device *apple_drm_published[APPLE_DRM_PUBLISHED_MAX];")]
-    assert len(state) == 6, f"publication state not found: {state}"
+    assert len(state) == 3, f"publication state not found: {state}"
     bodies = [item(apple, marker) for marker in (
-        "\nstatic struct device **apple_g15_display_slot(struct device *dev)\n{",
-        "\nstatic int apple_g15_display_publish(struct device *dev)\n{",
-        "\nstatic void apple_g15_display_withdraw(struct device *dev)\n{",
-        "\nstatic int apple_g15_link_device(",
-        "\nint apple_drm_t6030_link_device(struct device *consumer)\n{",
-        "\nint apple_drm_t6031_link_device(struct device *consumer)\n{",
-        "\nint apple_drm_t8132_link_device(struct device *consumer)\n{",
         "\nstatic int apple_drm_display_publish(struct device *dev)\n{",
         "\nstatic void apple_drm_display_withdraw(struct device *dev)\n{",
         "\nint apple_drm_link_device(",
@@ -156,17 +146,13 @@ static void machine(const char *soc, const char *board)
 }
 static void clean(void)
 {
-	CHECK(!apple_g15_display_lock.held);
+	CHECK(!apple_drm_display_lock.held);
 	for (int i = 0; i < 4; i++)
 		CHECK(!nodes[i] || nodes[i]->refs == 0);
 }
 static int prepare(struct device *dev) { int ret = asahi_g15_display_prepare(dev); clean(); return ret; }
-static int link30(struct device *dev) { int ret = apple_drm_t6030_link_device(dev); clean(); return ret; }
-static int link31(struct device *dev) { int ret = apple_drm_t6031_link_device(dev); clean(); return ret; }
-static int link8132(struct device *dev) { int ret = apple_drm_t8132_link_device(dev); clean(); return ret; }
+static int link_node(struct device *dev, const struct device_node *np) { int ret = apple_drm_link_device(dev, np); clean(); return ret; }
 static int prepare16(struct device *dev, const char *compat) { int ret = asahi_g16_display_prepare(dev, compat); clean(); return ret; }
-static int publish(struct device *dev) { int ret = apple_g15_display_publish(dev); clean(); return ret; }
-static void withdraw(struct device *dev) { apple_g15_display_withdraw(dev); clean(); }
 static int publish_drm(struct device *dev) { int ret = apple_drm_display_publish(dev); clean(); return ret; }
 static void withdraw_drm(struct device *dev) { apple_drm_display_withdraw(dev); clean(); }
 
@@ -192,41 +178,42 @@ int main(int argc, char **argv)
 		CHECK(prepare(&g31) == -EPROBE_DEFER && infos == 1 && links_made == 0);
 	} else if (!strcmp(scenario, "ready")) {
 		disp31.available = true;
-		CHECK(publish(&d31) == 0 && d31.refs == 1);
+		CHECK(publish_drm(&d31) == 0 && d31.refs == 1);
 		CHECK(prepare(&g31) == 0 && links_made == 1 && infos == 0);
 		CHECK(last_link.consumer == &g31 && last_link.supplier == &d31 &&
 		      last_link.flags == DL_FLAG_AUTOREMOVE_CONSUMER);
 		link_fail = 1;
 		CHECK(prepare(&g31) == -EINVAL);
 		link_fail = 0;
-		CHECK(publish(&d31) == 0 && d31.refs == 1);
-		CHECK(publish(&d31b) == -EBUSY && d31b.refs == 0);
-		withdraw(&d31b);
+		CHECK(publish_drm(&d31) == 0 && d31.refs == 1);
+		CHECK(publish_drm(&d31b) == -EBUSY && d31b.refs == 0);
+		withdraw_drm(&d31b);
 		CHECK(prepare(&g31) == 0);
-		withdraw(&d31);
+		withdraw_drm(&d31);
 		CHECK(d31.refs == 0 && prepare(&g31) == -EPROBE_DEFER);
 	} else if (!strcmp(scenario, "isolation")) {
 		disp31.available = true;
-		CHECK(publish(&d30) == 0 && d30.refs == 1);
-		CHECK(publish(&dother) == 0 && dother.refs == 0);
-		withdraw(&dother);
+		CHECK(publish_drm(&d30) == 0 && d30.refs == 1);
+		CHECK(publish_drm(&dother) == 0 && dother.refs == 1);
+		withdraw_drm(&dother);
+		CHECK(dother.refs == 0);
 		CHECK(prepare(&g31) == -EPROBE_DEFER && links_made == 0);
+		withdraw_drm(&d30);
 	} else if (!strcmp(scenario, "foreign")) {
 		disp31.available = true;
-		CHECK(publish(&d31) == 0);
-		CHECK(prepare(&g30) == -ENODEV && link31(&g30) == -ENODEV);
-		CHECK(prepare(&none) == -ENODEV && link31(&none) == -ENODEV);
-		machine("apple,t6030", "apple,j516s");
-		CHECK(link31(&g31) == -ENODEV && links_made == 0);
+		CHECK(publish_drm(&d31) == 0);
+		CHECK(prepare(&g30) == -ENODEV && link_node(&none, &disp31) == -EINVAL);
+		CHECK(prepare(&none) == -ENODEV && link_node(&g31, NULL) == -EINVAL);
+		withdraw_drm(&d31);
 	} else if (!strcmp(scenario, "t6030")) {
 		machine("apple,t6030", "apple,j516s");
-		CHECK(link30(&g30) == -EPROBE_DEFER);
+		CHECK(link_node(&g30, &disp30) == -EPROBE_DEFER);
 		disp31.available = true;
-		CHECK(publish(&d31) == 0 && link30(&g30) == -EPROBE_DEFER);
-		CHECK(publish(&d30) == 0 && link30(&g30) == 0 && last_link.supplier == &d30);
-		withdraw(&d30);
-		CHECK(d30.refs == 0 && link30(&g30) == -EPROBE_DEFER);
-		CHECK(link30(&g31) == -ENODEV);
+		CHECK(publish_drm(&d31) == 0 && link_node(&g30, &disp30) == -EPROBE_DEFER);
+		CHECK(publish_drm(&d30) == 0 && link_node(&g30, &disp30) == 0 && last_link.supplier == &d30);
+		withdraw_drm(&d30);
+		CHECK(d30.refs == 0 && link_node(&g30, &disp30) == -EPROBE_DEFER);
+		withdraw_drm(&d31);
 	} else if (!strcmp(scenario, "g16-t6030")) {
 		machine("apple,t6030", "apple,j516s");
 		disp30.available = false;
@@ -258,18 +245,8 @@ int main(int argc, char **argv)
 		CHECK(prepare16(&g8132, "apple,t8132-display-subsystem") == 0 && links_made == 1);
 		CHECK(last_link.consumer == &g8132 && last_link.supplier == &d8132 &&
 		      last_link.flags == DL_FLAG_AUTOREMOVE_CONSUMER);
-		CHECK(publish(&d31) == 0 && link8132(&g8132) == -EPROBE_DEFER && links_made == 1);
-		withdraw(&d31);
-		CHECK(publish(&d8132) == 0 && d8132.refs == 2);
-		CHECK(link8132(&g8132) == 0 && links_made == 2 && last_link.supplier == &d8132);
-		CHECK(link8132(&g31) == -ENODEV && link8132(&none) == -ENODEV);
 		withdraw_drm(&d8132);
-		CHECK(d8132.refs == 1 && prepare16(&g8132, "apple,t8132-display-subsystem") == -EPROBE_DEFER);
-		withdraw(&d8132);
-		CHECK(d8132.refs == 0 && link8132(&g8132) == -EPROBE_DEFER);
-		CHECK(publish(&d8132) == 0);
-		machine("apple,t6031", "apple,j516c");
-		CHECK(link8132(&g8132) == -ENODEV && links_made == 2);
+		CHECK(d8132.refs == 0 && prepare16(&g8132, "apple,t8132-display-subsystem") == -EPROBE_DEFER);
 	} else if (!strcmp(scenario, "g16-other-row")) {
 		/* Another hardware row selects its display supplier from match data without probing branches. */
 		machine("apple,t8122", "apple,j615");
@@ -307,21 +284,16 @@ int main(int argc, char **argv)
 C_SCENARIOS = ["disabled", "absent", "pending", "ready", "isolation", "foreign", "t6030", "g16-t6030", "t8132", "g16-other-row"]
 
 C_MUTANTS = {
-    "unpublished-succeeds": ("if (!*display)\n\t\treturn -EPROBE_DEFER;", "if (!*display)\n\t\treturn 0;"),
-    "disabled-display-skipped": (re.compile(r"\t\tdev_info_once\(dev,[^;]*;\n"), "\t\t{ of_node_put(np); return 0; }\n"),
-    "pending-display-silent": (re.compile(r"\telse\n\t\tdev_info_once\(dev,[^;]*;\n"), ""),
-    "t6031-reads-t6030-slot": ("&apple_t6031_display);", "&apple_t6030_display);"),
-    "t6031-published-as-t6030": ("return &apple_t6031_display;", "return &apple_t6030_display;"),
-    "t8132-reads-t6031-slot": ("&apple_t8132_display);", "&apple_t6031_display);"),
-    "t8132-published-as-t6031": ("return &apple_t8132_display;", "return &apple_t6031_display;"),
+    "disabled-display-skipped": ("if (!of_device_is_available(np))\n\t\t\tdev_info_once(dev, \"G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\\n\");",
+                                 "if (!of_device_is_available(np)) { of_node_put(np); return 0; }"),
+    "pending-display-silent": (re.compile(r"\t\telse\n\t\t\tdev_info_once\(dev,[^;]*;\n"), ""),
     "g16-ignores-handed-over-display": ("handed_over = np && of_device_is_available(np);", "handed_over = false;"),
     "g16-waits-without-display": ("\t\treturn 0;\n\t}\n\tret = apple_drm_link_device(dev, np);",
                                   "\t\treturn -EPROBE_DEFER;\n\t}\n\tret = apple_drm_link_device(dev, np);"),
     "drm-link-unpublished-succeeds": ("\t\t}\n\t}\n\treturn -EPROBE_DEFER;", "\t\t}\n\t}\n\treturn 0;"),
     "drm-link-wrong-node": ("apple_drm_published[i]->of_node == display_node", "apple_drm_published[i]->of_node != NULL"),
-    "no-machine-check": ("!of_machine_is_compatible(machine) ||", ""),
-    "withdraw-keeps-display": ("*slot = NULL;", ";"),
-    "publish-without-reference": ("*slot = get_device(dev);", "*slot = dev;"),
+    "withdraw-keeps-display": ("apple_drm_published[i] = NULL;", ";"),
+    "publish-without-reference": ("apple_drm_published[free_slot] = get_device(dev);", "apple_drm_published[free_slot] = dev;"),
 }
 
 RS_PREFIX = r'''
@@ -525,14 +497,13 @@ def static_checks(root):
     assert compat.findall(autoload) == ["apple,agx-t6030", "apple,agx-t6031"], "autoload table"
     assert compat.findall(matched) == ["apple,agx-t6030", "apple,agx-t6031"], "match table"
     init = item(apple, "\nstatic int apple_drm_init(struct device *dev)\n{")
-    order = [init.index(s) for s in ("drm_dev_register(", "drm_client_setup_with_fourcc(", "apple_g15_display_publish(dev)", "apple_drm_display_publish(dev)")]
+    order = [init.index(s) for s in ("drm_dev_register(", "drm_client_setup_with_fourcc(", "apple_drm_display_publish(dev)")]
     assert order == sorted(order), "publication must follow DRM registration and client setup"
     uninit = item(apple, "\nstatic void apple_drm_uninit(struct device *dev)\n{")
     assert uninit.index("apple_drm_display_withdraw(dev)") < uninit.index("component_unbind_all("), "withdraw before unbind"
-    assert uninit.index("apple_g15_display_withdraw(dev)") < uninit.index("component_unbind_all("), "withdraw before unbind"
     assert "apple_t6030_display_publish" not in apple and "apple_t6030_display_withdraw" not in apple
     pmp = item(glue, "\nint asahi_g15_pmp_prepare(struct device *dev)\n{")
-    assert pmp.index("apple_drm_t6030_link_device(dev)") < pmp.index("apple_pmp_link_device(dev)"), "T6030 order"
+    assert pmp.index("apple_drm_link_device(dev, np)") < pmp.index("apple_pmp_link_device(dev)"), "T6030 order"
     return 5
 
 

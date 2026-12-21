@@ -44,7 +44,7 @@ const NINE_ROW_LAYOUT: Layout = Layout {
     auxiliary: [0, 1, 2, 3, 4, 6, 8, 10, 12, 0, 0],
 };
 
-use super::super::fw::initdata::{Performance, PERF_STATES};
+use super::super::fw::initdata::{Performance, Voltages, PERF_STATES, VOLTAGE_TABLES};
 
 /// Allocation-free selection, also exercised directly by the host-side source-data tests.
 pub(crate) fn select(
@@ -59,10 +59,6 @@ pub(crate) fn select_named(
 ) -> core::result::Result<(Performance, &'static str), super::super::adt::perf::Error> {
     use super::super::adt::perf::Error;
 
-    // How the firmware takes one voltage table per cluster is not known.
-    if source.tables != 1 {
-        return Err(Error::Shape);
-    }
     let layouts = match source.count {
         14 => core::slice::from_ref(&NINE_ROW_LAYOUT),
         16 => LAYOUTS.as_slice(),
@@ -89,7 +85,12 @@ fn select_layout(
         auxiliary: [0; PERF_STATES],
         voltage: [0; PERF_STATES],
         sram: [0; PERF_STATES],
+        tables: source.tables,
+        clusters: [Voltages::default(); VOLTAGE_TABLES - 1],
     };
+    if !(1..=VOLTAGE_TABLES).contains(&source.tables) {
+        return Err(Error::Shape);
+    }
     for i in 0..layout.rows {
         let (main, aux) = (layout.main[i], layout.auxiliary[i]);
         if source.frequency_mhz[main] != source.sram_frequency_mhz[main]
@@ -103,6 +104,16 @@ fn select_layout(
         performance.auxiliary[i] = source.frequency_mhz[aux];
         performance.voltage[i] = source.core_mv[main];
         performance.sram[i] = source.sram_mv[main];
+        let tables = performance.clusters.iter_mut().zip(&source.clusters);
+        for (cluster, table) in tables.take(source.tables - 1) {
+            if table.core_mv[main] != table.core_mv[aux]
+                || table.sram_mv[main] != table.sram_mv[aux]
+            {
+                return Err(Error::Shape);
+            }
+            cluster.voltage[i] = table.core_mv[main];
+            cluster.sram[i] = table.sram_mv[main];
+        }
     }
     if !performance.valid() {
         return Err(Error::Range);

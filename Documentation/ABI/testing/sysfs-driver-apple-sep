@@ -546,6 +546,60 @@ Description:
 		lowercase hex digits once pnon reads "read", and
 		"unavailable" before then.
 
+What:		/sys/bus/platform/devices/<unit>.sep/diag/xars
+Date:		November 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		(RO) The enclave's xART control service (endpoint xars).
+		The driver sends nothing on xars at boot, idle or system
+		sleep, and registers its out-of-line buffers lazily. On an
+		orderly reboot, halt or power-off, a blocking reboot notifier
+		sends the storage-volume unmount notification followed by a
+		non-forced cached-state flush while xarm continues servicing
+		enclave-initiated writes, then closes the host xART store.
+		Nothing is sent on a kexec reboot (the enclave keeps running
+		for the next kernel) or on hibernation's final power-down
+		(the image is already written), and diag/xars keeps its value
+		then.
+
+		========	=============================================
+		pending		Bring-up has not ended yet.
+		ready		The endpoint is offered with its known layout
+				and the xART store is writable; the shutdown
+				barrier is armed.
+		readonly	The endpoint is offered, but the xART store
+				is read-only (for example, during initrd
+				keystore_only attach); the barrier will not
+				run until writes are enabled.
+		absent		The endpoint was not offered or advertised an
+				unknown layout; left alone.
+		flushed		The shutdown barrier completed cleanly.
+		failed		The shutdown barrier failed or ended
+				indeterminate; the kernel log says why.
+		========	=============================================
+
+What:		/sys/bus/platform/devices/<unit>.sep/diag/hdcp
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	Ryan Murray <ryan@aurorasilicon.org>
+Description:
+		(RO) The enclave's HDCP 2.2 transmitter service (endpoint
+		hdcp). The driver sends nothing on hdcp at boot and registers
+		its out-of-line buffers lazily when the display driver starts
+		a Content Protection session.
+
+		===========	=============================================
+		pending		Bring-up has not ended yet.
+		ready		The endpoint is offered with a known layout;
+				ready for display Content Protection sessions.
+		absent		The endpoint was not offered or advertised an
+				unknown layout; left alone.
+		quarantined	An HDCP exchange went unanswered; the endpoint
+				is quarantined until reset (the kernel log
+				says which command timed out).
+		===========	=============================================
+
 What:		/sys/bus/platform/devices/<unit>.sep/diag/sse
 What:		/sys/bus/platform/devices/<unit>.sep/diag/hibe
 What:		/sys/bus/platform/devices/<unit>.sep/diag/skdl
@@ -674,3 +728,37 @@ Description:
 		works clears a stale refusal back to "unknown", and a later
 		unseal that works changes the value to "ready". The value
 		resets to "unknown" when the driver binds.
+
+What:		/sys/bus/platform/devices/<unit>.sep/handoff_active
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		Reads 1 if probe accepted a version 1 Aurora SEP handoff or
+		0 for the normal attach path. The following four read-only
+		attributes exist only when this value is 1. They describe
+		the snapshot taken at probe. Establishing trust requires
+		comparing it with a verified, fresh SEP attestation.
+
+What:		/sys/bus/platform/devices/<unit>.sep/csr_slot_uuid
+What:		/sys/bus/platform/devices/<unit>.sep/csr_slot_flags
+What:		/sys/bus/platform/devices/<unit>.sep/csr_digest
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		The measured boot slot UUID in standard hyphenated form,
+		its flags as a 0x-prefixed 32-bit hexadecimal word, and the
+		final SHA-384 digest as 96 lowercase hexadecimal digits.
+		Each file contains one value followed by a newline.
+
+What:		/sys/bus/platform/devices/<unit>.sep/measured_boot_log
+Date:		December 2026
+Contact:	asahi@lists.linux.dev
+Description:
+		Binary AURMBL01 log, identical to ATTEST_MBL_READ_CMD on
+		/dev/sep-attest. The 88-byte header holds the 8-byte magic,
+		version, event count, slot flags, total bytes, 16-byte slot
+		UUID and 48-byte final digest. Each 128-byte record contains
+		a zero-based sequence, event type, verdict, data length,
+		48-byte component digest and 64-byte NUL-padded ASCII name.
+		All integers are little-endian u32. No allocation padding
+		is included. Reads do not issue SEP requests.

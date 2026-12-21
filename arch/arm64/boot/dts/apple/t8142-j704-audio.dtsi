@@ -27,6 +27,8 @@
 &aop_audio {
 	/* The microphone card's id: AppleJ704Mic. */
 	apple,chassis-name = "J704";
+	/* No low-power capture PCM on this AOP: only the array is gated. */
+	apple,hpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
 	apple,speaker-amps = <6>;

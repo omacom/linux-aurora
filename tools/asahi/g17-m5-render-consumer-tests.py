@@ -148,7 +148,8 @@ def structural(mutation):
     resolve_pub = mutate(resolve_pub, 'if dependency.qid() != target_qids[1] {', 'if true {',
                          mutation, 'publish-render-self-hold')
     ordered('runtime/render/submit.rs', resolve_pub,
-            'if !self.init.is_m5() {',
+            'if (!self.init.is_m5() && !self.primary.state.shared.firmware_render_barriers)',
+            '|| packet.context.execution_share_id() == 0',
             'sources.check()?;',
             'queue.source_dependency_counted(',
             'render_source_dependencies(',
@@ -171,7 +172,8 @@ def structural(mutation):
 
     r_direct = item(direct_rs, 'pub(in crate::g17::runtime) fn render_direct(')
     ordered('runtime/render/direct.rs', r_direct,
-            'self.resolve_direct_render_sources(port, generation, m5, sources)?',
+            'let render_inputs = m5 || self.shared.firmware_render_barriers;',
+            'self.resolve_direct_render_sources(port, generation, render_inputs, sources)?',
             'firmware.lend_render(',
             'dependencies.input_source_count = *count;',
             'if qid != own_frag_qid {',

@@ -23,6 +23,7 @@
  */
 
 #include <linux/dma-buf.h>
+#include <drm/drm_drv.h>
 #include <drm/ttm/ttm_tt.h>
 
 #include "nouveau_drv.h"
@@ -34,6 +35,63 @@ struct sg_table *nouveau_gem_prime_get_sg_table(struct drm_gem_object *obj)
 
 	return drm_prime_pages_to_sg(obj->dev, nvbo->bo.ttm->pages,
 				     nvbo->bo.ttm->num_pages);
+}
+
+struct drm_gem_object *
+nouveau_gem_prime_import(struct drm_device *dev, struct dma_buf *buf)
+{
+	struct drm_gem_object *obj;
+	int idx;
+
+	/* Cover attachment through publication, including import_attach
+	 * assignment in the core. A self import needs no new mapping.
+	 */
+	if (!drm_dev_enter(dev, &idx))
+		return ERR_PTR(-ENODEV);
+
+	obj = drm_gem_prime_import(dev, buf);
+	drm_dev_exit(idx);
+	return obj;
+}
+
+static void
+nouveau_prime_unmap(struct ttm_buffer_object *bo)
+{
+	if (!bo->sg)
+		return;
+
+	dma_resv_lock(bo->base.resv, NULL);
+	dma_buf_unmap_attachment(bo->base.import_attach, bo->sg, DMA_BIDIRECTIONAL);
+	bo->sg = NULL;
+	if (bo->ttm)
+		bo->ttm->sg = NULL;
+	dma_resv_unlock(bo->base.resv);
+}
+
+void
+nouveau_prime_unmap_all(struct nouveau_drm *drm)
+{
+	struct nouveau_bo *nvbo;
+
+	/* Serialise with the final TTM delete. Keep the attachment and
+	 * the exporter reference until the last user closes the object.
+	 */
+	mutex_lock(&drm->ttm.import_mutex);
+	list_for_each_entry(nvbo, &drm->ttm.imports, import_entry)
+		nouveau_prime_unmap(&nvbo->bo);
+	mutex_unlock(&drm->ttm.import_mutex);
+}
+
+void
+nouveau_prime_destroy(struct nouveau_bo *nvbo)
+{
+	struct nouveau_drm *drm = nouveau_drm(nvbo->bo.base.dev);
+
+	mutex_lock(&drm->ttm.import_mutex);
+	nouveau_prime_unmap(&nvbo->bo);
+	list_del(&nvbo->import_entry);
+	mutex_unlock(&drm->ttm.import_mutex);
+	drm_prime_gem_destroy(&nvbo->bo.base, NULL);
 }
 
 struct drm_gem_object *nouveau_gem_prime_import_sg_table(struct drm_device *dev,
@@ -81,19 +139,29 @@ struct drm_gem_object *nouveau_gem_prime_import_sg_table(struct drm_device *dev,
 
 unlock:
 	dma_resv_unlock(robj);
+	if (!IS_ERR(obj)) {
+		mutex_lock(&drm->ttm.import_mutex);
+		list_add(&nvbo->import_entry, &drm->ttm.imports);
+		mutex_unlock(&drm->ttm.import_mutex);
+	}
 	return obj;
 }
 
 int nouveau_gem_prime_pin(struct drm_gem_object *obj)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
+	int dev_index;
 	int ret;
+
+	if (!drm_dev_enter(obj->dev, &dev_index))
+		return -ENODEV;
 
 	/* pin buffer into GTT */
 	ret = nouveau_bo_pin_locked(nvbo, NOUVEAU_GEM_DOMAIN_GART, false);
 	if (ret)
 		ret = -EINVAL;
 
+	drm_dev_exit(dev_index);
 	return ret;
 }
 
@@ -101,6 +169,7 @@ void nouveau_gem_prime_unpin(struct drm_gem_object *obj)
 {
 	struct nouveau_bo *nvbo = nouveau_gem_object(obj);
 
+	/* Balance a pre-unplug pin. This only updates TTM accounting. */
 	nouveau_bo_unpin_locked(nvbo);
 }
 

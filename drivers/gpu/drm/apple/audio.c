@@ -16,6 +16,7 @@
 #include <linux/device.h>
 #include <linux/dma/apple-sio.h>
 #include <linux/dma-mapping.h>
+#include <linux/kref.h>
 #include <linux/of_dma.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
@@ -74,6 +75,7 @@
 #define DCPAUD_HELD_PERIOD_MAX_US	50000
 
 struct dcp_audio {
+	struct kref refcount;
 	/* The display output the processor drives, from its device tree node */
 	const char *port_name;
 	const char *port_id;
@@ -86,6 +88,14 @@ struct dcp_audio {
 	struct snd_jack *jack;
 	struct snd_kcontrol *eld_ctl;
 	struct snd_pcm_substream *substream;
+	/*
+	 * ALSA detaches runtime after .close without the stream lock. Keep
+	 * asynchronous stops inside the driver's open interval. Do not take
+	 * pcm->open_mutex from a service callback: open and close can wait
+	 * for that service. Take runtime_lock before the stream lock.
+	 */
+	struct mutex runtime_lock;
+	bool runtime_live;
 	unsigned int open_cookie;
 	bool open_unplugged;
 	/* Suspended for a system sleep and kept when its sink went, see dcpaud_take_kept() */
@@ -155,6 +165,68 @@ struct dcp_audio {
 	bool standalone;
 };
 
+struct dcpaud_card {
+	struct dcp_audio *dcpaud;
+	struct device *dcp_dev;
+	struct device *dma_dev;
+};
+
+static void dcpaud_release(struct kref *kref)
+{
+	struct dcp_audio *dcpaud = container_of(kref, struct dcp_audio, refcount);
+
+	kfree(dcpaud->productattrs);
+	kvfree(dcpaud->elements);
+	kfree(dcpaud);
+}
+
+static void dcpaud_get(struct dcp_audio *dcpaud)
+{
+	kref_get(&dcpaud->refcount);
+}
+
+static void dcpaud_put(struct dcp_audio *dcpaud)
+{
+	kref_put(&dcpaud->refcount, dcpaud_release);
+}
+
+static void dcpaud_put_action(void *data)
+{
+	dcpaud_put(data);
+}
+
+static void dcpaud_card_free(struct snd_card *card)
+{
+	struct dcpaud_card *cpriv = card->private_data;
+
+	if (!cpriv)
+		return;
+	put_device(cpriv->dma_dev);
+	put_device(cpriv->dcp_dev);
+	if (cpriv->dcpaud)
+		dcpaud_put(cpriv->dcpaud);
+}
+
+/*
+ * PCM close and teardown callbacks can run after dcpaud_unbind() has cleared
+ * dcpaud->dcp_dev. Prefer the card-owned reference held until dcpaud_card_free().
+ */
+static struct device *dcpaud_substream_dcp_dev(struct snd_pcm_substream *substream)
+{
+	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct snd_card *card = substream->pcm->card;
+	struct dcpaud_card *cpriv = card ? card->private_data : NULL;
+
+	return cpriv && cpriv->dcp_dev ? cpriv->dcp_dev : READ_ONCE(dcpaud->dcp_dev);
+}
+
+static struct apple_dcp *dcpaud_get_dcp(struct dcp_audio *dcpaud)
+{
+	struct device *dcp_dev = READ_ONCE(dcpaud->dcp_dev);
+
+	return dcp_dev ? dev_get_drvdata(dcp_dev) : NULL;
+}
+
 /* Native external audio service (DRM_APPLE_DCP_T6030_AUDIO only). */
 static inline bool dcpaud_native_link(struct dcp_audio *dcpaud)
 {
@@ -208,21 +280,27 @@ static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {
 	.periods_max		= DCPAUD_PERIODS_MAX,
 };
 
-static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
+static int dcpaud_read_remote_info_dev(struct dcp_audio *dcpaud,
+				       struct device *dcp_dev)
 {
 	int ret;
 
-	ret = dcp_audiosrv_get_elements(dcpaud->dcp_dev, dcpaud->elements,
+	ret = dcp_audiosrv_get_elements(dcp_dev, dcpaud->elements,
 					DCPAUD_ELEMENTS_MAXSIZE);
 	if (ret < 0)
 		return ret;
 
-	ret = dcp_audiosrv_get_product_attrs(dcpaud->dcp_dev, dcpaud->productattrs,
+	ret = dcp_audiosrv_get_product_attrs(dcp_dev, dcpaud->productattrs,
 					     DCPAUD_PRODUCTATTRS_MAXSIZE);
 	if (ret < 0)
 		return ret;
 
 	return 0;
+}
+
+static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
+{
+	return dcpaud_read_remote_info_dev(dcpaud, READ_ONCE(dcpaud->dcp_dev));
 }
 
 static int dcpaud_interval_bitmask(struct snd_interval *i,
@@ -269,7 +347,7 @@ static void dcpaud_consult_elements(struct dcp_audio *dcpaud,
 {
 	struct dcp_sound_format_mask sieve;
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -323,7 +401,7 @@ static int dcpaud_select_cookie(struct dcp_audio *dcpaud,
 {
 	struct dcp_sound_format_mask sieve;
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -486,6 +564,7 @@ static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)
 static int dcp_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	struct snd_dmaengine_dai_dma_data dma_data = {
 		.flags = SND_DMAENGINE_PCM_DAI_FLAG_PACK,
 	};
@@ -515,7 +594,10 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto refine;
 	}
 
-	ret = dcp_audio_dma_get(dcpaud->dcp_dev);
+	if (!dcp_dev)
+		return -ENODEV;
+
+	ret = dcp_audio_dma_get(dcp_dev);
 	if (ret < 0)
 		return ret;
 
@@ -526,9 +608,9 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto err_put_dma;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	gen = dcp_audiosrv_instance(dcpaud->dcp_dev);
+	gen = dcp_audiosrv_instance(dcp_dev);
 #endif
-	ret = dcpaud_read_remote_info(dcpaud);
+	ret = dcpaud_read_remote_info_dev(dcpaud, dcp_dev);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	/*
 	 * The firmware announces the audio service again while the display
@@ -539,7 +621,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 	 * (a non-zero retcode); a missing service, a timeout or no memory is
 	 * not waited out.
 	 */
-	if (ret == -EINVAL && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {
+	if (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {
 		dev_dbg(dcpaud->dev, "sink info read failed on a replaced instance (%d), retrying\n",
 			ret);
 		mutex_lock(&dcpaud->data_lock);
@@ -548,7 +630,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		mutex_unlock(&dcpaud->data_lock);
 		if (dcpaud->open_unplugged)
 			goto fallback_unplugged;
-		ret = dcpaud_read_remote_info(dcpaud);
+		ret = dcpaud_read_remote_info_dev(dcpaud, dcp_dev);
 	}
 #endif
 	if (ret == -ENODEV) {
@@ -582,7 +664,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 
 fallback_unplugged:
 	dcpaud_release_dma(dcpaud);
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	have_dma = false;
 	hw = dcp_pcm_hw_unplugged;
 refine:
@@ -610,7 +692,9 @@ refine:
 	if (!have_dma) {
 		ret = snd_pcm_hw_constraint_integer(substream->runtime,
 						    SNDRV_PCM_HW_PARAM_PERIODS);
-		return ret < 0 ? ret : 0;
+		if (ret < 0)
+			return ret;
+		goto opened;
 	}
 
 	ret = snd_dmaengine_pcm_open(substream, dcpaud->chan);
@@ -630,19 +714,28 @@ refine:
 			substream->managed_buffer_alloc = 1;
 		}
 	}
+opened:
+	mutex_lock(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = true;
+	mutex_unlock(&dcpaud->runtime_lock);
 	return 0;
 
 err_release_dma:
 	dcpaud_release_dma(dcpaud);
 err_put_dma:
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	return ret;
 }
 
 static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	int ret;
+
+	mutex_lock(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = false;
+	mutex_unlock(&dcpaud->runtime_lock);
 
 	dcpaud->selected_chmap.channels = 0;
 	dcpaud->open_unplugged = false;
@@ -655,7 +748,7 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 	ret = snd_dmaengine_pcm_close(substream);
 	if (!dcpaud_native_link(dcpaud)) {
 		dcpaud_release_dma(dcpaud);
-		dcp_audio_dma_put(dcpaud->dcp_dev);
+		dcp_audio_dma_put(dcp_dev);
 	}
 
 	return ret;
@@ -1062,7 +1155,7 @@ static int dcpaud_pin_rate_format(struct dcp_audio *dcpaud,
 	};
 	struct dcp_sound_format_mask hits = { 0, 0, 0 };
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -1182,21 +1275,28 @@ static void dcpaud_silence_stop(struct dcp_audio *dcpaud)
 	dev_dbg(dcpaud->dev, "held link's silence stopped\n");
 }
 
-static void dcpaud_link_teardown(struct dcp_audio *dcpaud);
+static void dcpaud_link_teardown_dev(struct dcp_audio *dcpaud,
+				     struct device *dcp_dev);
 
 /*
  * A held link went with its audio service (sink change, unplug): its silence
  * stops and its state is dropped unsent, so that a new service's stream
  * prepares and starts its own link.
  */
-static void dcpaud_drop_stale(struct dcp_audio *dcpaud)
+static void dcpaud_drop_stale_dev(struct dcp_audio *dcpaud,
+				  struct device *dcp_dev)
 {
 	lockdep_assert_held(&dcpaud->link_lock);
 	if ((dcpaud->silence_running || dcpaud->link_prepared || dcpaud->link_started) &&
-	    !dcp_audiosrv_link_live(dcpaud->dcp_dev)) {
+	    (!dcp_dev || !dev_get_drvdata(dcp_dev) || !dcp_audiosrv_link_live(dcp_dev))) {
 		dev_dbg(dcpaud->dev, "held link went with its service\n");
-		dcpaud_link_teardown(dcpaud);
+		dcpaud_link_teardown_dev(dcpaud, dcp_dev);
 	}
+}
+
+static void dcpaud_drop_stale(struct dcp_audio *dcpaud)
+{
+	dcpaud_drop_stale_dev(dcpaud, dcpaud->dcp_dev);
 }
 
 static void dcpaud_stale_work(struct work_struct *work)
@@ -1211,6 +1311,7 @@ static void dcpaud_stale_work(struct work_struct *work)
 static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	bool open_ok = false, had_dma = false;
 	bool live;
 	int ret;
@@ -1218,7 +1319,7 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 	scoped_guard(mutex, &dcpaud->data_lock)
 		live = dcpaud->connected;
 	if (live) {
-		ret = dcp_audiosrv_open(dcpaud->dcp_dev);
+		ret = dcp_audiosrv_open(dcp_dev);
 		if (ret)
 			return ret;
 	}
@@ -1261,10 +1362,10 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 					dcpaud_release_dma_locked(dcpaud);
 			}
 		}
-		if (live && !held)
-			dcp_audiosrv_close(dcpaud->dcp_dev);
+		if (live && !held && dcp_dev && dev_get_drvdata(dcp_dev))
+			dcp_audiosrv_close(dcp_dev);
 		if (open_ok && had_dma)
-			dcp_audio_dma_put(dcpaud->dcp_dev);
+			dcp_audio_dma_put(dcp_dev);
 	}
 
 	return ret;
@@ -1273,6 +1374,7 @@ static int dcp_pcm_native_open(struct snd_pcm_substream *substream)
 static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	bool had_dma = !!substream->runtime->private_data;
 	int ret = dcp_pcm_close(substream);
 	bool held;
@@ -1282,15 +1384,15 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
 	 * channel's transfer, which leaves the idle one, the silence, running.
 	 */
 	scoped_guard(mutex, &dcpaud->link_lock) {
-		dcpaud_drop_stale(dcpaud);
+		dcpaud_drop_stale_dev(dcpaud, dcp_dev);
 		held = dcpaud->silence_running;
 		if (!held)
 			dcpaud_release_dma_locked(dcpaud);
 	}
-	if (!held)
-		dcp_audiosrv_close(dcpaud->dcp_dev);
+	if (!held && dcp_dev && dev_get_drvdata(dcp_dev))
+		dcp_audiosrv_close(dcp_dev);
 	if (had_dma)
-		dcp_audio_dma_put(dcpaud->dcp_dev);
+		dcp_audio_dma_put(dcp_dev);
 
 	return ret;
 }
@@ -1300,7 +1402,8 @@ static int dcp_pcm_native_close(struct snd_pcm_substream *substream)
  * that instance while it is published; a removed instance took it along.
  * The service can disappear after the check, so -ENODEV during teardown is normal.
  */
-static void dcpaud_link_teardown(struct dcp_audio *dcpaud)
+static void dcpaud_link_teardown_dev(struct dcp_audio *dcpaud,
+				     struct device *dcp_dev)
 {
 	bool live;
 	int ret;
@@ -1309,31 +1412,37 @@ static void dcpaud_link_teardown(struct dcp_audio *dcpaud)
 	/* A held link's silence ends with it. */
 	dcpaud_silence_stop(dcpaud);
 	live = (dcpaud->link_prepared || dcpaud->link_started) &&
-	       dcp_audiosrv_link_live(dcpaud->dcp_dev);
+	       dcp_dev && dev_get_drvdata(dcp_dev) &&
+	       dcp_audiosrv_link_live(dcp_dev);
 	if (dcpaud->link_started && live) {
 		/* Firmware 27, as macOS: the link's state as the stream stops. */
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_QUERY,
+		ret = dcp_audiosrv_link(dcp_dev, DCP_AUDIO_LINK_QUERY,
 					&dcpaud->link_cookie);
 		if (ret && ret != -ENODEV)
 			dev_err(dcpaud->dev, "audio link query failed: %d\n", ret);
 		/* As macOS: the stopping notification, then STOP, same link data. */
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_WILL_STOP,
+		ret = dcp_audiosrv_link(dcp_dev, DCP_AUDIO_LINK_WILL_STOP,
 					&dcpaud->link_cookie);
 		if (ret && ret != -ENODEV)
 			dev_err(dcpaud->dev, "audio link will-stop failed: %d\n", ret);
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_STOP,
+		ret = dcp_audiosrv_link(dcp_dev, DCP_AUDIO_LINK_STOP,
 					&dcpaud->link_cookie);
 		if (ret && ret != -ENODEV)
 			dev_err(dcpaud->dev, "audio link stop failed: %d\n", ret);
 	}
 	dcpaud->link_started = false;
 	if (dcpaud->link_prepared && live) {
-		ret = dcp_audiosrv_link(dcpaud->dcp_dev, DCP_AUDIO_LINK_COMPLETE,
+		ret = dcp_audiosrv_link(dcp_dev, DCP_AUDIO_LINK_COMPLETE,
 					&dcpaud->link_cookie);
 		if (ret && ret != -ENODEV)
 			dev_err(dcpaud->dev, "audio link complete failed: %d\n", ret);
 	}
 	dcpaud->link_prepared = false;
+}
+
+static void dcpaud_link_teardown(struct dcp_audio *dcpaud)
+{
+	dcpaud_link_teardown_dev(dcpaud, dcpaud->dcp_dev);
 }
 
 /*
@@ -1367,12 +1476,13 @@ static int dcp_pcm_native_hw_params(struct snd_pcm_substream *substream,
 static int dcp_pcm_native_hw_free(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 
 	dcpaud_free_void_buffer(substream);
 
 	guard(mutex)(&dcpaud->link_lock);
 	if (!dcpaud->silence_running)
-		dcpaud_link_teardown(dcpaud);
+		dcpaud_link_teardown_dev(dcpaud, dcp_dev);
 
 	return 0;
 }
@@ -1611,7 +1721,7 @@ static int dcpaud_select_default_cookie(struct dcp_audio *dcpaud)
 	};
 	struct dcp_sound_format_mask hits = { 0, 0, 0 };
 	struct dcp_parse_ctx elements = {
-		.dcp = dev_get_drvdata(dcpaud->dcp_dev),
+		.dcp = dcpaud_get_dcp(dcpaud),
 		.blob = dcpaud->elements + 4,
 		.len = DCPAUD_ELEMENTS_MAXSIZE - 4,
 		.pos = 0,
@@ -1799,7 +1909,8 @@ void dcpaud_release_link(struct platform_device *pdev, const u64 *gen)
 	if (!dcpaud->link_prepared && !dcpaud->link_started)
 		return;
 	/* Only that instance's link: a later instance's PCM keeps its own. */
-	if (gen && !dcp_audiosrv_link_on(dcpaud->dcp_dev, *gen))
+	if (gen && (!dcpaud->dcp_dev || !dev_get_drvdata(dcpaud->dcp_dev) ||
+		    !dcp_audiosrv_link_on(dcpaud->dcp_dev, *gen)))
 		return;
 	dcpaud_silence_stop(dcpaud);
 	/* A stopped stream still playing its cleared buffer: sync_stop finishes it. */
@@ -1921,9 +2032,21 @@ static void dcpaud_finish_eld(u8 *eld)
 		DIV_ROUND_UP(drm_eld_calc_baseline_block_size(eld), 4);
 }
 
+static struct device *dcpaud_dcp_dev_get(struct dcp_audio *dcpaud)
+{
+	guard(mutex)(&dcpaud->data_lock);
+	return get_device(dcpaud->dcp_dev);
+}
+
 static void dcpaud_build_eld(struct dcp_audio *dcpaud, u8 *eld)
 {
-	if (dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE))
+	struct device *dcp_dev __free(put_device) = dcpaud_dcp_dev_get(dcpaud);
+
+	if (!dcp_dev) {
+		memset(eld, 0, DCPAUD_ELD_SIZE);
+		return;
+	}
+	if (dcp_audio_sink_eld(dcp_dev, eld, DCPAUD_ELD_SIZE))
 		memset(eld, 0, DCPAUD_ELD_SIZE);
 	dcpaud_finish_eld(eld);
 }
@@ -1984,6 +2107,10 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected,
 	snd_jack_report(dcpaud->jack, connected ? SND_JACK_AVOUT : 0);
 
 	if (!connected) {
+		guard(mutex)(&dcpaud->runtime_lock);
+		if (!dcpaud->runtime_live)
+			return;
+
 		snd_pcm_stream_lock(substream);
 		/*
 		 * A stream without a sink plays on, see dcpaud_void_start(). One
@@ -1991,10 +2118,10 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected,
 		 * for the sleep, and the stream goes on with the sink connected
 		 * after the wake, see dcpaud_take_kept().
 		 */
-		if (substream->runtime && substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED &&
+		if (substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED &&
 		    !dcpaud->open_unplugged)
 			WRITE_ONCE(dcpaud->kept, true);
-		else if (substream->runtime && !dcpaud->void_running)
+		else if (!dcpaud->void_running)
 			snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
 		snd_pcm_stream_unlock(substream);
 	}
@@ -2102,15 +2229,23 @@ extern bool hdmi_audio;
 
 static int dcpaud_init_snd_card(struct dcp_audio *dcpaud)
 {
+	struct dcpaud_card *cpriv;
 	int ret;
+
 	if (!hdmi_audio)
 		return -ENODEV;
 
-
 	ret = snd_card_new(dcpaud->dev, DCPAUD_CARD_SLOTS, dcpaud->port_id,
-			   THIS_MODULE, 0, &dcpaud->card);
+			   THIS_MODULE, sizeof(*cpriv), &dcpaud->card);
 	if (ret)
 		return ret;
+
+	cpriv = dcpaud->card->private_data;
+	dcpaud_get(dcpaud);
+	cpriv->dcpaud = dcpaud;
+	cpriv->dcp_dev = get_device(dcpaud->dcp_dev);
+	cpriv->dma_dev = get_device(dcpaud->dma_dev);
+	dcpaud->card->private_free = dcpaud_card_free;
 
 	dcpaud_set_card_names(dcpaud);
 
@@ -2158,12 +2293,17 @@ static void dcpaud_replaced_work(struct work_struct *work)
 
 	if (!substream || !dcpaud->dcp_dev)
 		return;
+
+	guard(mutex)(&dcpaud->runtime_lock);
+	if (!dcpaud->runtime_live)
+		return;
+
 	/*
 	 * Under the stream lock (a mutex: the PCM is nonatomic), as START
 	 * takes the instance under it: no START completes in between.
 	 */
 	snd_pcm_stream_lock_irq(substream);
-	if (substream->runtime && snd_pcm_running(substream) && !dcpaud->void_running &&
+	if (snd_pcm_running(substream) && !dcpaud->void_running &&
 	    dcpaud->start_gen != dcp_audiosrv_instance(dcpaud->dcp_dev)) {
 		dev_dbg(dcpaud->dev, "stream's link went with its service\n");
 		snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
@@ -2177,7 +2317,7 @@ void dcpaud_connect(struct platform_device *pdev, bool connected)
 	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
 	u8 eld[DCPAUD_ELD_SIZE];
 
-	if (connected && dcpaud->dcp_dev)
+	if (connected)
 		dcpaud_build_eld(dcpaud, eld);
 	else
 		memset(eld, 0, sizeof(eld));
@@ -2221,10 +2361,13 @@ static bool dcpaud_eld_update(struct dcp_audio *dcpaud, const u8 *eld)
  */
 static bool dcpaud_refresh_eld_from_edid(struct dcp_audio *dcpaud)
 {
+	struct device *dcp_dev __free(put_device) = dcpaud_dcp_dev_get(dcpaud);
 	u8 eld[DCPAUD_ELD_SIZE];
 	int ret;
 
-	ret = dcp_audio_sink_eld(dcpaud->dcp_dev, eld, DCPAUD_ELD_SIZE);
+	if (!dcp_dev)
+		return false;
+	ret = dcp_audio_sink_eld(dcp_dev, eld, DCPAUD_ELD_SIZE);
 	if (ret == -ENOLINK) {
 		memset(eld, 0, sizeof(eld));
 		dcpaud_finish_eld(eld);
@@ -2263,10 +2406,12 @@ void dcpaud_refresh_eld(struct platform_device *pdev)
 	struct dcp_audio *dcpaud = platform_get_drvdata(pdev);
 	struct snd_card *card __free(snd_card_unref) = NULL;
 
-	if (!dcpaud || !dcpaud->dcp_dev)
+	if (!dcpaud)
 		return;
-	scoped_guard(mutex, &dcpaud->data_lock)
-		card = dcpaud_card_get(dcpaud);
+	scoped_guard(mutex, &dcpaud->data_lock) {
+		if (dcpaud->dcp_dev)
+			card = dcpaud_card_get(dcpaud);
+	}
 	if (card && dcpaud_refresh_eld_from_edid(dcpaud))
 		snd_ctl_notify(card, SNDRV_CTL_EVENT_MASK_VALUE, &dcpaud->eld_ctl->id);
 }
@@ -2293,22 +2438,51 @@ void dcpaud_disconnect(struct platform_device *pdev)
 #endif
 }
 
-static int dcpaud_bind(struct device *dev)
+static void dcpaud_rpm_disable(void *data)
 {
-	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
+	struct dcp_audio *dcpaud = data;
+
+	dcpaud->rpm_enabled = false;
+	pm_runtime_disable(dcpaud->dev);
+}
+
+static int dcpaud_enable_rpm(struct dcp_audio *dcpaud)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_enable_rpm, dcpaud);
+	pm_runtime_enable(dcpaud->dev);
+	dcpaud->rpm_enabled = true;
+	return devm_add_action_or_reset(dcpaud->dev, dcpaud_rpm_disable, dcpaud);
+}
+
+static void dcpaud_put_devices(struct dcp_audio *dcpaud)
+{
+	struct device *dma_dev, *dcp_dev;
+
+	if (dcpaud->dma_link) {
+		device_link_del(dcpaud->dma_link);
+		dcpaud->dma_link = NULL;
+	}
+	scoped_guard(mutex, &dcpaud->data_lock) {
+		dma_dev = dcpaud->dma_dev;
+		dcpaud->dma_dev = NULL;
+		dcp_dev = dcpaud->dcp_dev;
+		WRITE_ONCE(dcpaud->dcp_dev, NULL);
+	}
+	put_device(dma_dev);
+	put_device(dcp_dev);
+}
+
+static int dcpaud_lookup_devices(struct device *dev, struct dcp_audio *dcpaud,
+				 struct platform_device **dcp_pdev_out,
+				 struct platform_device **dma_pdev_out)
+{
 	struct device_node *endpoint, *dcp_node = NULL;
 	struct platform_device *dcp_pdev, *dma_pdev;
 	struct of_phandle_args dma_spec;
 	int index;
-	int ret;
 
-	pm_runtime_get_noresume(dev);
-	pm_runtime_set_active(dev);
-
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to enable runtime PM: %d\n", ret);
-	dcpaud->rpm_enabled = true;
+	KUNIT_STATIC_STUB_REDIRECT(dcpaud_lookup_devices, dev, dcpaud,
+				   dcp_pdev_out, dma_pdev_out);
 
 	/* find linked DCP instance */
 	endpoint = of_graph_get_endpoint_by_regs(dev->of_node, 0, 0);
@@ -2319,8 +2493,7 @@ static int dcpaud_bind(struct device *dev)
 	if (!dcp_node || !of_device_is_available(dcp_node)) {
 		of_node_put(dcp_node);
 		dev_info(dev, "No audio support\n");
-		ret = -ENODEV;
-		goto rpm_put;
+		return -ENODEV;
 	}
 	dcpaud_port_names(dcpaud, dcp_node);
 
@@ -2328,16 +2501,14 @@ static int dcpaud_bind(struct device *dev)
 	if (index < 0) {
 		dev_err(dev, "No dma-names property\n");
 		of_node_put(dcp_node);
-		ret = index;
-		goto rpm_put;
+		return index;
 	}
 
 	if (of_parse_phandle_with_args(dev->of_node, "dmas", "#dma-cells", index,
 				       &dma_spec) || !dma_spec.np) {
 		dev_err(dev, "Failed to parse dmas property\n");
 		of_node_put(dcp_node);
-		ret = -ENODEV;
-		goto rpm_put;
+		return -ENODEV;
 	}
 
 	dcp_pdev = of_find_device_by_node(dcp_node);
@@ -2345,27 +2516,53 @@ static int dcpaud_bind(struct device *dev)
 	if (!dcp_pdev) {
 		of_node_put(dma_spec.np);
 		dev_info(dev, "No DP/HDMI audio device, dcp not ready\n");
-		ret = -EPROBE_DEFER;
-		goto rpm_put;
+		return -EPROBE_DEFER;
 	}
-	dcpaud->dcp_dev = &dcp_pdev->dev;
-
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	/* Native external roles share the link lifecycle. */
-	if (dcp_audiosrv_native_link(dcpaud->dcp_dev))
-		dcpaud->native_link = true;
-#endif
 
 	dma_pdev = of_find_device_by_node(dma_spec.np);
 	of_node_put(dma_spec.np);
 	if (!dma_pdev) {
 		put_device(&dcp_pdev->dev);
-		dcpaud->dcp_dev = NULL;
 		dev_info(dev, "No DMA device\n");
-		ret = -EPROBE_DEFER;
-		goto rpm_put;
+		return -EPROBE_DEFER;
 	}
-	dcpaud->dma_dev = &dma_pdev->dev;
+
+	*dcp_pdev_out = dcp_pdev;
+	*dma_pdev_out = dma_pdev;
+	return 0;
+}
+
+static int dcpaud_bind(struct device *dev)
+{
+	struct dcp_audio *dcpaud = dev_get_drvdata(dev);
+	struct platform_device *dcp_pdev, *dma_pdev;
+	int ret;
+
+	pm_runtime_get_noresume(dev);
+	if (!dcpaud->rpm_enabled) {
+		pm_runtime_set_active(dev);
+		ret = dcpaud_enable_rpm(dcpaud);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return dev_err_probe(dev, ret,
+					     "Failed to enable runtime PM: %d\n",
+					     ret);
+		}
+	}
+
+	ret = dcpaud_lookup_devices(dev, dcpaud, &dcp_pdev, &dma_pdev);
+	if (ret)
+		goto rpm_put;
+
+	scoped_guard(mutex, &dcpaud->data_lock) {
+		dcpaud->dcp_dev = &dcp_pdev->dev;
+		dcpaud->dma_dev = &dma_pdev->dev;
+	}
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+	/* Native external roles share the link lifecycle. */
+	dcpaud->native_link = dcp_audiosrv_native_link(dcpaud->dcp_dev);
+#endif
 
 	dcpaud->dma_link = device_link_add(dev, dcpaud->dma_dev,
 					   DL_FLAG_PM_RUNTIME |
@@ -2391,15 +2588,8 @@ static int dcpaud_bind(struct device *dev)
 					DCPAUD_ELEMENTS_MAXSIZE);
 		dcpaud_expose_debugfs_blob(dcpaud, "product_attrs", dcpaud->productattrs,
 					DCPAUD_PRODUCTATTRS_MAXSIZE);
-	} else if (dcpaud->standalone) {
-		if (dcpaud->dma_link) {
-			device_link_del(dcpaud->dma_link);
-			dcpaud->dma_link = NULL;
-		}
-		put_device(&dma_pdev->dev);
-		dcpaud->dma_dev = NULL;
-		put_device(&dcp_pdev->dev);
-		dcpaud->dcp_dev = NULL;
+	} else {
+		dcpaud_put_devices(dcpaud);
 	}
 
 rpm_put:
@@ -2466,15 +2656,12 @@ static void dcpaud_unbind(struct device *dev)
 						  dcpaud->silence, dcpaud->silence_addr);
 			dcpaud->silence = NULL;
 		}
-		if (held)
+		if (held && dcpaud->dcp_dev)
 			dcp_audiosrv_close(dcpaud->dcp_dev);
 	}
 #endif
 
-	if (dcpaud->dma_link) {
-		device_link_del(dcpaud->dma_link);
-		dcpaud->dma_link = NULL;
-	}
+	dcpaud_put_devices(dcpaud);
 }
 
 static void dcpaud_quiesce_standalone(struct dcp_audio *dcpaud,
@@ -2539,36 +2726,31 @@ static const struct component_ops dcpaud_comp_ops = {
 	.unbind	= dcpaud_comp_unbind,
 };
 
-static void dcpaud_free_elements(void *elements)
+static struct dcp_audio *dcpaud_alloc(struct device *dev)
 {
-	kvfree(elements);
-}
-
-static int dcpaud_probe(struct platform_device *pdev)
-{
-	struct device_node *endpoint, *dcp_node = NULL;
 	struct dcp_audio *dcpaud;
 	int ret;
 
-	dcpaud = devm_kzalloc(&pdev->dev, sizeof(*dcpaud), GFP_KERNEL);
+	dcpaud = kzalloc_obj(*dcpaud);
 	if (!dcpaud)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
+
+	kref_init(&dcpaud->refcount);
+	ret = devm_add_action_or_reset(dev, dcpaud_put_action, dcpaud);
+	if (ret)
+		return ERR_PTR(ret);
 
 	dcpaud->elements = kvzalloc(DCPAUD_ELEMENTS_MAXSIZE, GFP_KERNEL);
 	if (!dcpaud->elements)
-		return -ENOMEM;
-	ret = devm_add_action_or_reset(&pdev->dev, dcpaud_free_elements,
-				       dcpaud->elements);
-	if (ret)
-		return ret;
+		return ERR_PTR(-ENOMEM);
 
-	dcpaud->productattrs = devm_kzalloc(&pdev->dev, DCPAUD_PRODUCTATTRS_MAXSIZE,
-					    GFP_KERNEL);
+	dcpaud->productattrs = kzalloc(DCPAUD_PRODUCTATTRS_MAXSIZE, GFP_KERNEL);
 	if (!dcpaud->productattrs)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 
-	dcpaud->dev = &pdev->dev;
+	dcpaud->dev = dev;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);
@@ -2577,6 +2759,19 @@ static int dcpaud_probe(struct platform_device *pdev)
 	disable_work(&dcpaud->replaced_work);
 #endif
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
+	return dcpaud;
+}
+
+static int dcpaud_probe(struct platform_device *pdev)
+{
+	struct device_node *endpoint, *dcp_node = NULL;
+	struct dcp_audio *dcpaud;
+	int ret;
+
+	dcpaud = dcpaud_alloc(&pdev->dev);
+	if (IS_ERR(dcpaud))
+		return PTR_ERR(dcpaud);
+
 	platform_set_drvdata(pdev, dcpaud);
 
 	endpoint = of_graph_get_endpoint_by_regs(pdev->dev.of_node, 0, 0);
@@ -2624,6 +2819,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 			return -ENODEV;
 		}
 		dcpaud->standalone = true;
+		device_enable_async_suspend(&pdev->dev);
 		ret = dcpaud_bind(&pdev->dev);
 		if (ret) {
 			dcpaud->standalone = false;
@@ -2636,6 +2832,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 	}
 	of_node_put(dcp_node);
 
+	device_enable_async_suspend(&pdev->dev);
 	return component_add(&pdev->dev, &dcpaud_comp_ops);
 }
 
@@ -2654,18 +2851,7 @@ static void dcpaud_remove(struct platform_device *pdev)
 #endif
 			dcpaud->chan = NULL;
 		}
-		if (dcpaud->dma_link) {
-			device_link_del(dcpaud->dma_link);
-			dcpaud->dma_link = NULL;
-		}
-		if (dcpaud->dma_dev) {
-			put_device(dcpaud->dma_dev);
-			dcpaud->dma_dev = NULL;
-		}
-		if (dcpaud->dcp_dev) {
-			put_device(dcpaud->dcp_dev);
-			dcpaud->dcp_dev = NULL;
-		}
+		dcpaud_put_devices(dcpaud);
 		dcpaud->standalone = false;
 		return;
 	}

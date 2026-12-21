@@ -38,19 +38,23 @@ apple,t6032-jpeg      wide64     0x0f0008                  yes
 apple,t6041-jpeg      wide64     0x100008                  yes
 apple,t8132-jpeg      wide64     0x100008                  yes
 apple,t8140-jpeg      wide64     0x110000                  yes
-apple,t6050-jpeg      wide64     0x110010                  no
-apple,t8142-jpeg      wide64     0x110010                  no
+apple,t6050-jpeg      wide64     0x110010                  yes
+apple,t8142-jpeg      wide64     0x110010                  yes
+apple,t8152-jpeg      wide64     0x120008                  no
 ===================  =========  ========================  ========
 
 On the wide64 engines the HWREV readback equals the hardware description's
 ``hw-type`` with the stepping nibble masked (read back on T8112, T6020, T8122,
 T6030, T6041, T8140, T8142, and T6050). T6020's engines read ``0x0e0010``, not
 T8112's ``0x0e0008``; T6021 and T6022 bind the T6020 data without a readback.
-T8132 has the T6041 identity and shares its data. T8142 (read back on a J815)
-has the T6050 identity and shares its data:
-macOS 27.2.1 programs its engines with T6050's reset image and job sequence,
-write for write. T6050 and T8142 use the T6050 job layout and remain
-encode-only until their decode layout is qualified. T8103 binds the T6000
+T8132 has the T6041 identity and shares its data. T8142 (read back on a J815 and J813) has the T6050 identity and shares its
+data: macOS 27.2.1 programs its engines with T6050's reset image and job
+sequence, write for write. T6050 and T8142 decode jobs use the T6050 job
+layout, programming output dimensions at ``0x360``/``0x364`` instead of the
+removed ``0x064``/``0x068``/``0x078``/``0x07c`` plane-size registers, keeping
+the reset/DMA-ID pipe limits intact, and setting ``AJ_IO_FLAGS_T6050``. T8152
+shares the T6050 layout and remains encode-only until its hardware decode row
+is qualified. T8103 binds the T6000
 ``legacy32`` variant; engines whose hardware reports an unexpected HWREV
 (including the legacy selector ``0x0a0103``) are refused at probe.
 

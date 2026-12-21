@@ -554,22 +554,60 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+int isp_cmd_ch_face_detection_enable_mask(struct apple_isp *isp, u32 chan,
+					  u32 mask)
 {
 	struct cmd_ch_face_detection args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
 		.chan = chan,
+		.arg = mask,
 	};
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_face_detection_enable_mask(isp, chan, 0);
+}
+
+int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
+					 u32 max_faces, u32 flags, u32 enable)
+{
+	struct cmd_ch_face_detection_config_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_CONFIG_SET),
+		.chan = chan,
+		.max_faces = max_faces,
+		.flags = flags,
+		.enable = enable,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
 {
-	struct cmd_ch_face_detection args = {
+	struct cmd_ch_face_detection_ctl args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
 		.chan = chan,
 	};
-	return CISP_SEND_IN(isp, args);
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_STOP),
+		.chan = chan,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_DISABLE),
+		.chan = chan,
+	};
+	return CISP_SEND_INOUT(isp, args);
 }
 
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
@@ -583,6 +621,94 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 		.enable_chroma = enable_chroma,
 	};
 	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
+			   u8 weight)
+{
+	struct cmd_ch_mbnr_config args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MBNR_CONFIG),
+		.chan = chan,
+		.use_case = use_case,
+	};
+
+	memset(args.band_weights, weight, sizeof(args.band_weights));
+	memset(args.band_enable, 1, sizeof(args.band_enable));
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_knob_manual_control(struct apple_isp *isp, u32 chan,
+				   bool enable)
+{
+	struct cmd_ch_knob_manual_control args = {
+		.opcode = CISP_OPCODE(enable ?
+			CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE :
+			CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE),
+		.chan = chan,
+		.arg = enable ? 1 : 0,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_ycchistogram_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_ycchistogram_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_YCCHISTOGRAM_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_rnf_strength_set(struct apple_isp *isp, u32 chan, u32 use_case,
+				u32 strength)
+{
+	struct cmd_ch_knob_strength_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_RNF_STRENGTH_SET),
+		.chan = chan,
+		.use_case = use_case,
+		.strength = strength,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_lce_knob_set(struct apple_isp *isp, u32 chan, u32 use_case,
+			    u32 strength)
+{
+	struct cmd_ch_knob_strength_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_LCE_KNOB_SET),
+		.chan = chan,
+		.use_case = use_case,
+		.strength = strength,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_distortion_data_get(struct apple_isp *isp, u32 chan, u8 **out)
+{
+	u8 *buf;
+	int err;
+
+	buf = kzalloc(ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	put_unaligned_le64(CISP_OPCODE(CISP_CMD_CH_DISTORTION_DATA_GET), buf);
+	put_unaligned_le32(chan, buf + 8);
+
+	err = isp_cmd_send_data(isp, buf, ISP_DISTORTION_DATA_SIZE,
+				ISP_DISTORTION_DATA_SIZE, CISP_TIMEOUT);
+	if (err) {
+		kfree(buf);
+		return err;
+	}
+
+	*out = devm_kmemdup(isp->dev, buf, ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
+	kfree(buf);
+	if (!*out)
+		return -ENOMEM;
+
+	return 0;
 }
 
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
@@ -761,6 +887,7 @@ int isp_cmd_apple_ch_tnr_start_h17(struct apple_isp *isp, u32 chan)
 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START),
 		.chan = chan,
 		.unk_c = 1,
+		.unk_10 = 1,
 	};
 	return CISP_SEND_IN(isp, args);
 }
@@ -919,6 +1046,160 @@ int isp_cmd_ch_semantic_awb_enable(struct apple_isp *isp, u32 chan, u32 enable)
 		.enable = enable,
 	};
 	return CISP_SEND_IN(isp, args);
+}
+
+static int isp_cmd_ch_u32_param_inout(struct apple_isp *isp, u32 opcode,
+				      u32 chan, u32 val)
+{
+	struct cmd_ch_u32_param args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val = val,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_ltm_gamma_set(struct apple_isp *isp, u32 chan, u32 gamma)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_LTM_GAMMA_SET,
+					  chan, gamma);
+}
+
+int isp_cmd_ch_ltm_mode_set(struct apple_isp *isp, u32 chan, u32 mode)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_LTM_MODE_SET,
+					  chan, mode);
+}
+
+int isp_cmd_ch_hdrc_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_HDRC_ENABLE,
+					  chan, enable);
+}
+
+int isp_cmd_apple_ch_awb_rgb_colorspace_set(struct apple_isp *isp, u32 chan,
+					    u32 colorspace)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET,
+					  chan, colorspace);
+}
+
+int isp_cmd_ch_car_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_CAR_ENABLE,
+					  chan, enable);
+}
+
+int isp_cmd_ch_cpp_mode_set(struct apple_isp *isp, u32 chan, u32 mode)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_CPP_MODE,
+					  chan, mode);
+}
+
+int isp_cmd_ch_lsc_strength_set(struct apple_isp *isp, u32 chan, u32 strength)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_LSC_STRENGTH_SET,
+					  chan, strength);
+}
+
+int isp_cmd_ch_sifr_skip_interval_set(struct apple_isp *isp, u32 chan,
+				      u32 interval)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET,
+					  chan, interval);
+}
+
+int isp_cmd_ch_hr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
+			 u32 enable)
+{
+	struct cmd_ch_hr_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_HR_ENABLE),
+		.chan = chan,
+		.use_case = use_case,
+		.enable = enable,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_vhdr_dovi_metadata_enable(struct apple_isp *isp, u32 chan,
+					 u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE,
+					  chan, enable);
+}
+
+int isp_cmd_ch_vhdr_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_VHDR_ENABLE,
+					  chan, enable);
+}
+
+int isp_cmd_apple_ch_awb_temporal_stabilizer_set(struct apple_isp *isp,
+						 u32 chan, u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET,
+					  chan, enable);
+}
+
+int isp_cmd_ch_histogram_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_HISTOGRAM_ENABLE,
+					  chan, enable);
+}
+
+int isp_cmd_ch_body_detection_control(struct apple_isp *isp, u32 chan,
+				      u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_CH_BODY_DETECTION_CONTROL,
+					  chan, enable);
+}
+
+int isp_cmd_ch_ae_control_body_detection(struct apple_isp *isp, u32 chan,
+					 u32 enable)
+{
+	return isp_cmd_ch_u32_param_inout(isp,
+					  CISP_CMD_CH_AE_CONTROL_BODY_DETECTION,
+					  chan, enable);
+}
+
+int isp_cmd_ch_ae_gain_cap_set(struct apple_isp *isp, u32 chan, u32 cap)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_AE_GAIN_CAP_SET,
+					  chan, cap);
+}
+
+int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
+					u32 table_id)
+{
+	struct cmd_ch_ae_integration_table_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_INTEGRATION_TABLE_SET),
+		.chan = chan,
+		.table_id = table_id,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_ae_bias_exposure_set(struct apple_isp *isp, u32 chan, u32 bias,
+				    u32 flags)
+{
+	struct cmd_ch_ae_bias_exposure_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_BIAS_EXPOSURE_SET),
+		.chan = chan,
+		.bias = bias,
+		.flags = flags,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_ae_2wayspeed_set(struct apple_isp *isp, u32 chan, u32 speed)
+{
+	return isp_cmd_ch_u32_param_inout(isp, CISP_CMD_CH_AE_2WAYSPEED_SET,
+					  chan, speed);
 }
 
 int isp_cmd_ch_lpdp_hs_receiver_tuning_set(struct apple_isp *isp, u32 chan, u32 unk1, u32 unk2)

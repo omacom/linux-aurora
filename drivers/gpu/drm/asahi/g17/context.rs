@@ -352,7 +352,6 @@ pub(crate) struct Context {
     hold: Arc<mmu::ContextHold>,
     status: Arc<VmStatus>,
     scheduler: Arc<SchedulerStorage>,
-    scheduler_generation: u32,
     published: AtomicBool,
     /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
     /// with the [`FirmwarePages`] a queue keeps after its owner exited.
@@ -361,7 +360,7 @@ pub(crate) struct Context {
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
     /// The host's recovery generation at this context's first close, `u64::MAX` while open
-    /// ([`Self::note_closed`], [`Self::restarted_since_close`]).
+    /// ([`Self::note_closed`], [`Self::is_closed`]).
     closed_generation: AtomicU64,
     /// The kernel closed this context's queue on its client's behalf
     /// (`Firmware::close_failed_owners`) and the client has not closed it yet.
@@ -464,7 +463,6 @@ impl Context {
             Ok(())
         })?;
         fence(Ordering::SeqCst);
-        let scheduler_generation = super::ids::OBJECTS.object()?;
         let scheduler = Arc::new(scheduler, GFP_KERNEL)?;
         // Both firmware and host write work nodes (reused every 63 submissions
         // and zeroed on pool reuse). M5 keeps the whole work-state object
@@ -539,7 +537,6 @@ impl Context {
             hold,
             status,
             scheduler,
-            scheduler_generation,
             published: AtomicBool::new(false),
             kill,
             kill_seen: AtomicU64::new(u64::MAX),
@@ -860,9 +857,6 @@ impl Context {
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
         self.share.is_some() && core::ptr::eq(&*self.execution, &*other.execution)
     }
-    pub(crate) fn scheduler_generation(&self) -> u32 {
-        self.scheduler_generation
-    }
     /// The pages an installed queue record of this context still names: the
     /// scheduler page and the work storage holding the job-list head. A retained
     /// physical queue keeps these after dropping the context itself.
@@ -999,10 +993,6 @@ impl Context {
         self.closed_for_open_client.load(Ordering::Acquire)
     }
 
-    /// The host accepted a GPU restart (`generation`) after this context's first close.
-    pub(crate) fn restarted_since_close(&self, generation: u64) -> bool {
-        restarted_after(self.closed_generation.load(Ordering::Acquire), generation)
-    }
 
     /// The firmware finished the kill of this context (`killed`, its scheduler page) and the
     /// host accepted a GPU restart (`generation`) after it first saw that. See [`restarted_since`].

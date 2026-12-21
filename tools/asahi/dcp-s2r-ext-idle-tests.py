@@ -269,6 +269,11 @@ static void flush_workqueue(struct workqueue_struct *wq)
 	record(EV_FLUSH_WQ, wq->id);
 }
 
+static void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp)
+{
+	(void)dcp;
+}
+
 static void cancel_delayed_work_sync(struct delayed_work *w)
 {
 	(void)w;

@@ -7,3 +7,19 @@ Description:
 		poll(2) with POLLPRI to wait for changes, then seek to the
 		start of the file and read again. Opening a V4L2 node to
 		enumerate its formats does not start capture.
+
+What:		/sys/bus/platform/drivers/apple-isp/<device>/distortion_data
+Date:		December 2026
+Contact:	linux-media@vger.kernel.org
+Description:
+		Read-only binary lens distortion calibration for the built-in
+		camera module. The H17 ISP driver caches the 4376-byte firmware
+		reply during sensor detection. The version at byte offset 0x10
+		is a little-endian 32-bit integer. The remaining layout depends
+		on the firmware. Applications should check the version before
+		using the calibration for lens correction.
+
+		Reads support byte offsets and return ENODATA when calibration
+		is unavailable, including before deferred sensor detection and
+		on earlier ISP generations. Reading the file does not start
+		the camera.

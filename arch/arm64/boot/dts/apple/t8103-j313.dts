@@ -38,6 +38,8 @@
 &dcp {
 	apple,camera-indicator-surface = <3>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j313", "apple,panel";
@@ -98,6 +100,10 @@
 		spi-cs-inactive-delay-ns = <250000>;
 		spien-gpios = <&pinctrl_ap 195 0>;
 		interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+
+		multi-touch {
+			apple,touch-states;
+		};
 	};
 };
 
@@ -200,6 +206,8 @@
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -371,6 +379,8 @@
 #include "isp-imx248.dtsi"
 
 &isp {
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <1>;
 };
 

@@ -142,7 +142,7 @@ static void ptrace_set_get_vl(pid_t child, unsigned int vl, bool *supported)
 		return;
 	}
 
-	ksft_test_result(new_za->vl = prctl_vl, "Set VL %u\n", vl);
+	ksft_test_result(new_za->vl == prctl_vl, "Set VL %u\n", vl);
 
 	free(new_za);
 }

@@ -91,8 +91,10 @@ static bool hibernate_restored;
  * whose hardware went through a boot, and PMSG_RECOVER in the kernel that
  * hibernated when hibernation is aborted before the image is created (a device
  * failed to freeze, a wakeup event).  True from the restore until the next
- * hibernation starts (hibernation_snapshot()); meant for code that runs after
- * the restore, such as the PM_POST_HIBERNATION notifiers.
+ * sleep, hibernation, or restore transition starts (PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, PM_RESTORE_PREPARE, or hibernation_snapshot());
+ * meant for code that runs after the restore, such as the PM_POST_HIBERNATION
+ * notifiers.
  */
 bool pm_hibernate_is_restored(void)
 {
@@ -146,6 +148,20 @@ int pm_hibernate_restored_cold(void)
 	return READ_ONCE(hibernate_restored_cold);
 }
 EXPORT_SYMBOL_GPL(pm_hibernate_restored_cold);
+
+/**
+ * hibernate_clear_restored - Clear restored-from-image state before a new transition.
+ *
+ * Called from the PM notifier chain helper at the start of PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, and PM_RESTORE_PREPARE, and at the entry to
+ * hibernation_snapshot(), so that a subsequent sleep or aborted hibernation
+ * does not observe stale restored state from an earlier restore.
+ */
+void hibernate_clear_restored(void)
+{
+	WRITE_ONCE(hibernate_restored, false);
+	WRITE_ONCE(hibernate_restored_cold, -ENODATA);
+}
 
 /* Set while this kernel loads a hibernation image, see pm_hibernate_is_loading(). */
 static bool hibernate_loading;
@@ -657,8 +673,7 @@ int hibernation_snapshot(int platform_mode)
 	int error;
 
 	pm_suspend_clear_flags();
-	WRITE_ONCE(hibernate_restored, false);
-	WRITE_ONCE(hibernate_restored_cold, -ENODATA);
+	hibernate_clear_restored();
 	error = platform_begin(platform_mode);
 	if (error)
 		goto Close;
@@ -1896,3 +1911,7 @@ __setup("hibernate=", hibernate_setup);
 __setup("resumewait", resumewait_setup);
 __setup("resumedelay=", resumedelay_setup);
 __setup("nohibernate", nohibernate_setup);
+
+#if IS_ENABLED(CONFIG_PM_HIBERNATE_KUNIT_TEST)
+#include "hibernate-test.c"
+#endif

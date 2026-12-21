@@ -220,6 +220,10 @@ struct avd_vp9_ctx {
 	 */
 	struct avd_buf seg_buf[2];
 	unsigned int seg_cur;
+	struct {
+		struct v4l2_ctrl_vp9_frame decode_params;
+		struct v4l2_ctrl_vp9_compressed_hdr prob_updates;
+	} scratch;
 };
 
 static bool avd_vp9_needs_counts(u32 flags)
@@ -1051,13 +1055,13 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	 * built; check and build from copies taken under the control lock.
 	 */
 	v4l2_ctrl_lock(ctrl);
-	run->prob_updates = kmemdup(hdr->p_cur.p, sizeof(*run->prob_updates),
-				    GFP_KERNEL);
-	run->decode_params = kmemdup(ctrl->p_cur.p,
-				     sizeof(*run->decode_params), GFP_KERNEL);
+	memcpy(&vp9_ctx->scratch.prob_updates, hdr->p_cur.p,
+	       sizeof(vp9_ctx->scratch.prob_updates));
+	memcpy(&vp9_ctx->scratch.decode_params, ctrl->p_cur.p,
+	       sizeof(vp9_ctx->scratch.decode_params));
 	v4l2_ctrl_unlock(ctrl);
-	if (!run->prob_updates || !run->decode_params)
-		return -ENOMEM;
+	run->prob_updates = &vp9_ctx->scratch.prob_updates;
+	run->decode_params = &vp9_ctx->scratch.decode_params;
 	dec_params = run->decode_params;
 
 	ret = validate_dec_params(ctx, dec_params);
@@ -1150,7 +1154,7 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 	ret = avd_vp9_run_preamble(ctx, &run);
 	if (ret) {
 		avd_run_postamble(ctx, &run.base);
-		goto out;
+		return ret;
 	}
 
 	/* One segment per tile, bounded by avd_vp9_check_tiling(), and the header. */
@@ -1159,7 +1163,7 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 					  run.decode_params->tile_cols_log2)) + 1);
 	if (ret) {
 		avd_run_postamble(ctx, &run.base);
-		goto out;
+		return ret;
 	}
 
 	avd_vp9_prepare_state(ctx, &run);
@@ -1175,7 +1179,7 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 	ret = set_tiles(ctx, &run);
 	avd_run_postamble(ctx, &run.base);
 	if (ret)
-		goto out;
+		return ret;
 
 	if (avd_backend_is_qfw(ctx->dev)) {
 		/* Forward updates need no hardware result; publish before next prepare. */
@@ -1184,11 +1188,7 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 		update_ctx_last_info(vp9_ctx);
 		ctx->job_fifo = vp9_ctx->b->bufs.inst.addr;
 	}
-	ret = avd_submit_job(ctx);
-out:
-	kfree(run.decode_params);
-	kfree(run.prob_updates);
-	return ret;
+	return avd_submit_job(ctx);
 }
 
 #define copy_tx_and_skip(p1, p2)                                    \

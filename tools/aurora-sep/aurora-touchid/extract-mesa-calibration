@@ -334,13 +334,13 @@ def _is_ans_internal(block_device):
 
 
 def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
-    """Find iBootSystemContainer partitions below the embedded ANS NVMe controller.
+    """Map internal iBootSystemContainer device paths to their sysfs device numbers.
 
     Mirrors drivers/soc/apple/store_shim.c: ignores USB, PCIe/Thunderbolt, and
     loop decoys even when /dev/disk/by-partlabel/iBootSystemContainer points at
     one. Pass an explicit path on the command line for raw dumps or chroots.
     """
-    candidates = []
+    candidates = {}
     try:
         block_devices = sorted(sys_block.iterdir())
     except OSError as error:
@@ -370,21 +370,13 @@ def discover_isc_inputs(sys_block=SYS_BLOCK, dev_root=DEV_ROOT):
         if not device_name or "/" in device_name or device_name in (".", ".."):
             continue
         device = dev_root / device_name
-        if device.exists():
-            candidates.append(device)
-
-    # Preserve order while removing aliases or duplicate sysfs entries.
-    unique = []
-    seen = set()
-    for candidate in candidates:
+        if not device.exists():
+            continue
         try:
-            identity = candidate.resolve()
-        except OSError:
-            identity = candidate
-        if identity not in seen:
-            seen.add(identity)
-            unique.append(candidate)
-    return unique
+            candidates[device] = (int(properties["MAJOR"]), int(properties["MINOR"]))
+        except (KeyError, ValueError) as error:
+            raise RuntimeError(f"no valid device number for {device}") from error
+    return candidates
 
 
 def _apfs_fletcher64(buf):
@@ -533,9 +525,8 @@ def _apfs_collect_extents(fd, bs, total_blocks, vol_omap, root_oid, vol_xid, bud
     return extents_by_id
 
 
-def scan_apfs_input(path):
+def scan_apfs_input(fd):
     """Read Mesa FSCl/FSC2 files through APFS so fragmented files reassemble."""
-    fd = os.open(path, os.O_RDONLY)
     try:
         size = os.lseek(fd, 0, os.SEEK_END)
         if size < 4096:
@@ -624,11 +615,9 @@ def scan_apfs_input(path):
         return sorted(found)
     except (OSError, ValueError, struct.error):
         return []
-    finally:
-        os.close(fd)
 
 
-def scan_input(path):
+def scan_input(path, expected_device=None):
     """Scan a file or block device without retaining the whole iSC in memory."""
     mode = path.stat().st_mode
     if not (stat.S_ISREG(mode) or stat.S_ISBLK(mode)):
@@ -640,6 +629,11 @@ def scan_input(path):
     overlap = b""
     total = 0
     with path.open("rb", buffering=0) as source:
+        if expected_device is not None:
+            info = os.fstat(source.fileno())
+            actual_device = (os.major(info.st_rdev), os.minor(info.st_rdev))
+            if not stat.S_ISBLK(info.st_mode) or actual_device != expected_device:
+                raise RuntimeError(f"{path} does not match the internal block device")
         while True:
             chunk = source.read(SCAN_CHUNK_SIZE)
             if not chunk:
@@ -655,6 +649,8 @@ def scan_input(path):
                 absolute_start = window_start + start
                 candidates.setdefault(absolute_start, bytes(window[start:end]))
             overlap = window[-SCAN_OVERLAP:]
+        # One open file for both passes, even if the device name changes.
+        indexed = scan_apfs_input(source.fileno())
     # A nested image can be complete before its enclosing object is complete.
     enclosing_ranges = comb_ranges | image_ranges | {(start, start + len(blob))
                                       for start, blob in candidates.items()}
@@ -666,7 +662,7 @@ def scan_input(path):
     # APFS adds the fragmented records the linear scan misses. It never hides a
     # linear one: main() still refuses different calibrations. A scan that hits a
     # limit raises RuntimeError, as it could have missed one.
-    return sorted(found | set(scan_apfs_input(path)))
+    return sorted(found | set(indexed))
 
 
 def write_private(path, blob):
@@ -724,7 +720,7 @@ def parse_args(argv=None):
 def main():
     args = parse_args()
     try:
-        inputs = [args.input] if args.input is not None else discover_isc_inputs()
+        inputs = {args.input: None} if args.input is not None else discover_isc_inputs()
         if not inputs:
             raise RuntimeError(
                 "no iBootSystemContainer partition found; pass its block device "
@@ -733,8 +729,8 @@ def main():
         validate_output(args.output, inputs)
 
         candidates = []
-        for input_path in inputs:
-            for offset, blob in scan_input(input_path):
+        for input_path, expected_device in inputs.items():
+            for offset, blob in scan_input(input_path, expected_device):
                 candidates.append((input_path, offset, blob))
         if not candidates:
             raise RuntimeError(

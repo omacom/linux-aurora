@@ -769,8 +769,6 @@ int __must_check __media_device_register(struct media_device *mdev,
 	dev_dbg(mdev->dev, "Media device registered\n");
 
 #ifdef CONFIG_DEBUG_FS
-	if (!media_debugfs_root)
-		media_debugfs_root = debugfs_create_dir("media", NULL);
 	mdev->media_dir = debugfs_create_dir(dev_name(&devnode->dev),
 					     media_debugfs_root);
 	debugfs_create_devm_seqfile(&devnode->dev, "requests",

@@ -27,22 +27,20 @@ config DRM_ASAHI
 	  be called aurora. It keeps "asahi" as a module alias.
 
 config DRM_ASAHI_G16
-	bool "Apple M4 (G16G) and M3 Pro (G15S 27.2) support"
+	bool "Apple M4 (G16G) and M3 family (G15 27.2) support"
 	depends on DRM_ASAHI && ARM64
 	depends on DRM_APPLE=y || (DRM_APPLE=m && DRM_ASAHI=m)
-	depends on DRM_APPLE_DCP_T8132
 	depends on APPLE_PMP=y || APPLE_PMP=DRM_ASAHI
 	depends on APPLE_CLPC=y || APPLE_CLPC=DRM_ASAHI || APPLE_CLPC=n
 	depends on THERMAL_OF
 	default y
 	help
 	  Shared backend for the M4 (T8132) GPU on firmware 25G83 or
-	  26B123 and the M3 Pro (T6030) GPU on 26B123. The boot loader
-	  leaves the firmware loaded and publishes its handoff. A native
-	  display, if handed over, starts before the GPU. T8132 also
-	  retains its PMP supplier. The firmware session is retained until
-	  reboot and stays running across suspend-to-idle. The M3 Max
-	  (T6031) GPU is checked on 26B123 and not started yet.
+	  26B123 and the M3 Pro (T6030) and M3 Max (T6031) GPUs on
+	  26B123. The boot loader leaves the firmware loaded and publishes
+	  its handoff. A native display, if handed over, starts before the
+	  GPU. T8132 also retains its PMP supplier. The firmware session is
+	  retained until reboot and stays running across suspend-to-idle.
 	  A rendering VM pins about 0.7 GiB. An aborted receipt disables
 	  that command class until reboot.
 
@@ -108,20 +106,21 @@ config DRM_ASAHI_M3_T8122
 	  Other GPUs are not affected.
 
 config DRM_ASAHI_G14_V27_2
-	bool "Apple G13G/G14G/G14S on GPU firmware 27.2"
+	bool "Apple G13/G14 on GPU firmware 27.2"
 	depends on DRM_ASAHI
-	# The G14S start votes AGX with apple-pmp directly (g14_v27_2.rs), which a built-in
-	# driver cannot do with a modular apple-pmp. M1 and M2 do not need apple-pmp.
+	# The multi-cluster start votes AGX with apple-pmp directly (g14_v27_2.rs), which a built-in
+	# driver cannot do with a modular apple-pmp. M1 and M2 base do not need apple-pmp.
 	depends on APPLE_PMP!=m || DRM_ASAHI=m
 	# The firmware's UAT is adopted through the shared handoff helpers,
 	# as the T8122 runtime does, without needing the G15 backend.
 	select DRM_ASAHI_UAT_ADOPTION
 	default y
 	help
-	  Start an M1 (G13G), M2 (G14G) or M2 Pro (G14S) GPU whose boot
-	  loader reports GPU firmware 27.2, and register a DRM device on
-	  it. Clients use the shared submission interface for compute and
-	  rendering. Other GPUs and firmware versions are not affected.
+	  Start an M1 family (G13G/G13S/G13C/G13D) or M2 family
+	  (G14G/G14S/G14C/G14D) GPU whose boot loader reports GPU firmware
+	  27.2, and register a DRM device on it. Clients use the shared
+	  submission interface for compute and rendering. Other GPUs and
+	  firmware versions are not affected.
 
 config DRM_ASAHI_G15
 	bool "Apple M3 Pro/Max (G15) support"

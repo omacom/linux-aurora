@@ -53,12 +53,24 @@ static inline void tb_warn(void *tb, const char *fmt, ...)
 struct tb_port;
 static bool dock_lost;
 static int link_waits, enumerated;
+enum { TB_PORT_CONNECTING = 1, TB_PORT_UP = 2, TB_PORT_UNPLUGGED = 7 };
+/* Rounds the lost peer's adapter trains for, after @trains_after that see no peer. */
+static int trains_after, trains;
 static int tb_wait_for_port(struct tb_port *p, bool w)
 {
 	(void)p;
 	(void)w;
 	link_waits++;
 	return !dock_lost;
+}
+
+static int tb_port_state(struct tb_port *p)
+{
+	(void)p;
+	if (!dock_lost)
+		return TB_PORT_UP;
+	return link_waits > trains_after && link_waits <= trains_after + trains ?
+	       TB_PORT_CONNECTING : TB_PORT_UNPLUGGED;
 }
 static void msleep(unsigned int ms)
 {
@@ -368,13 +380,25 @@ static void tb_disconnect_and_release_dp(struct tb *t)
 {
 	(void)t;
 }
+
+static int dp_restores, dp_tunnel_sync, dp_tunnel_queued;
+
 static void tb_restore_dp_resources(struct tb_switch *s)
 {
 	(void)s;
+	dp_restores++;
 }
 static void tb_tunnel_dp(struct tb *t)
 {
 	(void)t;
+	dp_tunnel_sync++;
+}
+
+static void tb_queue_dp_tunnels(struct tb *t)
+{
+	(void)t;
+	assert(cm.hotplug_active);
+	dp_tunnel_queued++;
 }
 static int tb_switch_configure(struct tb_switch *s)
 {
@@ -617,7 +641,11 @@ static void setup(void)
 	link[0].remote = &link[1];
 	link[0].next = link[1].next = NULL;
 	link[0].null = link[1].null = true;
-	rescans = cleanups = 0;
+	rescans = 0;
+	cleanups = 0;
+	dp_restores = 0;
+	dp_tunnel_sync = 0;
+	dp_tunnel_queued = 0;
 	link[1].sw = &child;
 	memset(xds, 0, sizeof(xds));
 	memset(xports, 0, sizeof(xports));
@@ -676,6 +704,8 @@ static void setup(void)
 	physical = ctl = clients_awake = true;
 	uid_wrong = dock_lost = false;
 	link_waits = router_wakes = enumerated = 0;
+	trains_after = 0;
+	trains = 0;
 }
 static void inject(int point, int count)
 {
@@ -887,20 +917,33 @@ int main(void)
 		complete();
 		cases++;
 	}
-	/* A dock that is not back is waited for 30 rounds, or 2 by a host that gives up. */
-	for (int n = 0; n < 2; n++) {
+	/*
+	 * A dock that is not back is waited for 30 rounds while its link trains, or 2 by a host
+	 * that gives up; an adapter that sees no peer for 2 rounds in a row ends the wait.
+	 */
+	static const struct {
+		unsigned int quirks;
+		int trains_after, trains, waits;
+	} gone[] = {
+		{ 0, 0, 30, 30 }, { QUIRK_CIO_WAKE_GIVES_UP, 0, 30, 2 },
+		{ 0, 0, 0, 2 }, { QUIRK_CIO_WAKE_GIVES_UP, 0, 0, 2 },
+		{ 0, 1, 30, 30 }, { 0, 1, 1, 4 }, { 0, 0, 5, 7 },
+	};
+	for (size_t n = 0; n < ARRAY_SIZE(gone); n++) {
 		bool pci_lost = false;
 
 		setup();
-		nhi.quirks = n ? QUIRK_CIO_WAKE_GIVES_UP : 0;
+		nhi.quirks = gone[n].quirks;
 		assert(!tb_cio_sleep_prepare(&tb));
 		clients_awake = false;
 		assert(!tb_cio_sleep(&tb));
 		poweroff();
 		physical = true;
 		dock_lost = true;
+		trains_after = gone[n].trains_after;
+		trains = gone[n].trains;
 		assert(!tb_cio_wake(&tb, &pci_lost) && pci_lost && child.is_unplugged);
-		assert(link_waits == (n ? 2 : 30));
+		assert(link_waits == gone[n].waits);
 		complete();
 		cases++;
 	}
@@ -1042,6 +1085,26 @@ int main(void)
 	tb_cio_sleep_refused(&tb);
 	assert(!rescans);
 	check_untouched(0);
+	cases++;
+	/*
+	 * Released DP tunnels are restored as pending in tb_cio_sleep_complete()
+	 * without synchronous tb_tunnel_dp() inside dpm_complete(), and queued
+	 * asynchronously after rescan on refused prepare.
+	 */
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	assert(cm.cio_dp_released);
+	complete();
+	assert(!cm.cio_dp_released && cm.dp_tunnel_pending && dp_restores == 1);
+	assert(!dp_tunnel_sync && !dp_tunnel_queued);
+	cases++;
+	setup();
+	assert(!tb_cio_sleep_prepare(&tb));
+	assert(cm.cio_dp_released);
+	clients_awake = true;
+	tb_cio_sleep_refused(&tb);
+	assert(!cm.cio_dp_released && cm.dp_tunnel_pending && dp_restores == 1);
+	assert(rescans == 1 && dp_tunnel_queued == 1 && !dp_tunnel_sync);
 	cases++;
 	printf("PASS %u native tunnel replay cases\n", cases);
 }

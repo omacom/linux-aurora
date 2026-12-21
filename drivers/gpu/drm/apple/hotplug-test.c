@@ -171,6 +171,31 @@ static void hotplug_retrain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
 }
 
+static void hotplug_hdmi_before_modeset(struct kunit *test)
+{
+	struct hotplug_fixture *fixture = test->priv;
+	struct apple_connector *connector = &fixture->connector;
+
+	fixture->dcp.fixed_connector = connector;
+	fixture->dcp.fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	fixture->dcp.mode_state.valid = false;
+	connector->base.status = connector_status_disconnected;
+	connector->connected = true;
+	KUNIT_ASSERT_NULL(test, connector->base.state->crtc);
+
+	dcp_hotplug(&connector->hotplug_wq);
+	hotplug_expect_notification(test, connector_status_connected);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_GOOD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+
+	/* A later notification must not clear an existing failure either. */
+	drm_connector_set_link_status_property(&connector->base, DRM_MODE_LINK_STATUS_BAD);
+	dcp_hotplug(&connector->hotplug_wq);
+	KUNIT_EXPECT_EQ(test, fixture->notifications, 2U);
+	KUNIT_EXPECT_EQ(test, fixture->observed_link_status, (u64)DRM_MODE_LINK_STATUS_BAD);
+	KUNIT_EXPECT_EQ(test, fixture->dcp.hotplug_retrains, 0U);
+}
+
 static void hotplug_unrouted(struct kunit *test)
 {
 	struct hotplug_fixture *fixture = test->priv;
@@ -313,6 +338,7 @@ static struct kunit_case hotplug_test_cases[] = {
 	KUNIT_CASE(hotplug_disconnected_hpd_invalidates_mode),
 	KUNIT_CASE(hotplug_disconnected_hpd_invalidates_inflight_modeset),
 	KUNIT_CASE(hotplug_retrain),
+	KUNIT_CASE(hotplug_hdmi_before_modeset),
 	KUNIT_CASE(hotplug_unrouted),
 	KUNIT_CASE(hotplug_forced_on),
 	KUNIT_CASE(hotplug_forced_digital),

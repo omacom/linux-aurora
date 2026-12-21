@@ -3,7 +3,7 @@
 """The classic GPU firmware structs' #[ver] fields must match the kext and firmware facts.
 
 Control: gpu-ver-layout-check.py passes on the tree, binds fw/workqueue.rs, fw/microseq.rs,
-fw/vertex.rs, fw/fragment.rs, fw/compute.rs, fw/event.rs and fw/channels.rs, and needs QueueInfo's
+fw/vertex.rs, fw/fragment.rs, fw/compute.rs, fw/event.rs, fw/channels.rs and fw/initdata.rs, and needs QueueInfo's
 unk_84_0 gate, the microseq op gates, the Run* command gates and the channel gates. Mutations prove
 it reads both sides. Each of these must fail:
 - a narrower gate; a gate removed (also a Run* gate that only a pointer load proves);
@@ -12,6 +12,7 @@ it reads both sides. Each of these must fail:
 - an access no field starts (kext and firmware); a pointer load onto scalar fields;
 - a Default-impl statement gate that differs from its field's gate;
 - a removed enum-variant gate; a const arm that overlaps the other arm;
+- an init-data gate, version const or pointer gate that moves the fields after it;
 - a per-version pad that applies to another version; a ring stride the layout does not give;
 - a kext access to the listed tail field; a stale UNMATCHED entry;
 - a missing instantiated combination.
@@ -47,6 +48,17 @@ SV_G14X = "    pub(crate) job_params1: Option<GpuWeakPointer<vertex::raw::JobPar
 SV_GATE = '    #[ver(V >= V13_0B4)]\n    pub(crate) counter: U64,\n\n    #[ver(V >= V13_0B4)]\n' \
           '    pub(crate) notifier_buf: GpuWeakPointer<Array<0x8, u8>>,\n\n    pub(crate) unk_178'
 GATE = '        #[ver(V >= V13_2 && G < G14X)]\n        pub(crate) unk_84_0: u32,\n'
+BF = 'drivers/gpu/drm/asahi/fw/buffer.rs'
+BF_INFO = '#[ver(V < V13_0B4 || G >= G14X)]\n        pub(crate) unk_1c'
+BF_SCENE = '#[ver(V >= V13_3)]\n        pub(crate) unk_28'
+DB = 'drivers/gpu/drm/asahi/buffer.rs'
+DB_INFO = '#[ver(V < V13_0B4 || G >= G14X)]\n                    unk_1c: 0x0,'
+ID = 'drivers/gpu/drm/asahi/fw/initdata.rs'
+ID_A = '#[ver(V >= V13_0B4)]\n        pub(crate) clocks_per_period_2'
+ID_ROOT = '#[ver(V >= V13_0B4)]\n        pub(crate) ver_info'
+ID_PTR = '#[ver(G < G14X)]\n        pub(crate) unkptr_1c0'
+ID_IO = '#[ver(V >= V13_5)]\n        {\n            0x19'
+ID_CORES = '#[ver(G >= G14X)]\n        {\n            16'
 # name -> (file, old, new)
 SOURCE_MUTATIONS = {
     'hand-gate': (WQ, GATE, GATE.replace('G < G14X', 'G < G14')),
@@ -60,7 +72,15 @@ SOURCE_MUTATIONS = {
     'enum-variant-gate': (CH, CH_VARIANT, '    Unk0d('),
     'const-arm': (CH, CH_ARM, CH_ARM.replace('G == G14', 'G >= G14')),
     'dup-pad-gate': (CH, CH_PAD, CH_PAD.replace('V >= V13_2 && G == G14', 'G == G14')),
+    'initdata-hwdata-gate': (ID, ID_A, ID_A.replace('V13_0B4', 'V13_3 && G < G14X')),
+    'initdata-root-gate': (ID, ID_ROOT, ID_ROOT.replace('V >= V13_0B4', 'G >= G14X')),
+    'initdata-ptr-gate': (ID, ID_PTR, ID_PTR.replace('G < G14X', 'G < G14')),
+    'initdata-io-count': (ID, ID_IO, ID_IO.replace('0x19', '0x18')),
+    'initdata-cores': (ID, ID_CORES, ID_CORES.replace('16', '12')),
     'stmt-gate': (EV, EV_STMT, EV_STMT.replace('V13_0B4', 'V13_3')),
+    'buffer-info-gate': (BF, BF_INFO, BF_INFO.replace('G >= G14X', 'G >= G14')),
+    'buffer-scene-gate': (BF, BF_SCENE, BF_SCENE.replace('V13_3', 'V13_0B4 && G < G14X')),
+    'driver-gate': (DB, DB_INFO, DB_INFO.replace('V13_0B4', 'V13_3')),
     'run-no-gate': (VX, RV_GATE, RV_GATE.replace('        #[ver(V >= V13_0B4)]\n', '', 1)),
 }
 
@@ -77,6 +97,7 @@ FACT_MUTATIONS = {
     'fact-ptr-scalar': lambda f: access(f, 'G13 V12_3', 0x4, 8, 'vertex::RunVertex', 'ptr'),
     'fact-unmatched-stale': lambda f: [c['access'].remove(a) for c in f['objects']['microseq::FinalizeCompute'].values()
                                        for a in list(c['access']) if a[0] == '0x5d'],
+    'fact-initdata-root': lambda f: access(f, 'G13 V13_5', 0x14, 8, 'initdata::InitData', 'ptr'),
     'fact-combo': lambda f: f.__setitem__('combos', [c for c in f['combos'] if c['gen'] != 'G14X']),
 }
 
@@ -96,7 +117,8 @@ def main():
         shutil.copytree(ROOT / chk.FW, root / chk.FW)
         (root / chk.MACRO).parent.mkdir(parents=True)
         shutil.copy(ROOT / chk.MACRO, root / chk.MACRO)
-        for rel_extra in chk.EXTRA:
+        for rel_extra in chk.EXTRA + [f'drivers/gpu/drm/asahi/{p}' for p in chk.DRIVER_FILES]:
+            (root / rel_extra).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / rel_extra, root / rel_extra)
         path = root / rel
         text = path.read_text()
@@ -105,11 +127,13 @@ def main():
     errors, n, proven = chk.check(root, facts)
     print('\n'.join(errors))
     assert not errors, 'the classic GPU firmware structs differ from the kext/firmware facts'
-    assert n >= 1540, f'only {n} kext/firmware accesses checked'
-    assert proven >= 75, f'only {proven} #[ver] gates needed by the facts'
+    assert n >= 6243, f'only {n} kext/firmware accesses checked'
+    assert proven >= 173, f'only {proven} #[ver] gates needed by the facts'
     bound = chk.bindings(root)
-    for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event', 'channels'):
+    for rs in ('workqueue', 'microseq', 'vertex', 'fragment', 'compute', 'event', 'channels', 'initdata'):
         assert (f'fw/{rs}.rs', '#[ver(') in bound, bound
+    for rs in chk.DRIVER_FILES:
+        assert (rs, '#[ver(') in bound, bound
     gens, vers, combos = chk.agx_versions(ROOT)
     assert len(combos) == 5 and ('G14X', 'V13_5') in combos, combos
     print(f'PASS: {n} kext/firmware accesses, {proven} gates needed; {len(bound)} files bound')

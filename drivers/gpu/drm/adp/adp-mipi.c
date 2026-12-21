@@ -19,13 +19,24 @@
 #define DSI_GEN_PLD_DATA 0x70
 
 #define DSI_CMD_PKT_STATUS 0x74
+#define DSI_LPCLK_CTRL 0x94
 #define DSI_PHY_RSTZ 0xa0
 #define DSI_PHY_STATUS 0xb0
 #define DSI_PHY_TST_CTRL0 0xb4
 #define DSI_PHY_TST_CTRL1 0xb8
+#define DSI_INT_MSK0 0xc4
+#define DSI_INT_MSK1 0xc8
 
 #define ADP_MIPI_TOP_OFFSET 0x80000
 #define ADP_MIPI_TOP_WORDS 24
+#define ADP_MIPI_TOP_PLL_CFG 0x34
+#define ADP_MIPI_TOP_PLL_DIV 0x38
+#define ADP_MIPI_TOP_PLL_CTL 0x54
+#define ADP_MIPI_TOP_PLL_EN BIT(31)
+#define ADP_MIPI_TOP_PLL_CFG_EN BIT(28)
+#define ADP_MIPI_TOP_PLL_LOAD BIT(27)
+#define ADP_MIPI_TOP_PLL_ARM BIT(2)
+#define DSI_PHY_LOCK_TIMEOUT_US 50000
 
 static const u16 adp_mipi_save_offs[] = {
 	0x08, 0x10, 0x2c, 0x34, 0x38, 0x3c, 0x48, 0x4c,
@@ -345,12 +356,24 @@ bool adp_mipi_can_resume(struct mipi_dsi_host *host)
 }
 EXPORT_SYMBOL_GPL(adp_mipi_can_resume);
 
+static void adp_mipi_restore_saved_reg(struct adp_mipi_drv_private *adp, u16 reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++) {
+		if (adp_mipi_save_offs[i] == reg) {
+			writel(adp->saved_dsi[i], adp->mipi + reg);
+			return;
+		}
+	}
+}
+
 static int adp_mipi_resume(struct device *dev)
 {
 	struct adp_mipi_drv_private *adp = dev_get_drvdata(dev);
 	static const u32 rstz_steps[] = { 0x01, 0x03, 0x07, 0x0f };
 	unsigned int i;
-	u32 status;
+	u32 status, top34, top38, top54;
 
 	if (!adp || !adp->has_saved_state)
 		return 0;
@@ -359,14 +382,36 @@ static int adp_mipi_resume(struct device *dev)
 	if (readl(adp->mipi + DSI_PWR_UP) & BIT(0))
 		return 0;
 
-	for (i = 0; i < ADP_MIPI_TOP_WORDS; i++)
-		writel(adp->saved_top[i], adp->mipi + ADP_MIPI_TOP_OFFSET + i * 4);
+	/*
+	 * Keep the TOP PLL parameters held back while restoring the rest of the
+	 * wrapper, then stage PLL_CFG_EN across D-PHY test programming and strobe
+	 * PLL_ARM/PLL_LOAD so the PLL locks after a full power-loss sleep.
+	 */
+	top34 = adp->saved_top[ADP_MIPI_TOP_PLL_CFG / 4];
+	top38 = adp->saved_top[ADP_MIPI_TOP_PLL_DIV / 4];
+	top54 = adp->saved_top[ADP_MIPI_TOP_PLL_CTL / 4];
+
+	writel(top34 & ADP_MIPI_TOP_PLL_EN,
+	       adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
+	for (i = 0; i < ADP_MIPI_TOP_WORDS; i++) {
+		if (i == ADP_MIPI_TOP_PLL_CFG / 4 ||
+		    i == ADP_MIPI_TOP_PLL_DIV / 4 ||
+		    i == ADP_MIPI_TOP_PLL_CTL / 4)
+			continue;
+		writel(adp->saved_top[i],
+		       adp->mipi + ADP_MIPI_TOP_OFFSET + i * 4);
+	}
 	usleep_range(2000, 3000);
 
+	/* Keep DSI core, PHY reset, and LP clock stopped during D-PHY init. */
 	writel(0, adp->mipi + DSI_PWR_UP);
 	writel(0, adp->mipi + DSI_PHY_RSTZ);
+	writel(0, adp->mipi + DSI_LPCLK_CTRL);
+
 	writel(0x1, adp->mipi + DSI_PHY_TST_CTRL0);
 	usleep_range(1000, 2000);
+	writel(top34 & (ADP_MIPI_TOP_PLL_EN | ADP_MIPI_TOP_PLL_CFG_EN),
+	       adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
 	writel(0x0, adp->mipi + DSI_PHY_TST_CTRL0);
 
 	for (i = 0; i < adp->dphy_test_len; i++) {
@@ -375,20 +420,40 @@ static int adp_mipi_resume(struct device *dev)
 				    adp->dphy_test[i].val);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++)
+	writel(top34, adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
+	writel(top34 | ADP_MIPI_TOP_PLL_ARM,
+	       adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
+	writel(top38, adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_DIV);
+	writel(top54, adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CTL);
+	writel(top34 | ADP_MIPI_TOP_PLL_LOAD,
+	       adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
+	usleep_range(100, 200);
+	writel(top34, adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
+	usleep_range(1000, 2000);
+
+	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++) {
+		if (adp_mipi_save_offs[i] == DSI_LPCLK_CTRL)
+			continue;
 		writel(adp->saved_dsi[i], adp->mipi + adp_mipi_save_offs[i]);
+	}
+	writel(0, adp->mipi + DSI_INT_MSK0);
+	writel(0, adp->mipi + DSI_INT_MSK1);
 
 	for (i = 0; i < ARRAY_SIZE(rstz_steps); i++) {
 		writel(rstz_steps[i], adp->mipi + DSI_PHY_RSTZ);
 		usleep_range(5000, 6000);
 	}
 
+	adp_mipi_restore_saved_reg(adp, DSI_LPCLK_CTRL);
 	writel(BIT(0), adp->mipi + DSI_PWR_UP);
 	usleep_range(5000, 6000);
 
-	status = readl(adp->mipi + DSI_PHY_STATUS);
+	readl_poll_timeout(adp->mipi + DSI_PHY_STATUS, status,
+			   (status & (BIT(0) | BIT(4))) == (BIT(0) | BIT(4)),
+			   1000, DSI_PHY_LOCK_TIMEOUT_US);
 	if ((status & (BIT(0) | BIT(4))) != (BIT(0) | BIT(4)))
-		dev_warn(dev, "MIPI D-PHY resume status 0x%08x\n", status);
+		dev_warn(dev, "MIPI D-PHY resume status 0x%08x (cmd=0x%08x)\n",
+			 status, readl(adp->mipi + DSI_CMD_PKT_STATUS));
 	else
 		dev_info(dev, "MIPI D-PHY resumed (PHY_STATUS=0x%08x)\n", status);
 

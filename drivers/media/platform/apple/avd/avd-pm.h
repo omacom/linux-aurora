@@ -5,6 +5,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include "avd-queue.h"
 
@@ -72,6 +73,7 @@ struct avd_pm {
 	/* Serializes perf-floor demand state and votes. */
 	struct mutex perf_lock;
 	bool perf_held;
+	bool perf_idle;
 	bool perf_rate_high;
 	bool perf_window_valid;
 	bool perf_window_multi;
@@ -79,6 +81,7 @@ struct avd_pm {
 	u64 perf_window_start_ns;
 	u64 perf_window_pixels;
 	u64 perf_hold_until_ns;
+	struct delayed_work perf_release_work;
 	u64 (*clock_ns)(void);
 };
 

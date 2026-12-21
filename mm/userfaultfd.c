@@ -2533,6 +2533,7 @@ VISIBLE_IF_KUNIT ssize_t move_pages(struct userfaultfd_ctx *ctx, unsigned long d
 			break;
 		}
 
+		split_subpage_pmd(src_vma, src_pmd, src_addr);
 		ptl = pmd_trans_huge_lock(src_pmd, src_vma);
 		if (ptl) {
 			/* Check if we can move the pmd without splitting it. */

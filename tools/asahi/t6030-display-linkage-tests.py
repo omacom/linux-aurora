@@ -60,7 +60,7 @@ config CRYPTO_LIB_SHA256
     glue = (ROOT / 'drivers/gpu/drm/asahi/g15/glue.c').read_text()
     start = glue.index('int asahi_g15_pmp_prepare(struct device *dev)\n')
     body = glue[start:glue.index('\nint asahi_g15_pmp_get(', start)]
-    assert 'ret = apple_drm_t6030_link_device(dev);' in body
+    assert 'ret = apple_drm_link_device(dev, np);' in body
     assert 'symbol_get(' not in body
     # The provider does not import any of Asahi's glue symbols. Full modpost
     # and the actual .modinfo dependency are separately required build gates.

@@ -912,10 +912,10 @@ Wi-Fi requests the following files under ``mediatek/mt7932/``:
   its original BLOB container.
 * ``config-original.bin``: the bounded J7CF package with the original 64 or
   65 configuration records, including all required keys.
-* ``policy/world-XZ.bin`` and, when available, the matching country package
-  under ``policy-v2/`` or ``policy/`` (see `Country packages`_): J7RP
-  containers with original-derived modes and power tables. Relabeling a
-  different country's payload is unsupported.
+* ``policy/world-XZ.bin`` and the available country packages under
+  ``policy/``, ``policy-v2/`` and ``policy-v4/`` (see `Country packages`_).
+  When probing from the initramfs, include both v2 and v4 files if both
+  are installed. Relabeling a different country's payload is unsupported.
 
 Bluetooth requests these files under ``mediatek/``:
 

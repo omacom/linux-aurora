@@ -111,7 +111,7 @@ struct apple_dart_hw {
 struct apple_dart {
     const struct apple_dart_hw *hw;
     u16 managed_sids, version;
-    bool locked, managed_failed, managed_lock, retained, retained_mtp, supports_bypass;
+    bool locked, managed_failed, managed_lock, retained, retained_mtp, retained_mtp_translated, retained_mtp_narrow, retained_mtp_narrowed, supports_bypass;
     bool four_level, per_stream, tunneled, fw_mirror, fw_handoff;
     bool pending, preserve_display;
     bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale, commands_gated;
@@ -170,7 +170,6 @@ static void apple_dart_writel(struct apple_dart *d, u32 v, unsigned o)
         d->regs[o/4] = v & ~DART_T8110_TCR_BYPASS_DAPF;
     } else d->regs[o/4]=v;
 }
-static void writel(u32 v, void *p) { (void)v; (void)p; abort(); }
 static int find_first_bit(const unsigned long *p, int max)
 { int sid; for_each_set_bit(sid,p,max) return sid; return max; }
 static u64 virt_to_phys(void *p) { return (uintptr_t)p; }
@@ -260,7 +259,7 @@ struct device_node { int unused; };
 struct device_driver { int unused; };
 static struct { struct device_driver driver; } apple_dart_driver;
 struct device {
-    bool pci, bound, locked;
+    bool bound, locked;
     struct device_driver *driver;
     struct device_node *of_node;
     void *data;
@@ -272,10 +271,7 @@ static void *dev_get_drvdata(struct device *d) { return d->data; }
 static bool apple_dart_fault_pending(struct apple_dart *d) { return d->pending; }
 struct apple_dart_master_cfg { struct apple_dart_stream_map stream_maps[2]; bool supports_bypass, locked; };
 static struct apple_dart_master_cfg *active_cfg;
-static bool board_t8132_air=true;
 static void *dev_iommu_priv_get(struct device *d) { (void)d; return active_cfg; }
-static bool dev_is_pci(struct device *d) { return d->pci; }
-static bool apple_t8132_air(void) { return board_t8132_air; }
 static bool apple_dart_master_needs_strict(struct device *d) { assert(!d->of_node); return false; }
 static int apple_dart_isp_host_reset(struct apple_dart *d) { (void)d; abort(); }
 static void apple_dart_apply_own_tunables(struct apple_dart *d) { (void)d; abort(); }
@@ -337,7 +333,7 @@ struct apple_pcie_port {
     u32 entries[16];
     void *base, *domain, *np;
     struct device_node *commit_perst_np;
-    bool started, needs_stop;
+    bool started, needs_stop, managed;
     unsigned long adopted_slots;
     unsigned irq;
     u32 status, link;
@@ -387,6 +383,13 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *p, unsigned o)
     if (o==PORT_STATUS) return p->status;
     if (o==PORT_LINKSTS) return p->link;
     assert(o<16); return p->entries[o];
+}
+static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
+                                              struct apple_dart_stream_map *m,
+                                              int levels)
+{
+    (void)dart; (void)m; (void)levels;
+    return 0;
 }
 '''
     display = (root / 'drivers/iommu/apple-dart-dcp.h').read_text()
@@ -703,7 +706,8 @@ int main(void)
     ids[1]=16; assert(apple_pcie_managed_sid_mask(ids,2,&mask)==-EINVAL);
     struct apple_pcie_hw pci_hw={0};
     struct apple_pcie pci={.managed_sids=BIT(1)|BIT(2),.hw=&pci_hw};
-    struct apple_pcie_port port={.pcie=&pci};
+    /* The radio's port: its bus maps to the DART that carries the managed SIDs. */
+    struct apple_pcie_port port={.pcie=&pci,.managed=true};
     port.entries[3]=0x80030300; /* foreign association */
     u32 entries[16]; memcpy(entries,port.entries,sizeof(entries));
     assert(apple_pcie_managed_admit(&port)==0 && port.sid_map_sz==16);
@@ -720,6 +724,15 @@ int main(void)
     port.domain=&port; port.irq=1;
     apple_pcie_port_teardown(&port);
     assert(pci_irq_writes==1 && !port.domain && !port.irq);
+    /*
+     * Another port of the same managed host whose bus maps to a DART without
+     * managed SIDs (the J604's SD reader on port 2) runs ordinary routing and
+     * owns its IRQ block: teardown masks it even before a domain exists.
+     */
+    struct apple_pcie_port other={.pcie=&pci};
+    other.base=&other; other.np=&other;
+    apple_pcie_port_teardown(&other);
+    assert(pci_irq_writes==2 && !pci_tunnel_stops && !other.np);
     const struct apple_dart_hw hw={.type=DART_T8110,.tcr_disabled=0,.tcr_bypass=6,
         .ttbr_count=1,.ttbr_valid=BIT(0),.enable_streams=0xc00,.tcr_enabled=1,
         .tcr_4level=BIT(3),.ttbr_shift=14,.ttbr_addr_field_shift=2,.invalidate_tlb=test_invalidate_tlb};
@@ -787,7 +800,7 @@ int main(void)
     apple_dart_managed_quarantine(&d);
     assert(d.managed_failed && !d.managed_lock);
     assert(!memcmp(before,d.regs,sizeof(before))); /* only owned TCRs disabled; no unlock */
-    struct device dev={.pci=true};
+    struct device dev={0};
     struct apple_dart_master_cfg cfg={.stream_maps={{.dart=&d}},.supports_bypass=true};
     active_cfg=&cfg;
     assert(apple_dart_def_domain_type(&dev)==IOMMU_DOMAIN_DMA);
@@ -795,9 +808,10 @@ int main(void)
     d.frontend[0]=&d;
     assert(apple_dart_def_domain_type(&dev)==IOMMU_DOMAIN_DMA);
     d.frontend[0]=NULL;
-    assert(apple_dart_def_domain_type(&dev)==IOMMU_DOMAIN_IDENTITY); /* T8132 Air PCIe (J713/J715) */
-    board_t8132_air=false;
-    assert(apple_dart_def_domain_type(&dev)==0); /* other machines retain default */
+    d.tunneled=true;
+    assert(apple_dart_def_domain_type(&dev)==IOMMU_DOMAIN_DMA);
+    d.tunneled=false;
+    assert(apple_dart_def_domain_type(&dev)==0); /* unlocked PCIe retains core default (no board-gated identity bypass) */
     d.managed_sids=BIT(1)|BIT(2);
     struct apple_dart_atomic_stream_map domain[2]={{.dart=&d}};
     struct apple_dart_stream_map wifi[2]={{.dart=&d,.sidmap={BIT(1)}}};

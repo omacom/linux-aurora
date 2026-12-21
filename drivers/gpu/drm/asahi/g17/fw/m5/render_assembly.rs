@@ -50,7 +50,13 @@ pub(crate) fn encode_to_workspace(low: u64,
     let short_partial = [RegisterWrite::new(0x160a8, 0x20), RegisterWrite::new(0x16068, 0x4_0000)];
     let (store, resume, load): (&[_], &[_], &[_]) = if inputs.fragment.short_partial_programs & 1 != 0 {
         (&short_partial, &short_partial, &short_partial)
-    } else { (&workspace.store, &workspace.resume, &workspace.load) };
+    } else {
+        (
+            &workspace.store[..workspace.store_count],
+            &workspace.resume[..workspace.resume_count],
+            &workspace.load[..workspace.load_count],
+        )
+    };
     let partial_counts = [store.len() as u16, resume.len() as u16, load.len() as u16];
     let count = workspace.ta.registers().len() as u16;
     let ta_program = cmd::M5ProgramRef { registers: workspace.ta.registers(),

@@ -739,6 +739,7 @@ static int cen_receive_acl(struct cen_bt *bt, const u8 *d, u32 l) { (void)bt; (v
 static void cen_le_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_rx_buffer(struct cen_bt *bt, u16 slot) { (void)bt; (void)slot; }
 static void cen_fixup_scan_response(u8 *e, size_t l) { (void)e; (void)l; }
+static void cen_fixup_le_states(u8 *e, size_t l) { (void)e; (void)l; }
 static void cen_hrb_track_add(struct cen_bt *bt, u16 h, const u8 a[6]) { (void)bt; (void)h; (void)a; }
 static void cen_hrb_track_del(struct cen_bt *bt, u16 h) { (void)bt; (void)h; }
 static u8 cen_hrb_normalize_link_type(u8 ev_code, u8 link_type)

@@ -1436,6 +1436,38 @@ static const struct snd_soc_component_driver mca_component = {
 	.pcm_new = mca_pcm_new,
 };
 
+static struct device *mca_pd_attach_by_id(struct device *dev, unsigned int id)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_attach_by_id, dev, id);
+#endif
+	return dev_pm_domain_attach_by_id(dev, id);
+}
+
+static void mca_pd_detach(struct device *dev, bool power_off)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_pd_detach, dev, power_off);
+#endif
+	dev_pm_domain_detach(dev, power_off);
+}
+
+static int mca_reset_control_reset(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_reset, rstc);
+#endif
+	return reset_control_reset(rstc);
+}
+
+static int mca_reset_control_rearm(struct reset_control *rstc)
+{
+#if IS_REACHABLE(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(mca_reset_control_rearm, rstc);
+#endif
+	return reset_control_rearm(rstc);
+}
+
 static void apple_mca_release(struct mca_data *mca)
 {
 	int i;
@@ -1447,7 +1479,7 @@ static void apple_mca_release(struct mca_data *mca)
 			clk_put(cl->clk_parent);
 
 		if (!IS_ERR_OR_NULL(cl->pd_dev))
-			dev_pm_domain_detach(cl->pd_dev, true);
+			mca_pd_detach(cl->pd_dev, true);
 	}
 
 	if (mca->pd_link) {
@@ -1455,10 +1487,43 @@ static void apple_mca_release(struct mca_data *mca)
 		mca->pd_link = NULL;
 	}
 
-	if (!IS_ERR_OR_NULL(mca->pd_dev))
-		dev_pm_domain_detach(mca->pd_dev, true);
+	if (!IS_ERR_OR_NULL(mca->pd_dev)) {
+		mca_pd_detach(mca->pd_dev, true);
+		mca->pd_dev = NULL;
+	}
 
-	reset_control_rearm(mca->rstc);
+	mca_reset_control_rearm(mca->rstc);
+}
+
+static int apple_mca_attach_base_pd_and_reset(struct mca_data *mca)
+{
+	int ret;
+
+	mca->pd_dev = mca_pd_attach_by_id(mca->dev, 0);
+	if (IS_ERR(mca->pd_dev)) {
+		ret = PTR_ERR(mca->pd_dev);
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	mca->pd_link = device_link_add(mca->dev, mca->pd_dev,
+				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					       DL_FLAG_RPM_ACTIVE);
+	if (!mca->pd_link) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return -EINVAL;
+	}
+
+	ret = mca_reset_control_reset(mca->rstc);
+	if (ret) {
+		/* Prevent an unbalanced reset rearm */
+		mca->rstc = NULL;
+		return ret;
+	}
+
+	return 0;
 }
 
 static int apple_mca_probe(struct platform_device *pdev)
@@ -1514,25 +1579,9 @@ static int apple_mca_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	mca->pd_dev = dev_pm_domain_attach_by_id(&pdev->dev, 0);
-	if (IS_ERR(mca->pd_dev)) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
+	ret = apple_mca_attach_base_pd_and_reset(mca);
+	if (ret)
 		goto err_release;
-	}
-
-	mca->pd_link = device_link_add(&pdev->dev, mca->pd_dev,
-				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
-					       DL_FLAG_RPM_ACTIVE);
-	if (!mca->pd_link) {
-		ret = -EINVAL;
-		/* Prevent an unbalanced reset rearm */
-		mca->rstc = NULL;
-		goto err_release;
-	}
-
-	reset_control_reset(mca->rstc);
 
 	for (i = 0; i < nclusters; i++) {
 		struct mca_cluster *cl = &clusters[i];
@@ -1629,6 +1678,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		goto err_release;
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 

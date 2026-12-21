@@ -3,12 +3,19 @@
 #include "t6050-k114-k116-display.dtsi"
 
 &dcp {
+	apple,panel-size = <3024 1986>;
 	/*
 	 * Apple 14-inch dimensional drawing, sheet 1 detail A: the
 	 * centred 11.77 x 6.38 mm camera and sensor keep-out starts
 	 * 1.60 mm below the active edge. The panel has 254 pixels per inch.
 	 */
 	apple,panel-cutout = <3024 1986 1453 16 118 64 32 32>;
+	/*
+	 * Apple 14-inch dimensional drawing, sheet 1 detail B and Design
+	 * Resources bezel: all four display corners are rounded (~6.14-6.2 mm
+	 * at 254 ppi).
+	 */
+	apple,panel-corner-radius = <62 62>;
 };
 
 &panel {

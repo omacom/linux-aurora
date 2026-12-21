@@ -13,21 +13,32 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sleep_test_utils import function  # noqa: E402
 
+GP_PARENT = """\
+		if (s->ps_apcie[T6041_APCIE_GP] &&
+		    FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))
+			late |= s->gp_up;
+"""
+GP_CHILD = """\
+		if (ps_sys_gp) {
+			sys_gp_pre = readl(ps_sys_gp);
+			if (FIELD_GET(PS_TARGET, sys_gp_pre) == 0xf &&
+			    (sys_gp_pre & PS_AUTO_ENABLE)) {
+				sys_gp_was_auto = true;
+				if (t6041_ps_clear_auto(ps_sys_gp))
+					late |= s->gp_up;
+			}
+		}
+"""
+
 MUTATIONS = {
     "no-save-wake": (
         "\tt6041_apcie_wake_auto(s);\n",
         "",
     ),
     "no-clk-wake": (
-        "\tif (s->gp_saved && s->gp_up) {\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n"
-        "\t}\n",
-        "",
+        "if (s->gp_saved && s->gp_up) {",
+        "if (false && s->gp_saved && s->gp_up) {",
     ),
     "no-clear-poll": (
         "\tif (target)\n"
@@ -38,20 +49,8 @@ MUTATIONS = {
         "\tfor (i = 0; i < T6041_APCIE_PS_COUNT; i++) {",
         "\tfor (i = T6041_APCIE_PS_COUNT; i-- > 0;) {",
     ),
-    "wake-gp-order": (
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n",
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_SYS_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n"
-        "\t\tif (FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&\n"
-        "\t\t    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))\n"
-        "\t\t\tlate |= s->gp_up;\n",
-    ),
+    "wake-gp-order": (GP_PARENT + GP_CHILD, GP_CHILD + GP_PARENT),
+    "forget-auto": ("\t\t\t__set_bit(i, s->ps_auto_pending);\n", ""),
 }
 
 
@@ -99,6 +98,12 @@ def main() -> int:
             actual.append(function(src, name))
     for name in ("t6041_gp_ports_stop", "t6041_save", "t6041_gp_pcie_clk"):
         actual.append(function(src, name))
+
+    # The historical APCIe negative control predates the memory preparation step.
+    if not args.ref or "t6041_prepare_commit(" in src:
+        actual.append("#define TEST_MEMORY_PREPARE")
+        for name in ("t6041_prepare_memory", "t6041_prepare_commit", "t6041_ps_restore"):
+            actual.append(function(src, name))
 
     fixture = Path(__file__).with_suffix(".c").read_text()
     code = fixture.replace("/* ACTUAL_ENUM */", extract_enum(src))

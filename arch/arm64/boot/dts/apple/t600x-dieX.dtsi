@@ -92,8 +92,21 @@
 		status = "disabled";
 	};
 
+	DIE_NODE(dcpext_power): display-power@28e080000 {
+		compatible = "apple,t6000-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e080000 0x0 0x1c000>;
+		reg-names = "ps";
+	};
+
+	DIE_NODE(dcpext_power_south): display-power@28e680000 {
+		compatible = "apple,t6000-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e680000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	DIE_NODE(dcpext0):  dcp@289c00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&DIE_NODE(dcpext_power)>;
 		mboxes = <&DIE_NODE(dcpext0_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext0_dart) 0 0x0 0x0 0x0 0xfc000000>;
@@ -172,6 +185,7 @@
 
 	DIE_NODE(dcpext1):  dcp@28cc00000 {
 		compatible = "apple,t6000-dcpext", "apple,dcpext";
+		apple,display-power = <&DIE_NODE(dcpext_power)>;
 		mboxes = <&DIE_NODE(dcpext1_mbox)>;
 		mbox-names = "mbox";
 		iommus = <&DIE_NODE(dcpext1_dart) 0 0x0 0x0 0x0 0xfc000000>;
@@ -236,7 +250,7 @@
 		compatible = "apple,t6000-pmgr", "apple,pmgr", "syscon", "simple-mfd";
 		#address-cells = <1>;
 		#size-cells = <1>;
-		reg = <0x2 0x8e680000 0 0xc000>;
+		reg = <0x2 0x8e680000 0 0x10000>;
 	};
 
 	DIE_NODE(pinctrl_nub): pinctrl@2921f0000 {
@@ -316,7 +330,7 @@
 
 	DIE_NODE(sio_dart_1): iommu@39b008000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x3 0x9b008000 0x0 0x8000>;
+		reg = <0x3 0x9b008000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1130 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;

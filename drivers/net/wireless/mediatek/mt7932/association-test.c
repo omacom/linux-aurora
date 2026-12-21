@@ -3,6 +3,7 @@
 #include <linux/hex.h>
 
 #include "association.h"
+#include "firmware.h"
 
 static void mt_sae_pmk_vectors_test(struct kunit *test)
 {
@@ -60,6 +61,51 @@ static void mt_sae_pmk_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mt7932_sae_pmk(pmk, password, 8, NULL, 4), -EINVAL);
 	KUNIT_EXPECT_EQ(test, mt7932_sae_pmk(pmk, password, 63, ssid, 32), 0);
 	memzero_explicit(pmk, sizeof(pmk));
+}
+
+static void mt_join_length_test(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190788, 0x5db74326), 856);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0xca918f74), 868);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0x9d830ac4), 868);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190852, 0x9d830ac5), 856);
+	KUNIT_EXPECT_EQ(test, mt7932_join_length(1190851, 0x9d830ac4), 856);
+}
+
+static void mt_join_extent_test(struct kunit *test)
+{
+	static const struct mt7932_peer_ids ids = { { 1, 2 }, { 3, 4, 5, 6 } };
+	static const u8 bssid[6] = { 2, 0, 0, 0, 0, 1 };
+	static const u16 lengths[] = { 856, 868, 855, 857, 867, 869 };
+	u8 *body, *base;
+	unsigned int i;
+
+	body = kunit_kmalloc(test, 870, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, body);
+	base = kunit_kmalloc(test, 856, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, base);
+	for (i = 0; i < ARRAY_SIZE(lengths); i++) {
+		u16 length = lengths[i];
+		int ret;
+
+		memset(body, 0xa5, 870);
+		ret = mt7932_connect_body(body, length, "IEEE", 4, NULL, bssid,
+					  NL80211_BAND_2GHZ, 11, 20, 2, &ids, true,
+					  NULL, 0, false);
+		KUNIT_EXPECT_EQ(test, body[length], (u8)0xa5);
+		if (length != 856 && length != 868) {
+			KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+			KUNIT_EXPECT_PTR_EQ(test, memchr_inv(body, 0xa5, 870), NULL);
+			continue;
+		}
+		KUNIT_ASSERT_EQ(test, ret, (int)length);
+		if (length == 856) {
+			memcpy(base, body, 856);
+		} else {
+			KUNIT_EXPECT_MEMEQ(test, body, base, 856);
+			KUNIT_EXPECT_PTR_EQ(test, memchr_inv(body + 856, 0, 12), NULL);
+		}
+	}
 }
 
 static void mt_connect_body_test(struct kunit *test)
@@ -484,6 +530,8 @@ static struct kunit_case mt_association_test_cases[] = {
 	KUNIT_CASE(mt_owe_connect_auth_test),
 	KUNIT_CASE(mt_sae_pmk_vectors_test),
 	KUNIT_CASE(mt_sae_pmk_bounds_test),
+	KUNIT_CASE(mt_join_length_test),
+	KUNIT_CASE(mt_join_extent_test),
 	KUNIT_CASE(mt_connect_body_test),
 	KUNIT_CASE(mt_sae_body_bounds_test),
 	KUNIT_CASE(mt_connect_auth_test),

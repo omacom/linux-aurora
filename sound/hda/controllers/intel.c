@@ -385,6 +385,58 @@ static void update_pci_byte(struct pci_dev *pci, unsigned int reg,
 	pci_write_config_byte(pci, reg, data);
 }
 
+static bool azx_pci_range_overlaps(unsigned int reg, unsigned int len,
+				   unsigned int cap, unsigned int cap_len)
+{
+	return cap && reg < cap + cap_len && reg + len > cap;
+}
+
+/*
+ * Check whether [reg, reg + len) overlaps any of the PCI core's cached
+ * standard capability windows (PM, MSI, MSI-X, PCIe).
+ */
+static bool azx_pci_reg_in_std_cap(struct pci_dev *pci, unsigned int reg,
+				   unsigned int len)
+{
+	if (azx_pci_range_overlaps(reg, len, pci->pm_cap, PCI_PM_SIZEOF))
+		return true;
+	if (pci->msi_cap) {
+		u16 flags;
+		unsigned int msi_len = 24;
+
+		if (!pci_read_config_word(pci, pci->msi_cap + PCI_MSI_FLAGS,
+					  &flags)) {
+			msi_len = 12;
+			if (flags & PCI_MSI_FLAGS_64BIT)
+				msi_len += 4;
+			if (flags & PCI_MSI_FLAGS_MASKBIT)
+				msi_len += 8;
+		}
+		if (azx_pci_range_overlaps(reg, len, pci->msi_cap, msi_len))
+			return true;
+	}
+	if (azx_pci_range_overlaps(reg, len, pci->msix_cap,
+				   PCI_CAP_MSIX_SIZEOF))
+		return true;
+	if (pci->pcie_cap) {
+		bool v2 = (pcie_caps_reg(pci) & PCI_EXP_FLAGS_VERS) >= 2;
+		bool rc_end = pci_pcie_type(pci) == PCI_EXP_TYPE_RC_END;
+		unsigned int exp_len;
+
+		if (v2)
+			exp_len = rc_end ? PCI_CAP_EXP_RC_ENDPOINT_SIZEOF_V2 :
+					   PCI_CAP_EXP_ENDPOINT_SIZEOF_V2;
+		else
+			exp_len = rc_end ? PCI_CAP_EXP_RC_ENDPOINT_SIZEOF_V1 :
+					   PCI_CAP_EXP_ENDPOINT_SIZEOF_V1;
+
+		if (azx_pci_range_overlaps(reg, len, pci->pcie_cap, exp_len))
+			return true;
+	}
+
+	return false;
+}
+
 static void azx_init_pci(struct azx *chip)
 {
 	int snoop_type = azx_get_snoop_type(chip);
@@ -395,7 +447,8 @@ static void azx_init_pci(struct azx *chip)
 	 * codecs.
 	 * The PCI register TCSEL is defined in the Intel manuals.
 	 */
-	if (!(chip->driver_caps & AZX_DCAPS_NO_TCSEL)) {
+	if (!(chip->driver_caps & AZX_DCAPS_NO_TCSEL) &&
+	    !azx_pci_reg_in_std_cap(chip->pci, AZX_PCIREG_TCSEL, 1)) {
 		dev_dbg(chip->card->dev, "Clearing TCSEL\n");
 		update_pci_byte(chip->pci, AZX_PCIREG_TCSEL, 0x07, 0);
 	}
@@ -411,8 +464,15 @@ static void azx_init_pci(struct azx *chip)
 				azx_snoop(chip) ? ATI_SB450_HDAUDIO_ENABLE_SNOOP : 0);
 	}
 
-	/* For NVIDIA HDA, enable snoop */
-	if (snoop_type == AZX_SNOOP_TYPE_NVIDIA) {
+	/*
+	 * For legacy NVIDIA MCP HDA, enable snoop. Modern discrete NVIDIA
+	 * GPUs place standard PCI capabilities (notably MSI at 0x48, with
+	 * PCI_MSI_ADDRESS_LO at 0x4c..0x4f) across 0x4c..0x4e; writing the
+	 * legacy snoop bits there on resume corrupts the restored MSI address
+	 * (e.g. 0xfffff000 -> 0xfffff100).
+	 */
+	if (snoop_type == AZX_SNOOP_TYPE_NVIDIA &&
+	    !azx_pci_reg_in_std_cap(chip->pci, NVIDIA_HDA_OSTRM_COH, 3)) {
 		dev_dbg(chip->card->dev, "Setting Nvidia snoop: %d\n",
 			azx_snoop(chip));
 		update_pci_byte(chip->pci,
@@ -796,9 +856,23 @@ static int azx_acquire_irq(struct azx *chip, int do_disconnect)
 
 	if (!chip->msi || pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_MSI) < 0) {
 		ret = pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_INTX);
-		if (ret < 0)
-			return ret;
-		chip->msi = 0;
+		if (ret < 0) {
+			/*
+			 * Hosts without legacy INTx (such as Apple Silicon PCIe)
+			 * must fall back to MSI during initial IRQ acquisition
+			 * when a quirk disabled it unless enable_msi=0 was set.
+			 * Never re-enable MSI in disable_msi_reset_irq()
+			 * (do_disconnect != 0), or timeout recovery can loop.
+			 */
+			if (do_disconnect || chip->msi || enable_msi == 0 ||
+			    pci_alloc_irq_vectors(chip->pci, 1, 1, PCI_IRQ_MSI) < 0)
+				return ret;
+			dev_info(chip->card->dev,
+				 "INTx unavailable, falling back to MSI\n");
+			chip->msi = 1;
+		} else {
+			chip->msi = 0;
+		}
 	}
 
 	if (request_irq(chip->pci->irq, azx_interrupt,

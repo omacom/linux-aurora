@@ -52,6 +52,7 @@ const RSRC_SPEC_HI_MIN: usize =
 const RAY_QUERY: usize = offset_of!(uapi::drm_asahi_cmd_render, ray_query);
 const NONE: u16 = uapi::DRM_ASAHI_BARRIER_NONE as u16;
 
+const MESH_OUTPUT: u32 = crate::file::DRM_ASAHI_RENDER_MESH_OUTPUT;
 const VERTEX_SCRATCH: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_VERTEX_SCRATCH;
 const PROCESS_EMPTY_TILES: u32 = uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 const NO_VERTEX_CLUSTERING: u32 =
@@ -108,6 +109,8 @@ fn check_order(base: [u64; 2], preceding: [u16; 2], barriers: [u16; 2], prior: [
 pub(crate) struct RenderCommand {
     /// The payload, zero-extended to the full UAPI structure.
     pub(crate) cmd: uapi::drm_asahi_cmd_render,
+    /// The validated hint for parameter-buffer reservation.
+    pub(crate) mesh_output: bool,
     /// Firmware arena VAs of the timestamp slots (vertex start/end, fragment start/end), 0 if
     /// unused.
     pub(crate) timestamps: [u64; 4],
@@ -231,8 +234,18 @@ fn helper_is_empty(helper: &uapi::drm_asahi_helper_program) -> bool {
     helper.binary == 0 && helper.cfg == 0 && helper.data == 0
 }
 
+/// Flags common to both render passes for this submission.
+pub(crate) fn render_flags(early_tiling: bool, mesh: bool) -> u32 {
+    PROCESS_EMPTY_TILES
+        | NO_VERTEX_CLUSTERING
+        | DBIAS_IS_INT
+        | RSRC_SPEC_HI
+        | if early_tiling { FRAGMENT_BARRIERS } else { 0 }
+        | if mesh { MESH_OUTPUT } else { 0 }
+}
+
 /// Structural validation of a whole command stream, before anything is looked up.
-pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
+pub(crate) fn check_stream(bytes: &[u8], render_flags: u32) -> Result {
     if bytes.is_empty() || bytes.len() > MAX_CMDBUF || bytes.len() % 8 != 0 {
         return Err(EINVAL);
     }
@@ -271,12 +284,7 @@ pub(crate) fn check_stream(bytes: &[u8], early_tiling: bool) -> Result {
             CMD_RENDER => {
                 let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
                 // G15S resource words are 64-bit: RSRC_SPEC_HI is always accepted.
-                let allowed = VERTEX_SCRATCH
-                    | PROCESS_EMPTY_TILES
-                    | NO_VERTEX_CLUSTERING
-                    | DBIAS_IS_INT
-                    | RSRC_SPEC_HI
-                    | if early_tiling { FRAGMENT_BARRIERS } else { 0 };
+                let allowed = render_flags | VERTEX_SCRATCH;
                 if cmd.flags & !allowed != 0
                     || !(1..=MAX_DIMENSION).contains(&cmd.width_px)
                     || !(1..=MAX_DIMENSION).contains(&cmd.height_px)
@@ -482,17 +490,12 @@ fn geometry_bytes(cmd: &uapi::drm_asahi_cmd_render) -> (u64, u64) {
 }
 
 /// Per-command render admission.
-fn check_render(context: &mut CheckedContext<'_, '_>, cmd: &uapi::drm_asahi_cmd_render) -> Result {
+fn check_render(
+    context: &mut CheckedContext<'_, '_>,
+    cmd: &uapi::drm_asahi_cmd_render,
+    allowed: u32,
+) -> Result<bool> {
     let vm = &mut *context.vm;
-    let allowed = PROCESS_EMPTY_TILES
-        | NO_VERTEX_CLUSTERING
-        | RSRC_SPEC_HI
-        | DBIAS_IS_INT
-        | if super::params::early_tiling() {
-            FRAGMENT_BARRIERS
-        } else {
-            0
-        };
     let tile_buffer = u32::from(cmd.sample_size_B)
         * u32::from(cmd.utile_width_px)
         * u32::from(cmd.utile_height_px)
@@ -562,7 +565,7 @@ fn check_render(context: &mut CheckedContext<'_, '_>, cmd: &uapi::drm_asahi_cmd_
     if tpc > hw::client::TPC_SIZE || tilemap > hw::client::TILEMAP_SIZE {
         return Err(E2BIG);
     }
-    Ok(())
+    Ok(cmd.flags & MESH_OUTPUT != 0)
 }
 
 /// Per-command compute admission.
@@ -658,7 +661,7 @@ pub(crate) fn prepare<'a>(
 impl Prepared<'_> {
     /// Checks each command's spans, programs and stream gates, with a job reference on the VM
     /// already held so that the checked mappings are retained until the job retires.
-    pub(crate) fn validate(self, context: &Context<'_>) -> Result<Submission> {
+    pub(crate) fn validate(self, context: &Context<'_>, render_flags: u32) -> Result<Submission> {
         let Prepared {
             bytes,
             resolved,
@@ -684,11 +687,12 @@ impl Prepared<'_> {
                 SET_COMPUTE_ATTACHMENTS => compute = attachment_list(entry.payload)?,
                 CMD_RENDER => {
                     let cmd: uapi::drm_asahi_cmd_render = payload(entry.payload)?;
-                    check_render(&mut context, &cmd)?;
+                    let mesh_output = check_render(&mut context, &cmd, render_flags)?;
                     commands.push(
                         Command::Render(KBox::new(
                             RenderCommand {
                                 cmd,
+                                mesh_output,
                                 timestamps: *resolved.get(index).ok_or(EINVAL)?,
                             },
                             GFP_KERNEL,

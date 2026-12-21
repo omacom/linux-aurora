@@ -12,6 +12,8 @@ pub(crate) const MAIN_COUNT: usize = 40;
 pub(crate) const ALTERNATE_COUNT: usize = 4;
 pub(crate) const PREEMPT_BYTES: usize = 0x4000;
 pub(crate) const CHECKPOINTS: [u16; 4] = [37, 39, 39, 40];
+/// G17P silicon compute checkpoints: 34 writes before the final `0x1a440`, then `0x0a599`.
+pub(crate) const G17P_CHECKPOINTS: [u16; 4] = [34, 35, 35, 36];
 
 /// A dispatch control word for `board`: above four clusters it carries the cluster-topology term,
 /// `0x9c` in the form for the firmware feature the 27.0 profile leaves clear (`0x1c` is the
@@ -158,13 +160,13 @@ pub(crate) const QUALIFIED_TUPLE: KickTuple =
 pub(crate) const J813_TUPLE: KickTuple =
     KickTuple { preempt_state_offset: 0x1480, dispatch_base: 0x14c0_8a60, auxiliary_control: 0 };
 
-/// The DRM compute tuple of `board` ([`Board::g17d_forms`], [`Board::j813_forms`]) for a kick
-/// whose parent takes class `parent_class`. Where explicit waits take the completion class
-/// ([`Board::completion_inputs`]) it is macOS's M5 Pro form: the J714 preemption offset with the
-/// qualified dispatch base, and the auxiliary control set only when the kick's parent is
-/// pipelined.
+/// The DRM compute tuple of `board` ([`Board::g17d_forms`], [`Board::g17p_regs`],
+/// [`Board::j813_forms`]) for a kick whose parent takes class `parent_class`. Where explicit waits
+/// take the completion class ([`Board::completion_inputs`]) it is macOS's M5 Pro form: the J714
+/// preemption offset with the qualified dispatch base, and the auxiliary control set only when the
+/// kick's parent is pipelined.
 pub(crate) fn kick_tuple(board: &Board, parent_class: u8) -> KickTuple {
-    if board.g17d_forms() {
+    if board.g17d_forms() || board.g17p_regs() {
         QUALIFIED_TUPLE
     } else if board.j813_forms() {
         J813_TUPLE
@@ -241,6 +243,24 @@ impl ScratchRequest {
     fn checkpoints(self) -> [u16; 4] {
         CHECKPOINTS.map(|count| count + if self.enabled() { 2 } else { 0 })
     }
+    // The pool planner uses the larger Gen2 envelope. The register file
+    // still needs the actual Gen1 section end and tail reservation.
+    pub(crate) fn gen1(
+        self,
+        auxiliary: u32,
+    ) -> Result<super::super::compute::ScratchRequest> {
+        let native = super::super::compute::ScratchRequest::new(self.layout)?;
+        // A clique count alone enables Gen2 storage but cannot enable Gen1
+        // scratch without a payload. Gen1 also owns its tail reservation.
+        if native.enabled() != self.enabled() || auxiliary != 0 {
+            return Err(EINVAL);
+        }
+        Ok(native)
+    }
+
+    fn g17p_checkpoints(self) -> [u16; 4] {
+        G17P_CHECKPOINTS.map(|count| count + u16::from(self.enabled()))
+    }
 }
 
 /// Per-command intersection table bindings. The pool contains 128-byte
@@ -290,6 +310,17 @@ impl IntersectionTables {
 
     pub(crate) fn enabled(self) -> bool { self.pool != 0 }
 
+    pub(crate) fn register_words(self, gen1: bool) -> Result<[u64; 6]> {
+        if gen1 && self.enabled() {
+            // Gen1 addresses the table directly and has a fixed pool window.
+            return Ok(super::super::compute::IntersectionTables::new(
+                self.pool, self.pool_bytes, self.first, self.count,
+                self.default_program, self.default_control,
+            )?.words());
+        }
+        Ok(self.words())
+    }
+
     pub(crate) fn words(self) -> [u64; 6] {
         if !self.enabled() { return [0; 6]; }
         [self.pool + u64::from(self.first) * 128 | (1u64 << 51),
@@ -327,6 +358,9 @@ pub(crate) struct RegisterArgs {
     pub(crate) resource_control: u64,
     pub(crate) dispatch_control: u64,
     pub(crate) auxiliary_control: u64,
+    /// Emit the G17P silicon compute register program (no M5-only `0x0d4a1`, `0x1a141`, or
+    /// `0x0a731`; single `0x17d9` scratch gate).
+    pub(crate) g17p_regs: bool,
 }
 
 impl RegisterArgs {
@@ -447,13 +481,23 @@ pub(crate) fn alternate(args: &RegisterArgs) -> Result<[RegisterWrite; ALTERNATE
 }
 
 /// Register-array bindings in a compute kick. The first checkpoint follows
-/// the initial operand-region write, before the second auxiliary-control write.
-pub(crate) fn bindings(descriptor_va: u64, scratch: ScratchRequest, matrix_ops: bool)
-    -> Result<[Option<super::super::kick::RegisterArrayBinding>; 4]>
+/// the initial operand-region write, before the second auxiliary-control write
+/// (or before the final `0x1a440` write on G17P silicon).
+pub(crate) fn bindings(
+    descriptor_va: u64,
+    scratch: ScratchRequest,
+    matrix_ops: bool,
+    g17p_regs: bool,
+) -> Result<[Option<super::super::kick::RegisterArrayBinding>; 4]>
 {
     use super::super::kick::RegisterArrayBinding;
+    let first = if g17p_regs {
+        scratch.g17p_checkpoints()[0]
+    } else {
+        scratch.checkpoints()[0] + if matrix_ops { 2 } else { 0 }
+    };
     Ok([
-        Some(RegisterArrayBinding::new(offset_va(descriptor_va, 0x40)?, (scratch.checkpoints()[0] + if matrix_ops { 2 } else { 0 }) as u8)?),
+        Some(RegisterArrayBinding::new(offset_va(descriptor_va, 0x40)?, first as u8)?),
         Some(RegisterArrayBinding::new(offset_va(descriptor_va, 0x760)?, ALTERNATE_COUNT as u8)?),
         None,
         None,
@@ -586,7 +630,7 @@ impl Descriptor {
         let alternate_va = offset_va(args.descriptor_va, 0x760)?;
         // Validate the kick's encodable addresses and every derived register address before
         // mutating storage.
-        bindings(args.descriptor_va, r.scratch, r.matrix_ops)?;
+        bindings(args.descriptor_va, r.scratch, r.matrix_ops, r.g17p_regs)?;
 
         let preempt = r.preempt_va;
         let state = u64::from(r.preempt_state_offset);
@@ -604,12 +648,17 @@ impl Descriptor {
         let operand_5 = offset_va(operand, 5)?;
         let operand_r = offset_va(operand, region)?;
 
+        let intersection = r.intersection.register_words(r.g17p_regs)?;
+        let native = if r.g17p_regs {
+            Some(r.scratch.gen1(r.auxiliary_allocation)?)
+        } else {
+            None
+        };
         if CLEAR_ALL {
             super::super::clear(self);
         }
 
         let ids = r.object_ids;
-        let intersection = r.intersection.words();
         let key = work_key(r.context_id, r.work_state);
         let scratch_enabled = r.scratch.enabled();
 
@@ -617,10 +666,13 @@ impl Descriptor {
         self.submit_sequence = args.submit_sequence;
         self.context_id = r.context_id.into();
         self.work_state_va = args.work_state_va;
-        self.checkpoints = r
-            .scratch
-            .checkpoints()
-            .map(|n| n + if r.matrix_ops { 2 } else { 0 });
+        self.checkpoints = if r.g17p_regs {
+            r.scratch.g17p_checkpoints()
+        } else {
+            r.scratch
+                .checkpoints()
+                .map(|n| n + if r.matrix_ops { 2 } else { 0 })
+        };
 
         let entries = &mut self.registers.entries;
         let mut count = 0usize;
@@ -630,58 +682,100 @@ impl Descriptor {
                 count += 1;
             }};
         }
-        if scratch_enabled {
-            emit!(0x17e1, 1);
+        if let Some(scratch) = native {
+            if scratch.enabled() {
+                emit!(0x17d9, 1);
+            }
+            emit!(0x1a510, preempt);
+            emit!(0x1a420, r.cdm_va);
+            emit!(0x1a4d0, preempt_0);
+            emit!(0x1a4d8, preempt_8);
+            emit!(0x1a4e0, preempt_16);
+            emit!(0x1a4e8, preempt_24);
+            emit!(0x1a440, 0x154024201);
+            emit!(0x1a458, r.dispatch_control);
+            emit!(0x101d9, 0x1c);
+            emit!(0x1a089, intersection[0]);
+            emit!(0x1a091, intersection[1]);
+            emit!(0x1a059, intersection[2]);
+            emit!(0x1a061, intersection[3]);
+            emit!(0x1a0b9, intersection[4]);
+            emit!(0x1a0c1, intersection[5]);
+            emit!(0x101d1, scratch.size_word());
+            emit!(0x0d479, scratch.tail_word());
+            emit!(0x1a0e9, scratch.stack_word());
+            emit!(0x107a1, scratch.window_word());
+            emit!(0x0a599, r.resource_policy);
+            emit!(0x0d411, 0x200000001);
+            emit!(0x1a540, ids);
+            emit!(0x014a9, ids);
+            emit!(0x0a351, ids);
+            emit!(0x10201, key);
+            emit!(0x10428, key);
+            emit!(0x14028, r.free_list_slot.into());
+            emit!(0x14070, r.usage_va | 1);
+            emit!(0x10229, operand_2r_800);
+            emit!(0x140a8, operand_aux);
+            emit!(0x10099, operand_r_405);
+            emit!(0x10091, operand_2r_400);
+            emit!(0x0a5c1, operand_5);
+            emit!(0x0a5c9, operand_r);
+            emit!(0x1a440, 0x154024209);
+            emit!(0x0a599, 0x6000400020);
+        } else {
+            if scratch_enabled {
+                emit!(0x17e1, 1);
+            }
+            if r.matrix_ops {
+                emit!(0x17f1, 1);
+            }
+            emit!(0x1a510, preempt);
+            emit!(0x1a420, r.cdm_va);
+            emit!(0x1a4d0, preempt_0);
+            emit!(0x1a4d8, preempt_8);
+            emit!(0x1a4e0, preempt_16);
+            emit!(0x1a4e8, preempt_24);
+            emit!(0x1a440, 0x154024201);
+            emit!(0x0d4a1, r.resource_control);
+            emit!(0x0d411, 0x200000001);
+            emit!(0x0a599, r.resource_policy);
+            emit!(0x1a458, r.dispatch_control);
+            emit!(0x101d9, 0x1c);
+            emit!(0x1a089, intersection[0]);
+            emit!(0x1a091, intersection[1]);
+            emit!(0x1a059, intersection[2]);
+            emit!(0x1a061, intersection[3]);
+            emit!(0x1a0b9, intersection[4]);
+            emit!(0x1a0c1, intersection[5]);
+            emit!(0x101d1, r.scratch.size_word());
+            emit!(0x0d479, u64::from(r.auxiliary_allocation));
+            emit!(0x1a0e9, r.scratch.stack_word());
+            emit!(0x1a141, r.scratch.driver_word());
+            emit!(0x107a1, r.scratch.window_word() | (u64::from(r.matrix_ops) << 25));
+            emit!(0x1a540, ids);
+            emit!(0x014a9, ids);
+            emit!(0x0a351, ids);
+            emit!(0x0a731, r.auxiliary_control);
+            emit!(0x10201, key);
+            emit!(0x10428, key);
+            emit!(0x14028, r.free_list_slot.into());
+            emit!(0x14070, r.usage_va | 1);
+            emit!(0x10229, operand_2r_800);
+            emit!(0x140a8, operand_aux);
+            if scratch_enabled {
+                emit!(0x17d9, 1);
+            }
+            if r.matrix_ops {
+                emit!(0x17e9, 1);
+            }
+            emit!(0x10099, operand_r_405);
+            emit!(0x10091, operand_2r_400);
+            emit!(0x0a5c1, operand_5);
+            emit!(0x0a5c9, operand_r);
+            emit!(0x0a731, 0);
+            emit!(0x1a440, 0x154024209);
+            emit!(0x0a599, 0x6000400020);
         }
-        if r.matrix_ops {
-            emit!(0x17f1, 1);
-        }
-        emit!(0x1a510, preempt);
-        emit!(0x1a420, r.cdm_va);
-        emit!(0x1a4d0, preempt_0);
-        emit!(0x1a4d8, preempt_8);
-        emit!(0x1a4e0, preempt_16);
-        emit!(0x1a4e8, preempt_24);
-        emit!(0x1a440, 0x154024201);
-        emit!(0x0d4a1, r.resource_control);
-        emit!(0x0d411, 0x200000001);
-        emit!(0x0a599, r.resource_policy);
-        emit!(0x1a458, r.dispatch_control);
-        emit!(0x101d9, 0x1c);
-        emit!(0x1a089, intersection[0]);
-        emit!(0x1a091, intersection[1]);
-        emit!(0x1a059, intersection[2]);
-        emit!(0x1a061, intersection[3]);
-        emit!(0x1a0b9, intersection[4]);
-        emit!(0x1a0c1, intersection[5]);
-        emit!(0x101d1, r.scratch.size_word());
-        emit!(0x0d479, u64::from(r.auxiliary_allocation));
-        emit!(0x1a0e9, r.scratch.stack_word());
-        emit!(0x1a141, r.scratch.driver_word());
-        emit!(0x107a1, r.scratch.window_word() | (u64::from(r.matrix_ops) << 25));
-        emit!(0x1a540, ids);
-        emit!(0x014a9, ids);
-        emit!(0x0a351, ids);
-        emit!(0x0a731, r.auxiliary_control);
-        emit!(0x10201, key);
-        emit!(0x10428, key);
-        emit!(0x14028, r.free_list_slot.into());
-        emit!(0x14070, r.usage_va | 1);
-        emit!(0x10229, operand_2r_800);
-        emit!(0x140a8, operand_aux);
-        if scratch_enabled {
-            emit!(0x17d9, 1);
-        }
-        if r.matrix_ops {
-            emit!(0x17e9, 1);
-        }
-        emit!(0x10099, operand_r_405);
-        emit!(0x10091, operand_2r_400);
-        emit!(0x0a5c1, operand_5);
-        emit!(0x0a5c9, operand_r);
-        emit!(0x0a731, 0);
-        emit!(0x1a440, 0x154024209);
-        emit!(0x0a599, 0x6000400020);
         if CLEAR_STALE {
             entries[count..MAIN_COUNT + 4].fill(RegisterWrite::new(0, 0));
         }
@@ -778,6 +872,7 @@ mod tests {
                 resource_control: 0x100,
                 dispatch_control: 0x14c0_8afc,
                 auxiliary_control: u64::from(seq & 1),
+                g17p_regs: false,
             },
             descriptor_va: 0x10_0010_0000,
             submit_sequence: seq,
@@ -868,5 +963,64 @@ mod tests {
         bad2.registers.operand_va = 0x10_0008_0001; // unaligned
         assert!(desc.write_in_place(&bad2).is_err());
         assert_eq!(as_bytes(&desc), as_bytes(&before));
+
+        let mut invalid = fixture(true, false, true, 5);
+        invalid.registers.g17p_regs = true;
+        invalid.registers.auxiliary_allocation = 16;
+        assert!(desc.write_in_place(&invalid).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&before));
+        invalid.registers.auxiliary_allocation = 0;
+        invalid.registers.scratch = ScratchRequest::new((1 << 24) | 8).unwrap();
+        assert!(desc.write_in_place(&invalid).is_err());
+        assert_eq!(as_bytes(&desc), as_bytes(&before));
+    }
+
+    #[test]
+    fn g17p_compute_program_omits_m5_only_registers_and_matches_in_place() {
+        use super::super::initdata::{J700_26B123, J813_26B123};
+        assert_eq!(kick_tuple(&J700_26B123, COMPLETION_DEPENDENCY), QUALIFIED_TUPLE);
+        assert_eq!(kick_tuple(&J813_26B123, COMPLETION_DEPENDENCY), J813_TUPLE);
+
+        let mut reused = zeroed_descriptor();
+        reused.write_zeroed(&fixture(true, true, true, 1)).unwrap();
+
+        for scratch_on in [false, true] {
+            let mut args = fixture(scratch_on, false, true, 5);
+            args.registers.g17p_regs = true;
+            args.registers.dispatch_control = QUALIFIED_TUPLE.dispatch_base;
+            args.registers.auxiliary_allocation = 0;
+
+            reused.write_in_place(&args).unwrap();
+            let mut fresh = zeroed_descriptor();
+            fresh.write_zeroed(&args).unwrap();
+            assert_eq!(as_bytes(&reused), as_bytes(&fresh));
+
+            let count = { fresh.registers.size } as usize;
+            let expected = if scratch_on { 37 } else { 36 };
+            assert_eq!(count, expected);
+            let checkpoints = { fresh.checkpoints };
+            assert_eq!(
+                checkpoints,
+                if scratch_on { [35, 36, 36, 37] } else { G17P_CHECKPOINTS }
+            );
+            let entries = &fresh.registers.entries[..count];
+            assert!(entries.iter().all(|w| {
+                let r = { w.reg };
+                r != 0x0d4a1 && r != 0x1a141 && r != 0x0a731
+            }));
+            assert!(entries.iter().any(|w| { w.reg } == 0x1a458 && { w.value } == 0x10c0_8860));
+            assert!(entries.iter().any(|w| { w.reg } == 0x0d479 && { w.value } == if scratch_on { 8 } else { 0 }));
+            if scratch_on {
+                let expected = super::super::super::compute::IntersectionTables::new(
+                    0x10_0004_0000, 0x4000, 0, 4, 0, 0,
+                ).unwrap().words();
+                let value = |reg| entries.iter().find(|w| w.reg == reg).unwrap().value;
+                let words = [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1].map(value);
+                assert!(words == expected);
+                assert_eq!(value(0x101d1), args.registers.scratch.gen1(0).unwrap().size_word());
+                assert_eq!({ entries[0].reg }, 0x17d9);
+                assert_eq!({ entries[0].value }, 1);
+            }
+        }
     }
 }

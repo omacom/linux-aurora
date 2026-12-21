@@ -45,6 +45,8 @@ type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
 
 mod uapi {
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES: u32 = 1 << 4;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES: u32 = 1 << 5;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: u32 = 1 << 6;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS: u32 = 1 << 7;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS: u32 = 1 << 8;
@@ -61,6 +63,7 @@ mod uapi {
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES: u32 = 1 << 25;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_SPARSE_TILES: u32 = 1 << __SPARSE_SHIFT__;
     pub const DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS: u32 = 1 << 28;
+    pub const DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES: u64 = 1 << 57;
 
     #[derive(Default)]
     pub struct drm_asahi_params_global {
@@ -157,13 +160,16 @@ struct Variant {
     fragment_busy: bool,
     few_primitives: bool,
     render_stage_prefixes: bool,
+    whole_attachment_renders: bool,
     max_tile_buffer: u64,
     render_ray_query: bool,
+    ray_traversal: bool,
 }
 
 #[derive(Copy, Clone)]
-struct M5Board;
+struct M5Board { gen1: bool }
 impl M5Board {
+    fn g17p_regs(self) -> bool { self.gen1 }
     fn firmware_cross_waits(self) -> bool {
         false
     }
@@ -214,10 +220,12 @@ fn mock_gpu(chip_id: u32, m5_commands: bool) -> Gpu {
                 fragment_busy: false,
                 few_primitives: true,
                 render_stage_prefixes: true,
+                whole_attachment_renders: chip_id == 0x6041 && !m5_commands,
                 max_tile_buffer: command::TILE_BUFFER_48K,
-                render_ray_query: true,
+                render_ray_query: !m5_commands,
+                ray_traversal: true,
             },
-            m5_board: if m5_commands { Some(M5Board) } else { None },
+            m5_board: if m5_commands { Some(M5Board { gen1: false }) } else { None },
         },
         cfg: Cfg {
             gpu_generation: 17,
@@ -251,6 +259,25 @@ fn g17_non_m5_and_m5_advertise_sparse_tiles() {
             0,
             "chip {chip_id:#x} (m5={m5}) must advertise DRM_ASAHI_FEATURE_SPARSE_TILES"
         );
+    }
+}
+
+#[test]
+fn resource_list_traversal_requires_gen1_registers_and_traversal() {
+    for lists in [false, true] {
+        for gen1 in [false, true] {
+            for traversal in [false, true] {
+                let mut gpu = mock_gpu(0x8140, lists);
+                gpu.shared.variant.ray_traversal = traversal;
+                gpu.shared.m5_board = lists.then_some(M5Board { gen1 });
+                let mut params = uapi::drm_asahi_params_global::default();
+                gpu.get_params(&mut params).unwrap();
+                assert_eq!(
+                    params.features & uapi::DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES != 0,
+                    lists && gen1 && traversal,
+                );
+            }
+        }
     }
 }
 

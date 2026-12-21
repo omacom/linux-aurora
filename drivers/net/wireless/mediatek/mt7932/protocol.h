@@ -8,6 +8,8 @@
 #include <linux/unaligned.h>
 
 #define MT7932_ENVELOPE 64
+#define MT7932_JOIN_BASE 856
+#define MT7932_JOIN_EXTENDED 868
 #define MT7932_RX_CAPACITY 0x930
 
 /* Byte construction also supports host tests without packed-structure casts. */

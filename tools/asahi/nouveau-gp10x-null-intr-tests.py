@@ -188,6 +188,7 @@ struct nvkm_pmu {
 };
 
 static void *nvkm_pmu_dtor(struct nvkm_subdev *s) { return s; }
+static int nvkm_pmu_oneinit(struct nvkm_subdev *s) { (void)s; return 0; }
 static int nvkm_pmu_init(struct nvkm_subdev *s) { (void)s; return 0; }
 static int nvkm_pmu_fini(struct nvkm_subdev *s, bool suspend) { (void)s; (void)suspend; return 0; }
 static void nvkm_pmu_intr(struct nvkm_subdev *s) { (void)s; }

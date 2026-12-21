@@ -227,6 +227,9 @@ pub(crate) struct G18TaCommandFields {
     pub d08a8: u32,
     pub d08ac: u32,
     pub d08b0: u64,
+    /// Optional TA end timestamp VA written at TA +0x906 (matching M5's
+    /// `diagnostic_ta_timestamp_upper`). Zero for captured H1 fixtures.
+    pub ta_timestamp_end: u64,
     pub d1418: [u64; 2],
     pub d1428: u64,
     pub d1430: u64,
@@ -463,6 +466,7 @@ pub(crate) fn encode_g18_ta_command(
     put64(out, 0x92e, t.uma_state);
     put8(out, 0x936, t.d1474 & 1);
     put64(out, 0x8fe, t.d08b0);
+    put64(out, 0x906, t.ta_timestamp_end);
     put32(out, 0x892, u32::from(t.d11a4 & 1));
     put32(out, 0x89a, u32::from(t.d11a7 & 1));
     put32(out, 0x89e, u32::from(g18_ta_policy_bit(&t.policy, t.d11a7)));

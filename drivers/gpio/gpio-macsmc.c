@@ -609,7 +609,12 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 	smcgp->gc.base = -1;
 	smcgp->gc.parent = &pdev->dev;
 
-	return devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+	ret = devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
+	if (ret)
+		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct macsmc_gpio_of_match_data macsmc_gpio_up_data = {

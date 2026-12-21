@@ -23,11 +23,19 @@ mmu = (backend / 'mmu.rs').read_text()
 shared = (backend / 'timestamp.rs').read_text()
 poll = (backend / 'g16/poll.rs').read_text()
 obj = (backend / 'g16/object.rs').read_text()
+assert 'TimestampMapping' not in mmu and 'timestamp_mapping' not in mmu
+assert 'TimestampMapping' not in shared and 'timestamp_mapping' not in shared
 cache_policy = function((backend / 'gem.rs').read_text(), 'pub(crate) fn is_writeback(')
-store = function(mmu, 'pub(crate) fn write(&self, value: u64)')
 vmap_store = function(mmu, 'pub(crate) fn write(&self, offset: usize, value: u64)')
+bound_size = function(shared, 'fn bound_size(')
+host_offset = function(shared, 'fn host_offset(')
+cpu_ctor = function(shared, 'pub(crate) fn cpu(')
+dest_resolve = function(shared, 'fn resolve(')
 write = function(shared, 'fn write(&self, ticks: u64, frequency_hz: u64)')
 checked_offset = function(shared, 'fn checked_offset(')
+resolve_aligned = function(shared, 'pub(crate) fn resolve_aligned(')
+resolve_unaligned = function(shared, 'pub(crate) fn resolve_unaligned(')
+resolve_inner = function(shared, 'fn resolve_inner(')
 publish = function(shared, 'pub(crate) fn publish(&self, ticks: [u64; 4], frequency_hz: u64)')
 retire = function(poll, 'fn publish_timestamps(&self, flight: &Flight, claims: &super::slots::Claims)')
 compute_ticks = function(poll, 'fn compute_ticks(&self, unit: &super::slots::ComputeSlot)')
@@ -36,10 +44,26 @@ fw_r64 = function(obj, 'pub(crate) fn r64(&self, offset: usize)')
 fw_read = function(obj, 'pub(crate) fn read(&self, offset: usize, out: &mut [u8])')
 source = r'''
 #![allow(dead_code)]
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence as barrier};
 use core::mem::size_of;
-use std::sync::Arc;
-mod uapi { pub const drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK:u32=4; }
+use core::ops::{Deref, Range};
+use core::pin::Pin;
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence as barrier};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+#[allow(non_camel_case_types, non_upper_case_globals)]
+mod uapi {
+    pub const drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK: u32 = 4;
+    #[derive(Clone, Copy, Default)]
+    pub struct drm_asahi_timestamp {
+        pub handle: u32,
+        pub offset: u32,
+    }
+    #[derive(Clone, Copy, Default)]
+    pub struct drm_asahi_timestamps {
+        pub start: drm_asahi_timestamp,
+        pub end: drm_asahi_timestamp,
+    }
+}
 thread_local! { static TRACE:std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) }; }
 mod pgtable {
     pub fn clean_poc(pointer:*const u8,size:usize) {
@@ -49,33 +73,232 @@ mod pgtable {
     pub fn poc_barrier() { super::TRACE.with(|t| { if let Some(trace)=t.borrow_mut().as_mut() {trace.push("complete");} }); }
 }
 type Result<T=()> = std::result::Result<T,i32>;
-const EINVAL:i32=-22; const EOVERFLOW:i32=-75;const ERANGE:i32=-34;
-#[repr(C,align(8))]struct Backing{words:[AtomicU64;4],flags:u32,timestamp_lock:std::sync::Mutex<()>}
-impl Backing { __CACHE_POLICY__ }
-struct Map{backing:Arc<Backing>,addr:*mut core::ffi::c_void}
-unsafe impl Send for Map {} unsafe impl Sync for Map {}
-struct View(*mut u8);impl View{fn as_mut_ptr(&self)->*mut u8{self.0}}
-impl Map{fn get(&self)->View{View(self.backing.words.as_ptr().cast_mut().cast())}fn owner(&self)->&Backing{&self.backing}}
-struct TimestampVmap(Map);
-impl TimestampVmap {
-    fn size(&self)->usize{core::mem::size_of_val(&self.0.backing.words)}
-    __VMAP_STORE__
+const EINVAL:i32=-22; const EOVERFLOW:i32=-75; const ERANGE:i32=-34; const ENOENT:i32=-2; const ENODEV:i32=-19;
+
+struct VmapCounters {
+    vmap_calls: AtomicUsize,
+    vunmap_calls: AtomicUsize,
+    deferred_allocs: AtomicUsize,
+    deferred_enqueues: AtomicUsize,
+    drop_order: Mutex<Vec<&'static str>>,
 }
-struct TimestampMapping{mapping:TimestampVmap,offset:usize}
-impl TimestampMapping { __STORE__ }
+impl VmapCounters {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            vmap_calls: AtomicUsize::new(0),
+            vunmap_calls: AtomicUsize::new(0),
+            deferred_allocs: AtomicUsize::new(0),
+            deferred_enqueues: AtomicUsize::new(0),
+            drop_order: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[repr(C,align(8))]
+pub struct Backing {
+    words: Vec<AtomicU64>,
+    flags: u32,
+    timestamp_lock: Mutex<()>,
+    counters: Arc<VmapCounters>,
+    kernel_mappings: AtomicUsize,
+}
+impl Backing {
+    __CACHE_POLICY__
+    fn byte_len(&self) -> usize { self.words.len() * size_of::<u64>() }
+    fn dev(&self) -> Dev { Dev }
+}
+struct Dev;
+pub struct PlatDev;
+static PLAT_DEV: PlatDev = PlatDev;
+struct RegGuard(kernel::platform::Device<kernel::device::Bound>);
+impl RegGuard { fn as_ref(&self) -> &kernel::platform::Device<kernel::device::Bound> { &self.0 } }
+impl Dev { fn registration_guard(&self) -> Option<RegGuard> { Some(RegGuard(kernel::platform::Device(core::marker::PhantomData))) } }
+mod kernel {
+    pub mod platform { pub struct Device<T>(pub core::marker::PhantomData<T>); impl<T> Device<T> { pub fn as_ref(&self) -> &super::super::PlatDev { &super::super::PLAT_DEV } } }
+    pub mod device { pub struct Bound; }
+}
+mod gem {
+    use super::*;
+    pub struct ObjectRef { pub gem: Arc<Backing> }
+    impl ObjectRef { pub fn size(&self) -> usize { self.gem.byte_len() } }
+    pub struct KernelMappingPin { pub object: Arc<Backing> }
+    impl KernelMappingPin {
+        pub fn new(object: &Arc<Backing>) -> Self {
+            object.kernel_mappings.fetch_add(1, Ordering::AcqRel);
+            Self { object: object.clone() }
+        }
+    }
+    impl Deref for KernelMappingPin {
+        type Target = Backing;
+        fn deref(&self) -> &Backing { &self.object }
+    }
+    impl Drop for KernelMappingPin {
+        fn drop(&mut self) {
+            self.object.kernel_mappings.fetch_sub(1, Ordering::Release);
+            self.object.counters.drop_order.lock().unwrap().push("pin");
+        }
+    }
+    pub fn held_sg_table(_gem: &KernelMappingPin, _dev: &PlatDev) -> Result<()> { Ok(()) }
+}
+
+pub struct Map { backing: Arc<Backing>, addr: *mut core::ffi::c_void }
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
+impl Map { fn owner(&self) -> &Backing { &self.backing } }
+impl Drop for Map {
+    fn drop(&mut self) {
+        self.backing.counters.vunmap_calls.fetch_add(1, Ordering::Relaxed);
+        self.backing.counters.drop_order.lock().unwrap().push("vmap");
+    }
+}
+
+mod mmu {
+    use super::*;
+    pub const UAT_PGSZ: usize = 16384;
+    pub const UAT_PGMSK: usize = UAT_PGSZ - 1;
+    pub struct TimestampVmap(pub Map);
+    impl TimestampVmap {
+        pub fn new(gem: &gem::KernelMappingPin) -> Result<Self> {
+            let backing = Arc::clone(&gem.object);
+            backing.counters.vmap_calls.fetch_add(1, Ordering::Relaxed);
+            let addr = backing.words.as_ptr().cast_mut().cast();
+            Ok(Self(Map { backing, addr }))
+        }
+        fn size(&self) -> usize { self.0.backing.byte_len() }
+        __VMAP_STORE__
+    }
+}
+
+mod cleanup {
+    use super::*;
+    pub struct Deferred<T> {
+        value: Option<T>,
+        counters: Arc<VmapCounters>,
+    }
+    impl<T> Deferred<T> {
+        pub fn new(value: T) -> Result<Self> {
+            CURRENT_COUNTERS.with(|c| {
+                let counters = c.borrow().clone().unwrap_or_else(VmapCounters::new);
+                counters.deferred_allocs.fetch_add(1, Ordering::Relaxed);
+                Ok(Self { value: Some(value), counters })
+            })
+        }
+    }
+    impl<T> Deref for Deferred<T> {
+        type Target = T;
+        fn deref(&self) -> &T { self.value.as_ref().unwrap() }
+    }
+    impl<T> Drop for Deferred<T> {
+        fn drop(&mut self) {
+            self.counters.deferred_enqueues.fetch_add(1, Ordering::Relaxed);
+            drop(self.value.take());
+        }
+    }
+}
+thread_local! {
+    static CURRENT_COUNTERS: std::cell::RefCell<Option<Arc<VmapCounters>>> = const { std::cell::RefCell::new(None) };
+}
+
+__BOUND_SIZE__
+__HOST_OFFSET__
 __CHECKED_OFFSET__
-struct Destination{cpu:TimestampMapping}
-impl Destination { __WRITE__ }
+
+pub struct CpuBuffer {
+    cpu: mmu::TimestampVmap,
+    _gem: gem::KernelMappingPin,
+    start: usize,
+    size: usize,
+}
+pub enum Buffer {
+    Cpu(cleanup::Deferred<CpuBuffer>),
+}
+impl Buffer {
+    __CPU_CTOR__
+    fn size(&self) -> usize {
+        match self { Self::Cpu(buffer) => buffer.size }
+    }
+    fn timestamp_offset(&self, offset: usize) -> Result<usize> {
+        match self { Self::Cpu(buffer) => host_offset(buffer.start, buffer.size, offset) }
+    }
+    fn write_timestamp(&self, offset: usize, value: u64) {
+        match self { Self::Cpu(buffer) => buffer.cpu.write(offset, value) }
+    }
+}
+pub struct Bound(Buffer);
+impl Deref for Bound {
+    type Target = Buffer;
+    fn deref(&self) -> &Buffer { &self.0 }
+}
+mod file {
+    use super::*;
+    #[derive(Clone)]
+    pub enum Object {
+        TimestampBuffer(Arc<Bound>),
+    }
+}
+mod xarray {
+    use super::*;
+    pub struct XArrayGuard<'a, T>(std::sync::MutexGuard<'a, BTreeMap<usize, T>>);
+    impl<'a, T> XArrayGuard<'a, T> { pub fn get(&self, index: usize) -> Option<&T> { self.0.get(&index) } }
+    pub struct XArray<T>(Mutex<BTreeMap<usize, T>>);
+    impl<T> XArray<T> {
+        pub fn new() -> Self { Self(Mutex::new(BTreeMap::new())) }
+        pub fn insert(&self, index: usize, value: T) { self.0.lock().unwrap().insert(index, value); }
+        pub fn remove(&self, index: usize) -> Option<T> { self.0.lock().unwrap().remove(&index) }
+        pub fn lock(&self) -> XArrayGuard<'_, T> { XArrayGuard(self.0.lock().unwrap()) }
+    }
+}
+type KBox<T> = T;
+
+struct Destination {
+    buffer: Arc<Bound>,
+    offset: usize,
+}
+impl Destination {
+    __DEST_RESOLVE__
+    __WRITE__
+}
 struct Destinations([Option<Destination>;4]);
 impl Destinations {
     fn is_empty(&self)->bool{self.0.iter().all(Option::is_none)}
     fn iter(&self)->core::slice::Iter<'_,Option<Destination>>{self.0.iter()}
+    __RESOLVE_ALIGNED__
+    __RESOLVE_UNALIGNED__
+    __RESOLVE_INNER__
     __PUBLISH__
 }
+
+fn backing_sized(words: usize, flags: u32) -> Arc<Backing> {
+    let mut vec = Vec::with_capacity(words);
+    for _ in 0..words { vec.push(AtomicU64::new(u64::MAX)); }
+    Arc::new(Backing {
+        words: vec,
+        flags,
+        timestamp_lock: Mutex::new(()),
+        counters: VmapCounters::new(),
+        kernel_mappings: AtomicUsize::new(0),
+    })
+}
 fn backing()->Arc<Backing>{backing_with_flags(0)}
-fn backing_with_flags(flags:u32)->Arc<Backing>{Arc::new(Backing{flags,words:[const{AtomicU64::new(u64::MAX)};4],timestamp_lock:std::sync::Mutex::new(())})}
+fn backing_with_flags(flags:u32)->Arc<Backing>{backing_sized(4, flags)}
+fn bind_cpu(memory: &Arc<Backing>, range: Range<usize>) -> Arc<Bound> {
+    CURRENT_COUNTERS.with(|c| *c.borrow_mut() = Some(memory.counters.clone()));
+    let res = Buffer::cpu(gem::ObjectRef { gem: memory.clone() }, range).unwrap();
+    CURRENT_COUNTERS.with(|c| *c.borrow_mut() = None);
+    Arc::new(Bound(res))
+}
 fn destination(memory:&Arc<Backing>,offset:usize)->Destination{
-    Destination{cpu:TimestampMapping{mapping:TimestampVmap(Map{backing:memory.clone(),addr:memory.words.as_ptr().cast_mut().cast()}),offset}}
+    CURRENT_COUNTERS.with(|c| *c.borrow_mut() = Some(memory.counters.clone()));
+    let gem = gem::KernelMappingPin::new(memory);
+    let cpu = mmu::TimestampVmap::new(&gem).unwrap();
+    let buf = Buffer::Cpu(cleanup::Deferred::new(CpuBuffer {
+        cpu,
+        _gem: gem,
+        start: 0,
+        size: memory.byte_len(),
+    }).unwrap());
+    CURRENT_COUNTERS.with(|c| *c.borrow_mut() = None);
+    Destination { buffer: Arc::new(Bound(buf)), offset }
 }
 fn outputs(memory:&Arc<Backing>)->Destinations{
     Destinations(core::array::from_fn(|i|Some(destination(memory,i*8))))
@@ -86,12 +309,92 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
         for offset in [0,3] {
             let memory=backing_with_flags(flags);
             TRACE.with(|t| *t.borrow_mut()=Some(Vec::new()));
-            destination(&memory,offset).cpu.write(0x0102030405060708);
+            let d = destination(&memory,offset);
+            d.buffer.write_timestamp(d.offset, 0x0102030405060708);
             let trace=TRACE.with(|t| t.borrow_mut().take().unwrap());
             if flags==0 { assert_eq!(trace,vec!["complete"]); }
             else { assert_eq!(trace,vec!["clean","complete"]); }
         }
     }
+}
+#[test]fn persistent_cpu_vmap_does_zero_vmap_vunmap_per_submit(){
+    let page = mmu::UAT_PGSZ;
+    let memory = backing_sized((2 * page) / size_of::<u64>(), uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK);
+    let bound = bind_cpu(&memory, page..(2 * page));
+    assert_eq!(memory.counters.vmap_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(memory.counters.deferred_allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.deferred_enqueues.load(Ordering::Relaxed), 0);
+    assert_eq!(memory.kernel_mappings.load(Ordering::Relaxed), 1);
+
+    let objects = xarray::XArray::new();
+    objects.insert(7, file::Object::TimestampBuffer(bound));
+    let pinned = Pin::new(&objects);
+
+    // 100 repeated aligned (G16) and unaligned (G18) resolves + publishes + drops:
+    // zero additional vmap, zero vunmap, zero deferred work allocation or enqueue.
+    for iter in 0..100u64 {
+        let g16 = Destinations::resolve_aligned(
+            pinned,
+            &[
+                uapi::drm_asahi_timestamps {
+                    start: uapi::drm_asahi_timestamp { handle: 7, offset: 0 },
+                    end: uapi::drm_asahi_timestamp { handle: 7, offset: 8 },
+                },
+                uapi::drm_asahi_timestamps {
+                    start: uapi::drm_asahi_timestamp { handle: 7, offset: 16 },
+                    end: uapi::drm_asahi_timestamp { handle: 7, offset: 24 },
+                },
+            ],
+        ).unwrap();
+        g16.publish([10 + iter, 20 + iter, 30 + iter, 40 + iter], 24_000_000);
+        drop(g16);
+
+        let base = page / size_of::<u64>();
+        assert_eq!(memory.words[base].load(Ordering::Relaxed), expected(10 + iter));
+        assert_eq!(memory.words[base + 1].load(Ordering::Relaxed), expected(20 + iter));
+        assert_eq!(memory.words[base + 2].load(Ordering::Relaxed), expected(30 + iter));
+        assert_eq!(memory.words[base + 3].load(Ordering::Relaxed), expected(40 + iter));
+        // Page 0 (before range.start) must remain untouched.
+        assert_eq!(memory.words[0].load(Ordering::Relaxed), u64::MAX);
+
+        let g18 = Destinations::resolve_unaligned(
+            pinned,
+            &[uapi::drm_asahi_timestamps {
+                start: uapi::drm_asahi_timestamp { handle: 7, offset: 35 },
+                end: uapi::drm_asahi_timestamp { handle: 0, offset: 0 },
+            }],
+        ).unwrap();
+        g18.publish([50 + iter, 0, 0, 0], 24_000_000);
+        drop(g18);
+    }
+    assert_eq!(memory.counters.vmap_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(memory.counters.deferred_allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.deferred_enqueues.load(Ordering::Relaxed), 0);
+
+    // Unbind while an in-flight Destinations still retains the buffer: vmap stays live
+    // until that last in-flight command drops, then deferred cleanup unmaps before unpin.
+    let inflight = Destinations::resolve_aligned(
+        pinned,
+        &[uapi::drm_asahi_timestamps {
+            start: uapi::drm_asahi_timestamp { handle: 7, offset: 0 },
+            end: uapi::drm_asahi_timestamp { handle: 0, offset: 0 },
+        }],
+    ).unwrap();
+    drop(objects.remove(7));
+    assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(memory.counters.deferred_enqueues.load(Ordering::Relaxed), 0);
+    inflight.publish([999, 0, 0, 0], 24_000_000);
+    let base = page / size_of::<u64>();
+    assert_eq!(memory.words[base].load(Ordering::Relaxed), expected(999));
+    drop(inflight);
+    assert_eq!(memory.counters.vmap_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.vunmap_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.deferred_allocs.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.counters.deferred_enqueues.load(Ordering::Relaxed), 1);
+    assert_eq!(memory.kernel_mappings.load(Ordering::Relaxed), 0);
+    assert_eq!(*memory.counters.drop_order.lock().unwrap(), vec!["vmap", "pin"]);
 }
 #[test]fn shared_resolver_preserves_g16_and_g17_offset_contracts(){
     for size in [0,8,16,16384]{for offset in [0,1,7,8,15,16,16376,16377,16384,u64::MAX-7,u64::MAX]{
@@ -111,9 +414,9 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
 }
 #[test]fn aligned_query_is_published_without_a_torn_available_value(){
     const VALUE:u64=0x1020304050607080;
-    let memory=backing();let cpu=destination(&memory,0).cpu;
+    let memory=backing();let dest=destination(&memory,0);
     std::thread::scope(|scope|{
-        scope.spawn(||{for _ in 0..100_000{cpu.write(VALUE);cpu.write(u64::MAX);}});
+        scope.spawn(||{for _ in 0..100_000{dest.buffer.write_timestamp(dest.offset,VALUE);dest.buffer.write_timestamp(dest.offset,u64::MAX);}});
         for _ in 0..100_000{
             let value=memory.words[0].load(Ordering::Relaxed);
             assert!(value==VALUE||value==u64::MAX,"torn timestamp {value:x}");
@@ -121,18 +424,18 @@ fn expected(ticks:u64)->u64{((ticks as u128)*125/3)as u64}
     });
 }
 #[test]fn unaligned_legacy_destination_preserves_neighbouring_bytes(){
-    let memory=backing();let cpu=destination(&memory,3).cpu;
-    cpu.write(0x0102030405060708);
+    let memory=backing();let dest=destination(&memory,3);
+    dest.buffer.write_timestamp(dest.offset,0x0102030405060708);
     let mut bytes=Vec::new();for word in &memory.words{bytes.extend(word.load(Ordering::Relaxed).to_ne_bytes());}
     assert_eq!(&bytes[3..11],&0x0102030405060708u64.to_le_bytes());
     assert!(bytes[..3].iter().chain(&bytes[11..]).all(|&byte|byte==255));
 }
 #[test]fn overlapping_bindings_share_one_store_lock(){
     const A:u64=0x1020304050607080;const B:u64=0x1122334455667788;
-    let memory=backing();let aligned=destination(&memory,0).cpu;let unaligned=destination(&memory,1).cpu;
+    let memory=backing();let aligned=destination(&memory,0);let unaligned=destination(&memory,1);
     std::thread::scope(|scope|{
-        scope.spawn(||{for _ in 0..100_000{aligned.write(A);}});
-        scope.spawn(||{for _ in 0..100_000{unaligned.write(B);}});
+        scope.spawn(||{for _ in 0..100_000{aligned.buffer.write_timestamp(aligned.offset,A);}});
+        scope.spawn(||{for _ in 0..100_000{unaligned.buffer.write_timestamp(unaligned.offset,B);}});
         for _ in 0..100_000{
             let _guard=memory.timestamp_lock.lock().unwrap();
             let pointer=memory.words.as_ptr().cast::<AtomicU8>();
@@ -476,7 +779,7 @@ mod r64_scope {
         assert_eq!(obj.read_calls.get(), 2);
     }
 }
-'''.replace('__CHECKED_OFFSET__', checked_offset).replace('__STORE__', store).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__PUBLISH__', publish).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__UNIT_TICKS__', unit_ticks).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
+'''.replace('__BOUND_SIZE__', bound_size).replace('__HOST_OFFSET__', host_offset).replace('__CHECKED_OFFSET__', checked_offset).replace('__CPU_CTOR__', cpu_ctor.replace('crate::cleanup::', 'cleanup::')).replace('__DEST_RESOLVE__', dest_resolve.replace('timestamp.handle.try_into()?', 'usize::try_from(timestamp.handle).map_err(|_| EINVAL)?')).replace('__RESOLVE_ALIGNED__', resolve_aligned).replace('__RESOLVE_UNALIGNED__', resolve_unaligned).replace('__RESOLVE_INNER__', resolve_inner).replace('__VMAP_STORE__', vmap_store.replace('.timestamp_lock.lock()', '.timestamp_lock.lock().unwrap()').replace('crate::pgtable::', 'super::pgtable::')).replace('__CACHE_POLICY__', cache_policy).replace('__WRITE__', write).replace('__PUBLISH__', publish).replace('__COMPUTE_TICKS__', compute_ticks.replace('fn compute_ticks', 'pub(crate) fn compute_ticks')).replace('__UNIT_TICKS__', unit_ticks).replace('__RETIRE__', retire.replace('fn publish_timestamps', 'pub(crate) fn publish_timestamps')).replace('__FW_READ__', fw_read.replace('pub(crate) fn read(', 'fn read_prod(')).replace('__FW_R64__', fw_r64.replace('self.read(', 'self.read_impl('))
 path = out / 'timestamps-host.rs'
 path.write_text(source)
 subprocess.run(rustc() + ['--edition=2021', '--test', str(path), '-o', str(out / 'timestamps-host')], check=True)

@@ -163,6 +163,26 @@ fn ring_owed(stamp: Option<u32>, newest: Option<u64>, stores_due: Option<bool>, 
     stamp_owed(stamp, newest, stores_due) || (newest.is_some() && withheld)
 }
 
+/// Whether a killed compute queue's pool and ring may be recycled and released (`FreeListRelease`).
+///
+/// On M5 `settle_exit` already waits for the full-queue retirement witness before reaching
+/// `Phase::Released`. On Neo (`!m5`), `ContextKill` acknowledgment arrives before the firmware
+/// finishes dropping every internal reference to unretired kicks on that pool: releasing the
+/// pool immediately while kicks remained owed crashed the firmware (`NULL + 8` on the released
+/// pool slot). Recycle only once every kick's stamp and pool counter actually settled, or once
+/// a GPU restart has completed after the kill (`recovery_closed && restarted()`, matching
+/// `render::Pair::guilty_killed`). `restarted` is evaluated only with `recovery_closed` so the
+/// kill's first sighting is recorded at a settled generation.
+fn killed_pool_settled(
+    m5: bool,
+    owed: bool,
+    counters_settled: bool,
+    recovery_closed: bool,
+    restarted: impl FnOnce() -> bool,
+) -> bool {
+    m5 || (!owed && counters_settled) || (recovery_closed && restarted())
+}
+
 /// A vacated descriptor ring the firmware may still store through. It stays mapped and keeps
 /// its content (the pool zero-fills an object only when it reuses it) until `releasable`. No
 /// VM has a view of it: the owner's client alias went at the vacancy, and the queue rearms a
@@ -179,7 +199,7 @@ pub(crate) struct ParkedRing {
     _owner: Option<crate::g17::context::FirmwarePages>,
     qid: u8,
     newest_kick: u64,
-    work: Option<Arc<WorkStateLease>>,
+    work: Option<WorkStateRef>,
 }
 
 impl ParkedRing {
@@ -294,6 +314,9 @@ struct Graph {
     program: ComputeProgram,
     /// The firmware takes MCache tables in compute kick entries.
     mcache: bool,
+    /// Number of MCache ranges written into each non-M5 descriptor slot by its
+    /// previous publication, so `write_in_place` clears only shrinking tails.
+    mcache_slots: [u8; DESCRIPTORS],
 }
 
 /// The firmware-shared objects of one compute QID but its descriptor ring, allocated before a
@@ -437,6 +460,7 @@ impl Graph {
             board,
             program,
             mcache,
+            mcache_slots: [0; DESCRIPTORS],
         }
     }
 
@@ -560,9 +584,11 @@ impl Graph {
         fence(Ordering::SeqCst);
     }
     fn vacate_ring(&mut self) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.take()
     }
     fn rearm_ring(&mut self, ring: DescriptorRing) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.replace(ring)
     }
     /// `cursors`: this publication's snapshot (M5), else a fresh read.
@@ -622,7 +648,7 @@ impl Graph {
 }
 
 use crate::g17::{
-    completion::Deferred, context::WorkStateLease,
+    completion::Deferred, fence::WorkStateRef,
     freelist::{ComputeCapacity, ComputePool, PoolDescriptor}, job::Packet, kick, qos,
     recovery, status::VmStatus,
 };
@@ -720,7 +746,7 @@ impl<T> Fifo<T> {
 struct Active {
     packet: Arc<Packet>,
     published: u64,
-    work: Arc<WorkStateLease>,
+    work: WorkStateRef,
     ticket: Option<Ticket>,
     observed: Option<Observation>,
     /// Host time the completion record was first observed.
@@ -856,7 +882,9 @@ pub(crate) struct Queue {
     released_at: u64,
     /// Monotonic time the watchdog quarantined this queue, zero otherwise.
     timed_out_at: u64,
-    /// Free-list generation of the last published configuration.
+    /// Monotonic generation of this queue's compute free-list registration.
+    /// Starts at 1 and advances whenever a `FreeListRelease` is published so
+    /// the next publication re-registers the slot with a fresh generation.
     free_list_generation: u64,
     /// `None` after an exited owner was detached; a new owner binds afresh.
     binding: Option<Binding>,
@@ -879,7 +907,7 @@ pub(crate) struct Queue {
     /// node: until both are settled the firmware may still store through the ring (`ring_owed`).
     /// The lease goes at the first retirement pass that finds its stamps due.
     newest_kick: Option<u64>,
-    newest_work: Option<Arc<WorkStateLease>>,
+    newest_work: Option<WorkStateRef>,
     replay_prepared: bool,
     /// Since when the replay front waits for its render consumers (see compute_replay).
     consumer_wait_since: Option<u64>,
@@ -1010,7 +1038,7 @@ impl Queue {
             needs_fresh_backing: false,
             released_at: 0,
             timed_out_at: 0,
-            free_list_generation: 0,
+            free_list_generation: 1,
             binding: Some(binding),
             previous: None,
             unpublished_binding: true,
@@ -1185,12 +1213,15 @@ impl Queue {
             .filter(|previous| previous.publication.is_none())
             .map(|previous| &previous.context)
     }
-    /// Quarantined commands still retain the scheduler until their retirement witness.
+    /// Quarantined commands and unsettled kills still retain the scheduler until their witness.
     pub(crate) fn idle_for_context(&self, context: &Arc<Context>) -> bool {
         !self
             .context()
             .is_some_and(|bound| Arc::ptr_eq(bound, context))
-            || (self.active.len == 0 && self.replays.len == 0 && self.configuration.is_none())
+            || (self.active.len == 0
+                && self.replays.len == 0
+                && self.configuration.is_none()
+                && self.exit.is_none())
     }
     pub(crate) fn in_flight(&self) -> bool {
         (self.active.len != 0 || self.configuration.is_some()) && !self.quarantined
@@ -2140,6 +2171,25 @@ mod admission_tests {
     }
 
     #[test]
+    fn killed_compute_pool_waits_for_drain_or_post_kill_restart() {
+        // M5 already proved full-queue retirement in settle_exit.
+        assert!(killed_pool_settled(true, true, false, false, || false));
+        // Neo: clean drain (no owed stamps, completed == submitted) recycles without a restart.
+        assert!(killed_pool_settled(false, false, true, false, || false));
+        // Neo: owed stamp or unsettled counters hold the pool until a post-kill restart completes.
+        assert!(!killed_pool_settled(false, true, true, true, || false));
+        assert!(!killed_pool_settled(false, false, false, true, || false));
+        assert!(killed_pool_settled(false, true, false, true, || true));
+        // Never evaluate `restarted` while a restart is still in progress.
+        let mut probed = false;
+        assert!(!killed_pool_settled(false, true, false, false, || {
+            probed = true;
+            true
+        }));
+        assert!(!probed);
+    }
+
+    #[test]
     fn item_refusal_is_retryable_and_preserves_the_empty_slot() {
         let n = ITEM_RING_ENTRIES;
         assert_eq!(
@@ -2584,6 +2634,25 @@ impl Queue {
             && !self.source_hint.has_readers(&self.source_readers)
             && !self.kill_unfinished()
     }
+    /// An open client's idle compute queue whose USC backing may be given back
+    /// under lower-VA pressure or after prolonged idleness.
+    ///
+    /// Enforces the same kill-in-flight and channel-error/configuration guards
+    /// as [`Self::reusable`] / [`Self::vacate_candidate`] so `share_idle()`
+    /// never strips a queue whose channel-error acknowledgment or
+    /// configuration is still in flight, and requires the owning context to
+    /// have no compute commands queued (`!compute_claimed()`), so a submitting
+    /// owner never loses its pool before publication and the released backing
+    /// is freed rather than stashed in spares.
+    pub(crate) fn shareable_vacate_candidate(&self) -> bool {
+        self.shareable()
+            && self.pool.populated()
+            && !self.channel_error
+            && self.configuration.is_none()
+            && !self.needs_fresh_backing
+            && !self.kill_unfinished()
+            && !self.context().is_some_and(|context| context.compute_claimed())
+    }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
         self.needs_fresh_backing
@@ -2613,6 +2682,15 @@ impl Queue {
         !self.growing && (self.pool_release_pending()
             || (self.recycled_pending() && self.pool_phase == PoolPhase::Populated))
     }
+    /// Records this queue's killed context as sighted at `generation` during a restart so that
+    /// this restart counts for [`Self::recycle_killed`] once it resumes.
+    pub(crate) fn note_kill_sighting(&self, generation: u64) {
+        if self.exit.is_some() {
+            if let Some(context) = self.context() {
+                context.restarted_since_kill(context.kill_acknowledged(), generation);
+            }
+        }
+    }
     /// The firmware acknowledged the kill of this queue's closed owner (`ContextKilled`)
     /// and every killed command was settled. The QID stays killed in the firmware
     /// until a queue configuration with its QoS update set binds it to a scheduler
@@ -2620,17 +2698,40 @@ impl Queue {
     /// publication carries such a configuration, but its command is retired
     /// unexecuted on the still-killed queue, with a zero-duration record.
     ///
+    /// On Neo, if kicks remained owed or the compute pool's completed counter has not
+    /// caught up to its submitted counter, the pool stays held until either those
+    /// drain or a GPU restart completes after the kill (`killed_pool_settled`), so
+    /// `FreeListRelease` cannot clear a slot the firmware still references.
+    ///
     /// On M5 the queue is installed again instead: the next owner's first
     /// publication sends the configuration alone and waits until the firmware
     /// consumed it (`install_m5`), so the kill is cleared before any command. The
     /// USC pool and descriptor ring are vacated and re-armed fresh as before.
-    pub(crate) fn recycle_killed(&mut self) -> Result<bool> {
+    pub(crate) fn recycle_killed(
+        &mut self,
+        generation: u64,
+        recovery_closed: bool,
+    ) -> Result<bool> {
         if self.configuration.is_some() || !self.installed
             || !self.exit.as_ref().is_some_and(|exit| exit.released())
             || self.active.len != 0
             || self.replays.len != 0
             || self.previous.is_some()
         {
+            return Ok(false);
+        }
+        let owed = stamp_owed(self.graph.stamp().ok(), self.newest_kick, self.stores_due());
+        if !killed_pool_settled(
+            self.graph.m5,
+            owed,
+            self.pool.counters_settled(),
+            recovery_closed,
+            || {
+                self.context().is_some_and(|context| {
+                    context.restarted_since_kill(context.kill_acknowledged(), generation)
+                })
+            },
+        ) {
             return Ok(false);
         }
         self.recycle_settled()?;
@@ -2721,6 +2822,8 @@ impl Queue {
         let record =
             ControlRecord::FreeListRelease(self.pool.release_record(self.free_list_generation));
         let cursor = Rings::publish_control(init, &record)?;
+        self.free_list_generation = self.free_list_generation.wrapping_add(1).max(1);
+        self.config_cache = None;
         self.pool_phase = PoolPhase::ReleaseSent(cursor);
         self.release_sent_ns = Some(crate::g17::now_ns());
         fence(Ordering::SeqCst);
@@ -2869,6 +2972,8 @@ impl Queue {
             let record =
                 ControlRecord::FreeListRelease(self.pool.release_record(self.free_list_generation));
             let cursor = Rings::publish_control(init, &record)?;
+            self.free_list_generation = self.free_list_generation.wrapping_add(1).max(1);
+            self.config_cache = None;
             self.pool_phase = PoolPhase::ReleaseSent(cursor);
             self.release_sent_ns = Some(crate::g17::now_ns());
         } else {
@@ -3448,7 +3553,6 @@ impl Queue {
             qos: packet.context.qos_id(),
             context: packet.context.id(),
         };
-        self.free_list_generation = u64::from(packet.context.scheduler_generation());
         let policy = packet.context.policy();
         let activation = activation::Publication::new(
             self.outer_started, policy.priority(), self.graph.m5);
@@ -3519,7 +3623,10 @@ impl Queue {
                 usage_va: addresses.usage, free_list_slot: u32::from(self.pool.id()),
                 context_id, work_state: work_word,
                 object_ids: m5_object_ids,
-                resource_policy: plan.map_or(0xf5_0040_0020, |p| u64::from(p.pressure) << 32 | 0x0040_0020),
+                resource_policy: plan.map_or(
+                    if board.g17p_regs() { 0x60_0040_0020 } else { 0xf5_0040_0020 },
+                    |p| u64::from(p.pressure) << 32 | 0x0040_0020,
+                ),
                 preempt_state_offset: tuple.preempt_state_offset,
                 // The board's core layout sizes the operand state, as on G17P.
                 operand_region_bytes: self.graph.operand_state.bank_bytes(),
@@ -3530,6 +3637,7 @@ impl Queue {
                     if board.j813_forms() { 0x0104_054b } else { 0x54b }, |p| p.resource_flags),
                 dispatch_control: crate::g17::fw::m5::compute::dispatch_control(board, tuple.dispatch_base),
                 auxiliary_control: tuple.auxiliary_control,
+                g17p_regs: board.g17p_regs(),
             },
             common26_tail: board.graph.is_common26(),
             descriptor_va: descriptor_low,
@@ -3589,7 +3697,8 @@ impl Queue {
                 None => COMPUTE_KICK_EVENT_MASK,
             },
             register_arrays: if self.graph.m5 {
-                crate::g17::fw::m5::compute::bindings(descriptor_low, m5_scratch, matrix_ops)?
+                let g17p_regs = m5_board.is_some_and(|board| board.g17p_regs());
+                crate::g17::fw::m5::compute::bindings(descriptor_low, m5_scratch, matrix_ops, g17p_regs)?
             } else {
                 ComputeDescriptor::register_bindings(descriptor_low, *scratch, self.graph.program)?
             },
@@ -3621,17 +3730,19 @@ impl Queue {
         let result = (|| -> Result {
             work.add_submitted_kicks(1)?;
             accounted = true;
+            let slot = kick_timestamp.slot() % DESCRIPTORS;
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
-            let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
+            let offset = slot * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
                 object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
                     |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
                 let args = legacy_args.as_ref().ok_or(EIO)?;
-                object.initialize::<ComputeDescriptor>(offset, |descriptor| {
-                    descriptor.write_zeroed(args)?;
-                    descriptor.write_mcache(mcache_writes, mcache_context)
+                let prev_mcache = usize::from(self.graph.mcache_slots[slot]);
+                object.edit::<ComputeDescriptor>(offset, |descriptor| {
+                    descriptor.write_in_place(args, mcache_writes, mcache_context, prev_mcache)
                 })?;
+                self.graph.mcache_slots[slot] = mcache_writes.len() as u8;
             }
             // From here the firmware may store through this descriptor (`ring_owed`).
             self.newest_kick = Some(kick_timestamp.get());
@@ -4077,7 +4188,7 @@ impl Queue {
             context_id,
             free_list: FreeListBinding {
                 va: self.pool.control_va(),
-                generation: u64::from(packet.context.scheduler_generation()),
+                generation: self.free_list_generation,
                 slot: u32::from(self.pool.id()),
             },
             scheduler_va: identity.scheduler,

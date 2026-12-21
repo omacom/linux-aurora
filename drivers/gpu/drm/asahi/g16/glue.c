@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <asm/arch_timer.h>
 #include <linux/atomic.h>
+#include <linux/compiler.h>
 #include <linux/dma-map-ops.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -16,6 +17,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -85,6 +87,7 @@ struct asahi_g16_cooling {
 	long zone_hot_mc;
 	long zone_critical_mc;
 	bool zone_limits_valid;
+	bool zone_reconfirm;
 	int zone_err;
 	bool startup_sampling;
 	/* Optional OPP-backed thermal power-actor model (from operating-points-v2). */
@@ -106,7 +109,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 			     long *temperature, u32 *governor, u32 *power,
 			     u32 *backstop, u64 *zone_seq, long *release_mc,
 			     long *hot_mc, long *critical_mc,
-			     bool *limits_valid);
+			     bool *limits_valid, bool *zone_reconfirm);
 int asahi_g16_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out);
 void asahi_g16_clpc_gpu_set_active(struct apple_clpc_gpu *gpu, bool active);
 void asahi_g16_clpc_gpu_set_busy(struct apple_clpc_gpu *gpu, unsigned int permille);
@@ -367,6 +370,13 @@ static void asahi_g16_zone_poll_fn(struct work_struct *work)
 	cooling->zone_critical_mc = limits_valid ? critical_mc : 0;
 	cooling->zone_limits_valid = limits_valid;
 	cooling->zone_err = ret;
+	/*
+	 * The GPU may stop sampling while idle. A later cool poll must not
+	 * erase a hard clamp before the GPU has seen it. Coalesce faults
+	 * until the next snapshot, keeping the latest reading for recovery.
+	 */
+	if (ret || !limits_valid || hottest <= 0 || hottest >= critical_mc)
+		cooling->zone_reconfirm = true;
 	spin_unlock(&cooling->zone_lock);
 
 	if (atomic_read(&cooling->stopping))
@@ -423,8 +433,15 @@ struct asahi_g16_cooling *asahi_g16_cooling_register(struct device *dev)
 	cooling->max_state = ASAHI_G16_POWER_COOLING_MAX;
 	atomic_set(&cooling->state, cooling->pmp ? cooling->max_state : 0);
 	atomic_set(&cooling->cur_pstate, 1);
-	if (!cooling->pmp_node)
+	if (!cooling->pmp_node) {
+		/*
+		 * Poll at the fast cadence (250 ms) until ZoneBackstop finishes
+		 * its startup confirmation and steps down to level 0, avoiding a
+		 * 17 s S1 clamp when the GPU is idle at boot.
+		 */
+		atomic_set(&cooling->zone_active, 1);
 		queue_delayed_work(system_freezable_wq, &cooling->zone_poll, 0);
+	}
 	return cooling;
 put_node:
 	of_node_put(cooling->pmp_node);
@@ -531,7 +548,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 			     long *temperature, u32 *governor, u32 *power,
 			     u32 *backstop, u64 *zone_seq, long *release_mc,
 			     long *hot_mc, long *critical_mc,
-			     bool *limits_valid)
+			     bool *limits_valid, bool *zone_reconfirm)
 {
 	int ret;
 
@@ -541,6 +558,7 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 	*hot_mc = 0;
 	*critical_mc = 0;
 	*limits_valid = false;
+	*zone_reconfirm = false;
 	if (!cooling->pmp_node) {
 		u64 seq, zone_ns;
 		long zone_mc, rel, hot, crit;
@@ -557,6 +575,8 @@ int asahi_g16_cooling_sample(struct asahi_g16_cooling *cooling, u64 now, bool id
 		crit = cooling->zone_critical_mc;
 		valid = cooling->zone_limits_valid;
 		zone_err = cooling->zone_err;
+		*zone_reconfirm = cooling->zone_reconfirm;
+		cooling->zone_reconfirm = false;
 		spin_unlock(&cooling->zone_lock);
 
 		*zone_seq = seq;
@@ -631,7 +651,8 @@ int asahi_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}
@@ -712,13 +733,9 @@ int asahi_g16_hold_power(struct device *dev)
 int asahi_g16_set_auto_pm(struct device *dev, bool enable)
 {
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE)
-	int ret = apple_pmgr_ps_set_auto_pm(dev, enable);
-
-	if (ret == -EOPNOTSUPP)
-		return 0;
-	return ret;
+	return apple_pmgr_ps_set_auto_pm(dev, enable);
 #else
-	return 0;
+	return -EOPNOTSUPP;
 #endif
 }
 
@@ -861,4 +878,35 @@ unsigned int asahi_g16_clpc_gpu_power_cap_level(struct apple_clpc_gpu *gpu,
 void asahi_g16_clpc_gpu_put(struct apple_clpc_gpu *gpu)
 {
 	apple_clpc_gpu_put(gpu);
+}
+
+static int g16_vertex_clustering = -1;
+
+static int g16_vertex_clustering_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	int v;
+	int ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v < -1 || v > 3)
+		return -EINVAL;
+	WRITE_ONCE(g16_vertex_clustering, v);
+	return 0;
+}
+
+static const struct kernel_param_ops g16_vertex_clustering_ops = {
+	.set = g16_vertex_clustering_set,
+	.get = param_get_int,
+};
+
+module_param_cb(g16_vertex_clustering, &g16_vertex_clustering_ops,
+		&g16_vertex_clustering, 0644);
+MODULE_PARM_DESC(g16_vertex_clustering,
+		 "G16: multi-cluster vertex clustering (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer)");
+
+int asahi_g16_vertex_clustering(void)
+{
+	return READ_ONCE(g16_vertex_clustering);
 }

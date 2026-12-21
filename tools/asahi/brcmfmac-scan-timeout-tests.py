@@ -50,6 +50,9 @@ typedef int32_t s32;
 #define P2PAPI_BSSCFG_PRIMARY 1
 #define brcmf_dbg(...) ((void)0)
 #define bphy_err(...) ((void)drvr)
+#define WRITE_ONCE(x,v) ((x)=(v))
+/* join_wedge.h: how long a scan the firmware refused while idle is left open. */
+/* WEDGE_DEFINE */
 #define GFP_KERNEL 0
 struct brcmf_cfg80211_info;
 struct wireless_dev { int unused; };
@@ -61,7 +64,9 @@ struct brcmf_if { struct brcmf_pub *drvr; int id; };
 struct brcmf_cfg80211_vif { struct wireless_dev wdev; unsigned long sme_state; struct brcmf_if *ifp; bool up; };
 struct timer_list { unsigned long expires; unsigned calls; };
 typedef int (*run_fn)(struct brcmf_cfg80211_info *,struct brcmf_if *,struct cfg80211_scan_request *);
-struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; };
+struct brcmf_cfg80211_info { struct brcmf_pub *pub; unsigned long scan_status; struct cfg80211_scan_request *scan_request; struct {run_fn run;} escan_info; struct {struct {struct brcmf_cfg80211_vif *vif;} bss_idx[2];} p2p; struct timer_list escan_timeout; u32 int_escan_map; bool scan_busy_deferred; };
+/* The idle predicate decides whether a busy refusal is a wedge, not a timeout. */
+static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *c) {(void)c;return false;}
 static struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) {return w->cfg;}
 static bool check_vif_up(struct brcmf_cfg80211_vif *v) {return v->up;}
 static bool test_bit(int b,unsigned long *p) {return (*p>>b)&1;}
@@ -135,6 +140,13 @@ int main(void) {
 '''
 
 
+def define(source, name):
+    match = re.search(r'^#define\s+' + name + r'\s+(.*)$', source, re.M)
+    if not match:
+        raise ValueError('Missing define ' + name)
+    return '#define %s %s\n' % (name, match.group(1))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2])
@@ -145,6 +157,7 @@ def main():
     path = root / 'drivers/net/wireless/broadcom/brcm80211/brcmfmac'
     cfg = (path / 'cfg80211.c').read_text()
     helper = re.sub(r'^#include.*\n', '', (path / 'scan_timeout.h').read_text(), flags=re.M)
+    wedge = define((path / 'join_wedge.h').read_text(), 'BRCMF_WEDGE_BUSY_ABORT_MS')
     tests = (path / 'scan_timeout_test.c').read_text()
     foreground = function(cfg, 'brcmf_cfg80211_scan')
     internal = function(cfg, 'brcmf_start_internal_escan')
@@ -163,7 +176,8 @@ def main():
     for name, body in variants.items():
         source = out / (name + '.c')
         selected_helper = helper.replace('u64 n_channels', 'u32 n_channels') if name == 'overflow-mutant' else helper
-        source.write_text(PRELUDE + '\n' + selected_helper + '\n' + cases + '\n' + body + '\n' + MAIN)
+        source.write_text(PRELUDE.replace('/* WEDGE_DEFINE */', wedge) + '\n' + selected_helper +
+                         '\n' + cases + '\n' + body + '\n' + MAIN)
         binary = out / name
         subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                         '-Wno-unused-function', '-Wno-unused-variable', '-Wno-sign-compare',

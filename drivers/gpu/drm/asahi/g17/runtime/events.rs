@@ -312,6 +312,10 @@ impl recovery::Queues for Service<'_> {
     }
     fn note_kill_sightings(&self, generation: u64) {
         self.firmware.queues.note_render_kill_sightings(generation);
+        self.firmware.queues.note_compute_kill_sightings(generation);
+    }
+    fn note_unlisted_renders(&self, listed: u128) {
+        self.firmware.queues.note_unlisted_renders(listed);
     }
     fn report_blamed_render(&self, qid: u8) {
         self.firmware
@@ -567,7 +571,14 @@ impl crate::g17::Shared {
         };
         crate::g17::trace::event(0);
         let result = self.runtime_event_turn(&mut deferred);
+        let freed_lower = !deferred.render.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
+            || !deferred.bindings.is_empty();
         deferred.finish();
+        if freed_lower {
+            self.channels.notify();
+            self.renders.notify();
+        }
         crate::g17::trace::event(2);
         self.queue_feed();
         *self.worker_deferred.lock() = Some(deferred);

@@ -106,6 +106,7 @@ int iomfb_m4_blank(struct apple_dcp *dcp);
 bool iomfb_m4_has_ctm(struct apple_dcp *dcp);
 int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
 		     bool present, ktime_t *presented);
+int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented);
 int iomfb_m4_suspend(struct apple_dcp *dcp);
 int iomfb_m4_resume(struct apple_dcp *dcp);
 void iomfb_m4_configure_backlight(struct apple_dcp *dcp);
@@ -219,6 +220,10 @@ static inline int iomfb_m4_blank(struct apple_dcp *dcp) { return -ENODEV; }
 static inline bool iomfb_m4_has_ctm(struct apple_dcp *dcp) { return false; }
 static inline int iomfb_m4_set_ctm(struct apple_dcp *dcp, const struct drm_color_ctm *ctm,
 				   bool present, ktime_t *presented)
+{
+	return -ENODEV;
+}
+static inline int iomfb_m4_sync_edr(struct apple_dcp *dcp, ktime_t *presented)
 {
 	return -ENODEV;
 }

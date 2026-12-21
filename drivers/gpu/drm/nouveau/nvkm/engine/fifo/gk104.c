@@ -177,7 +177,10 @@ gk104_ectx_bind(struct nvkm_engn *engn, struct nvkm_cctx *cctx, struct nvkm_chan
 int
 gk104_ectx_ctor(struct nvkm_engn *engn, struct nvkm_vctx *vctx)
 {
-	struct gf100_vmm_map_v0 args = { .priv = 1 };
+	struct gf100_vmm_map_v0 args = {
+		/* NVDEC's firmware reads its context without privilege. */
+		.priv = engn->engine->subdev.type != NVKM_ENGINE_NVDEC,
+	};
 	int ret;
 
 	ret = nvkm_vmm_get(vctx->vmm, 12, vctx->inst->size, &vctx->vma);

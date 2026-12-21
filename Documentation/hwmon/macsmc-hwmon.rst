@@ -89,7 +89,22 @@ enabled, their hottest reading supplies the ``macsmc_soc_die`` thermal zone.
 A failed or implausible reading fails the zone read rather than reporting a
 partial result. Keys absent from the firmware are skipped.
 With ``apple,discover-temperatures`` the listed keys add no channels: the
-discovered channel of each listed key, labelled with the key, joins the zone.
+discovered channel of each listed key joins the zone.
+
+Discovered temperatures use their SMC key as ``tempX_label`` by default.
+The optional ``apple,temperature-labels`` property can give discovered
+channels physical labels where their locations are known. It does not
+change which channels are exposed or which keys are used for thermal policy.
+
+Each optional ``die-group-*`` child describes a region of the die by its
+``label`` and an explicit subset of the die keys in ``apple,sensor-keys``.
+The driver appends a read-only ``tempX_input`` for each complete group after
+the individual temperatures. Its ``tempX_label`` is the region name followed
+by " max". The value is the hottest member in millidegrees Celsius, sampled
+sequentially on each read. A missing or unsupported key at probe omits the
+group. A failed, powered-down or implausible sample fails the whole group
+read, including the first one. Reading a group leaves the thermal zone's
+sensor history and fan control unchanged.
 
 The optional ``apple,thermal-pressure-key`` on the same node describes a
 readable signed 32-bit firmware thermal pressure level. Neither feature needs

@@ -44,6 +44,7 @@
 #define MAGICMOUSE_MTP_PALM_CLASS_MIN		6
 #define MAGICMOUSE_MTP_HAND_CLASS_MAX		8
 #define MAGICMOUSE_MTP_HAND_CLASS_ALT		12
+#define MAGICMOUSE_MTP_HAND_CLASS_LIGHT		13
 
 /**
  * struct mtp_sensor_dimensions - payload of feature report 0xd9 (after ID byte)
@@ -125,19 +126,30 @@ struct tp_header {
 } __packed;
 static_assert(sizeof(struct tp_header) == 38);
 
-enum mtp_palm_mode {
-	MTP_PALM_NONE = 0,
-	MTP_PALM_CLASSES,
-	MTP_PALM_DEBOUNCE,
-	MTP_PALM_TOOL_AREA,
-};
+#define MAGICMOUSE_TP26_CLASS_PALM	7
 
 struct mtp_palm_config {
-	enum mtp_palm_mode mode;
-	bool touch_states;
-	u16 class_tool_major;
-	u16 large_tool_major;
+	u16 wide_hand;
+	u16 min_tool;
+	bool allow_light_landing;
 };
+
+/*
+ * A 12 mm tool is wide. Use 85% of that diameter for the ellipse
+ * and broad-touch checks. Without a known scale keep the raw reference
+ * values. Tool resolution says nothing about the touching patch.
+ */
+static inline struct mtp_palm_config magicmouse_mtp_limits(u16 tool_res)
+{
+	unsigned int width = tool_res ? 12U * tool_res : 1200;
+
+	return (struct mtp_palm_config) {
+		.allow_light_landing = tool_res != 0,
+		.wide_hand = min_t(unsigned int, width, S16_MAX),
+		.min_tool = min_t(unsigned int, DIV_ROUND_UP(width * 85, 100),
+				  S16_MAX + 1),
+	};
+}
 
 static inline int magicmouse_le16_to_int(__le16 x)
 {
@@ -159,16 +171,55 @@ static inline u8 magicmouse_mtp_contact_class(const struct tp_finger *f)
 	return le16_to_cpu(f->unknown2) & 0xff;
 }
 
-static inline bool magicmouse_mtp_hand_class(u8 contact_class)
+static inline bool magicmouse_mtp_hand_class(u8 code)
 {
-	return (contact_class >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
-		contact_class <= MAGICMOUSE_MTP_HAND_CLASS_MAX) ||
-	       contact_class == MAGICMOUSE_MTP_HAND_CLASS_ALT;
+	return (code >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
+		code <= MAGICMOUSE_MTP_HAND_CLASS_MAX) ||
+	       code == MAGICMOUSE_MTP_HAND_CLASS_ALT ||
+	       code == MAGICMOUSE_MTP_HAND_CLASS_LIGHT;
 }
 
-static inline bool magicmouse_mtp_palms_enabled(const struct mtp_palm_config *cfg)
+enum mtp_path_mode {
+	MTP_PATH_UNDECIDED,
+	MTP_PATH_POSITION,
+	MTP_PATH_ID,
+};
+
+/*
+ * Choose once per contact sequence. An old pad without states needs
+ * distance matching. A malformed frame during a keyed sequence must
+ * not exchange slots or release a latched palm.
+ */
+static inline bool
+magicmouse_mtp_select_paths(enum mtp_path_mode *mode, bool declared,
+			   const struct tp_finger *f, unsigned int count)
 {
-	return cfg && cfg->mode != MTP_PALM_NONE;
+	DECLARE_BITMAP(seen, U8_MAX + 1);
+	bool active = false, valid = true;
+	unsigned int i;
+
+	bitmap_zero(seen, U8_MAX + 1);
+	for (i = 0; i < count; i++) {
+		u8 state = magicmouse_mtp_state(&f[i]);
+		u8 id = magicmouse_mtp_contact_id(&f[i]);
+
+		if ((!state || state == MAGICMOUSE_MTP_STATE_OUT_OF_RANGE) &&
+		    (declared || magicmouse_le16_to_int(f[i].touch_major) <= 0))
+			continue;
+		active = true;
+		if (!state || state > MAGICMOUSE_MTP_STATE_OUT_OF_RANGE ||
+		    __test_and_set_bit(id, seen))
+			valid = false;
+	}
+
+	if (declared)
+		*mode = MTP_PATH_ID;
+	else if (!active)
+		*mode = MTP_PATH_UNDECIDED;
+	else if (*mode == MTP_PATH_UNDECIDED)
+		*mode = valid ? MTP_PATH_ID : MTP_PATH_POSITION;
+
+	return *mode != MTP_PATH_ID || valid;
 }
 
 static inline bool magicmouse_mtp_on_surface(bool touch_states,
@@ -275,117 +326,140 @@ static inline int magicmouse_mtp_scale_area(int raw)
 	return (int)((u32)min_t(int, raw, S16_MAX) << 1);
 }
 
-static inline bool
-magicmouse_mtp_excludes_click(const struct mtp_palm_config *cfg,
-			      const unsigned long *palm_ids,
-			      const struct tp_finger *f)
+enum mtp_palm_signal {
+	MTP_PALM_CLEAR,
+	MTP_PALM_CANDIDATE,
+	MTP_PALM_CONFIRMED,
+};
+
+static inline enum mtp_palm_signal
+magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
+			   int tool, int minor, int touch, bool landing)
 {
-	int tool;
-	u8 id, contact_class;
+	bool broad = touch >= 680;
 
-	if (!magicmouse_mtp_palms_enabled(cfg) || !palm_ids || !f)
-		return false;
+	if (!magicmouse_mtp_hand_class(class))
+		return MTP_PALM_CLEAR;
 
-	id = magicmouse_mtp_contact_id(f);
-	if (test_bit(id, palm_ids))
-		return true;
+	/*
+	 * A light hand can brush the glass for one report. Confirm it
+	 * immediately only at landing and only with a full tool ellipse
+	 * as large as a circle of diameter min_tool. Signed 16-bit axes
+	 * keep the product in range. With unknown tool units a wide
+	 * finger can exceed both limits. An isolated contact then needs
+	 * a broad touch or a second hand report.
+	 */
+	if (tool > cfg->wide_hand && minor <= tool && 2 * minor >= cfg->min_tool) {
+		if (landing && (cfg->allow_light_landing || broad) &&
+		    tool * minor >= cfg->min_tool * cfg->min_tool)
+			return MTP_PALM_CONFIRMED;
 
-	tool = magicmouse_le16_to_int(f->tool_major);
-	contact_class = magicmouse_mtp_contact_class(f);
-
-	switch (cfg->mode) {
-	case MTP_PALM_TOOL_AREA:
-		return (cfg->large_tool_major &&
-			tool > cfg->large_tool_major &&
-			magicmouse_mtp_on_surface(cfg->touch_states, f)) ||
-		       (magicmouse_mtp_hand_class(contact_class) &&
-			tool > cfg->class_tool_major);
-	case MTP_PALM_CLASSES:
-		return (cfg->large_tool_major &&
-			tool > cfg->large_tool_major) ||
-		       (contact_class >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
-			tool > cfg->class_tool_major);
-	case MTP_PALM_DEBOUNCE:
-	case MTP_PALM_NONE:
-	default:
-		return false;
+		/* Two wide reports can identify a hand even on approach. */
+		return MTP_PALM_CANDIDATE;
 	}
+
+	/* Missing or thin tool ellipse: require a broad touch as well. */
+	if (tool >= cfg->min_tool && broad)
+		return MTP_PALM_CANDIDATE;
+
+	return MTP_PALM_CLEAR;
+}
+
+/* Compare only with the previous frame. Two records with the same ID
+ * in one frame must never confirm each other. Missing paths expire when
+ * the caller commits the new bitmaps.
+ */
+static inline void
+magicmouse_mtp_record_path(const unsigned long *old_palms, const unsigned long *old_candidates,
+			   unsigned long *palms, unsigned long *candidates,
+			   u8 id, enum mtp_palm_signal signal)
+{
+	if (signal == MTP_PALM_CANDIDATE)
+		__set_bit(id, candidates);
+	if (test_bit(id, old_palms) || signal == MTP_PALM_CONFIRMED ||
+	    (signal == MTP_PALM_CANDIDATE && test_bit(id, old_candidates)))
+		__set_bit(id, palms);
+}
+
+/* Withhold force immediately: a press cannot be retracted next frame. */
+static inline bool
+magicmouse_mtp_excludes_click(const unsigned long *palms, const unsigned long *candidates,
+			      u8 id)
+{
+	return test_bit(id, palms) || test_bit(id, candidates);
 }
 
 static inline void
-magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
+magicmouse_mtp_update_palms(struct mtp_palm_config cfg,
 			    unsigned long *palm_ids,
 			    unsigned long *palm_classed,
+			    unsigned long *landed,
 			    const u8 *records, int count)
 {
 	DECLARE_BITMAP(palms, U8_MAX + 1);
 	DECLARE_BITMAP(classed, U8_MAX + 1);
+	DECLARE_BITMAP(seen, U8_MAX + 1);
 	const struct tp_finger *f;
-	bool palm_class;
-	int i, tool;
-	u8 id, state, contact_class;
+	enum mtp_palm_signal signal;
+	int i;
+	u8 id, state;
+	bool surface;
 
-	if (!magicmouse_mtp_palms_enabled(cfg) || !palm_ids || !palm_classed ||
+	if (!palm_ids || !palm_classed || !landed ||
 	    count < 0 || (!records && count > 0))
 		return;
 
+	/*
+	 * A rolling palm can split off a light contact for just one
+	 * surface report. Require independent evidence on the pad:
+	 * a previously confirmed palm must still be down in this frame.
+	 * Check before classifying so record order cannot affect the
+	 * result. A new path still needs its own hand class and ellipse.
+	 */
+	if (!cfg.allow_light_landing && count > 1 && !bitmap_empty(palm_ids, U8_MAX + 1)) {
+		for (i = 0; i < count; i++) {
+			f = (const struct tp_finger *)(records + i * sizeof(*f));
+			id = magicmouse_mtp_contact_id(f);
+			if (test_bit(id, palm_ids) && test_bit(id, landed) &&
+			    magicmouse_mtp_on_surface(true, f)) {
+				cfg.allow_light_landing = true;
+				break;
+			}
+		}
+	}
+
 	bitmap_zero(palms, U8_MAX + 1);
 	bitmap_zero(classed, U8_MAX + 1);
+	bitmap_zero(seen, U8_MAX + 1);
 
 	for (i = 0; i < count; i++) {
 		f = (const struct tp_finger *)(records + i * sizeof(*f));
 		id = magicmouse_mtp_contact_id(f);
 		state = magicmouse_mtp_state(f);
-		contact_class = magicmouse_mtp_contact_class(f);
-		tool = magicmouse_le16_to_int(f->tool_major);
 
 		/*
 		 * Out of range ends the contact and state 0 is an idle slot
 		 * between contacts; clear the path ID's palm state so the next
 		 * contact reusing this path ID never inherits a stale mark.
 		 */
-		if (cfg->touch_states &&
-		    (state == MAGICMOUSE_MTP_STATE_OUT_OF_RANGE ||
-		     state == MAGICMOUSE_MTP_STATE_NONE))
+		if (state == MAGICMOUSE_MTP_STATE_OUT_OF_RANGE ||
+		    state == MAGICMOUSE_MTP_STATE_NONE)
 			continue;
 
-		switch (cfg->mode) {
-		case MTP_PALM_TOOL_AREA:
-			palm_class = magicmouse_mtp_hand_class(contact_class) &&
-				     tool > cfg->class_tool_major;
-			if (palm_class)
-				__set_bit(id, classed);
-			if ((palm_class && test_bit(id, palm_classed)) ||
-			    (cfg->large_tool_major &&
-			     tool > cfg->large_tool_major &&
-			     magicmouse_mtp_on_surface(cfg->touch_states, f)) ||
-			    test_bit(id, palm_ids))
-				__set_bit(id, palms);
-			break;
-		case MTP_PALM_CLASSES:
-			palm_class = contact_class >= MAGICMOUSE_MTP_PALM_CLASS_MIN;
-			if ((cfg->large_tool_major &&
-			     tool > cfg->large_tool_major) ||
-			    (palm_class && tool > cfg->class_tool_major) ||
-			    test_bit(id, palm_ids))
-				__set_bit(id, palms);
-			break;
-		case MTP_PALM_DEBOUNCE:
-			palm_class = contact_class >= MAGICMOUSE_MTP_PALM_CLASS_MIN;
-			if (palm_class)
-				__set_bit(id, classed);
-			if ((palm_class && test_bit(id, palm_classed)) ||
-			    test_bit(id, palm_ids))
-				__set_bit(id, palms);
-			break;
-		case MTP_PALM_NONE:
-		default:
-			break;
-		}
+		surface = magicmouse_mtp_on_surface(true, f);
+		if (surface || test_bit(id, landed))
+			__set_bit(id, seen);
+		signal = magicmouse_mtp_palm_signal(&cfg, magicmouse_mtp_contact_class(f),
+						    magicmouse_le16_to_int(f->tool_major),
+						    magicmouse_le16_to_int(f->tool_minor),
+						    magicmouse_le16_to_int(f->touch_major),
+						    surface && !test_bit(id, landed));
+		magicmouse_mtp_record_path(palm_ids, palm_classed, palms, classed, id, signal);
 	}
 
 	bitmap_copy(palm_ids, palms, U8_MAX + 1);
 	bitmap_copy(palm_classed, classed, U8_MAX + 1);
+	bitmap_copy(landed, seen, U8_MAX + 1);
 }
 
 #endif /* __HID_MAGICMOUSE_MTP_H__ */

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The power states of the SD card reader's DART (t6050-sdreader.dtsi):
+ * APCIE_SYS_GP and its parents in the ADT power tree, enabled the way the K
+ * boards enable them (t6050-k114-k116-usb.dtsi). The boot loader keeps them
+ * on, so Linux holds a vote and never switches them. A board that includes
+ * t6050-sdreader.dtsi includes this after t6050-peripherals.dtsi, where the
+ * states are described.
+ */
+
+&ps_fab6_soc {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_apcie_gp {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,firmware-owned;
+	status = "okay";
+};

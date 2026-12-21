@@ -26,6 +26,11 @@ struct dcp_m4_callback_ops {
 	 * Absent: the optional service is declined (status 1).
 	 */
 	int (*bandwidth)(void *cookie, void *output);
+	/*
+	 * D594 enable_backlight_message_ap_gated: firmware notification that
+	 * the internal panel backlight gate has been enabled or disabled.
+	 */
+	int (*backlight_enable)(void *cookie, bool enabled);
 };
 
 struct dcp_m4_callback_shape {
@@ -112,9 +117,11 @@ static inline int dcp_m4_nested_call(const struct dcp_m4_callback_ops *ops, void
  * input/output spans. It must poison the session on any error here, and send an
  * ACK only after successful dispatch and device-visible output publication.
  */
-static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops, void *cookie,
-					 u32 tag, bool remote, const void *input, u32 input_size,
-					 void *output, u32 output_size)
+static inline int dcp_m4_callback_dispatch_panel(const struct dcp_m4_callback_ops *ops,
+						 void *cookie, u32 tag, bool remote,
+						 const void *input, u32 input_size,
+						 void *output, u32 output_size,
+						 const struct dcp_m4_panel *panel)
 {
 	const u8 *in = input;
 	u8 *out = output;
@@ -139,20 +146,29 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
 		put_unaligned_le32(1, out + 56); /* Decline optional bandwidth service. */
 		return 0;
 	case 6:
+		if (!in || !out)
+			return -EINVAL;
 		if (!(in[80] & 1))
 			memcpy(out, in, 80);
 		return 0;
 	case 575:
+		if (!in || !out)
+			return -EINVAL;
 		if (!(in[84] & 1))
 			memcpy(out, in + 8, 76);
 		return 0;
 	case 300: case 406: case 576: case 588:
 		return 0;
 	/*
-	 * will_power_off_signal, set_power_trace_enable, swap_complete_intent,
-	 * enable_backlight_message_ap_gated: notifications.
+	 * will_power_off_signal, set_power_trace_enable, swap_complete_intent:
+	 * notifications.
 	 */
-	case 2: case 8: case 592: case 594:
+	case 2: case 8: case 592:
+		return 0;
+	case 594: /* enable_backlight_message_ap_gated */
+		if (ops->backlight_enable)
+			return dcp_m4_callback_result(ops->backlight_enable(cookie,
+								    get_unaligned_le32(in) != 0));
 		return 0;
 	/*
 	 * set_idle_caching_state_ap, idle_fence_create, idle_fence_complete,
@@ -174,17 +190,21 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
 	case 122: case 123: case 582:
 		return 0; /* False, not an unimplemented service returning success. */
 	case 101:
-		if (!dcp_m4_panel)
+		if (!panel)
 			return -ENODEV;
-		put_unaligned_le32(dcp_m4_panel->boot_stride, out);
+		put_unaligned_le32(panel->boot_stride, out);
 		return 0;
 	case 125:
+		if (!in || !out)
+			return -EINVAL;
 		value = get_unaligned_le32(in + 64);
 		if (value > 8)
 			return -EINVAL;
 		memcpy(out, in + 68, value * 4);
 		return 0;
 	case 408:
+		if (!in || !out)
+			return -EINVAL;
 		value = get_unaligned_le32(in + 4);
 		if (memcmp(in, "VORP", 4) || value > 1)
 			return -EINVAL;
@@ -223,6 +243,8 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
 		put_unaligned_le32(1, out);
 		return 0;
 	case 114:
+		if (!in || !out)
+			return -EINVAL;
 		if (!memchr(in, 0, 64) || in[4160] > 1 || (!in[4160] && in[64] != 'd'))
 			return -EINVAL;
 		if (!ops->event)
@@ -241,6 +263,14 @@ static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops
 		return ops->property ?
 			dcp_m4_callback_result(ops->property(cookie, method, input, output)) : -EOPNOTSUPP;
 	}
+}
+
+static inline int dcp_m4_callback_dispatch(const struct dcp_m4_callback_ops *ops, void *cookie,
+					   u32 tag, bool remote, const void *input, u32 input_size,
+					   void *output, u32 output_size)
+{
+	return dcp_m4_callback_dispatch_panel(ops, cookie, tag, remote, input, input_size,
+					      output, output_size, dcp_m4_panel);
 }
 
 #endif

@@ -446,6 +446,7 @@ static int tb_retimer_add(struct tb_port *port, u8 index, u32 auth_status,
 		put_device(&rt->dev);
 		return ret;
 	}
+	device_enable_async_suspend(&rt->dev);
 
 	ret = tb_retimer_nvm_add(rt);
 	if (ret) {

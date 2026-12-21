@@ -124,6 +124,7 @@ int t8152_hdmi_source(struct device_node *np);
 int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np);
 int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np);
 void t8152_hdmi_port_poll(struct t8152_display *disp);
+void t8152_hdmi_port_reset(struct t8152_display *disp);
 
 /* t8152_aux.c */
 void t8152_aux_probe(struct t8152_display *disp, struct t8152_aux *aux,

@@ -716,7 +716,7 @@ impl MetricsLease {
         // window's start (InitData::bind_m5_metrics), so place the entry where its offset puts
         // it there.
         let fixed = super::J813_FORMS.load(Ordering::Relaxed).then(|| {
-            let at = compact::WINDOW.start + offset as u64;
+            let at = compact::window().start + offset as u64;
             compact::PairObject::Metrics.map_at(&self.backing, vm, offset..offset + pitch, at,
                 mmu::PROT_GPU_SHARED_RW).ok()
         }).flatten();
@@ -1015,7 +1015,12 @@ impl Manager {
             .try_into().map_err(|_| EOVERFLOW)
     }
     pub(crate) fn firmware_target(&self) -> usize {
-        self.blocks().saturating_add(fw::GROW_BLOCKS).min(self.tvb.geometry.max_blocks())
+        let step = if self.variant_normal_blocks >= fw::NORMAL_MAX_BLOCKS_FOUR_CLUSTERS {
+            fw::GROW_BLOCKS_FOUR_CLUSTERS
+        } else {
+            fw::GROW_BLOCKS
+        };
+        self.blocks().saturating_add(step).min(self.tvb.geometry.max_blocks())
     }
     /// The most blocks this buffer's geometry can hold.
     pub(crate) fn max_blocks(&self) -> usize {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Render pairs one logical render queue may hold: two on G17C and G17D (4+ clusters),
-//! one elsewhere.
+//! Render pairs one logical render queue may hold: two on G17C, G17D, and 4-cluster T6041
+//! `26B123` 32-core (4+ clusters), one elsewhere.
 //!
 //! A second pair lets one queue's depth run on two physical render rings. It comes only from
 //! surplus: the QID budget ([`super::kick::render_reserve`]) reserves one pair for every live
@@ -69,6 +69,11 @@ pub(crate) const fn render_depth_for(scratch_slots: usize, pairs_per_owner: u8) 
 pub(crate) fn select_board(board: &crate::g17::fw::m5::initdata::Board) {
     PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);
     COMPUTE_CHANNELS.store(board.compute_channels(), Relaxed);
+}
+
+/// Render pair count for a non-M5 GPU with `clusters` GPU clusters, set once at probe.
+pub(crate) fn select_clusters(clusters: u32) {
+    PAIRS.store(pairs_for_clusters(clusters), Relaxed);
 }
 
 /// Render pairs a logical render queue created now may hold.
@@ -169,12 +174,19 @@ const RENDER_SIBLING_EXECUTION_TICKS: u64 = RENDER_SIBLING_EXECUTION_NS
     / 1_000_000_000;
 
 /// Folds the execution timestamps `[start, end]` of a retired render into its pair's run of
-/// consecutive heavy renders.
+/// heavy renders with gentle hysteresis: heavy renders (`>= RENDER_SIBLING_EXECUTION_TICKS`)
+/// increment up to `SIBLING_SUSTAINED_KICKS * 2` (4), short renders decrement by one so an
+/// isolated clear or blit pass between heavy renders does not collapse sibling fan-out, and a
+/// missing or backwards timestamp (`start == 0 || end < start`) measures nothing and resets to
+/// zero.
 pub(crate) fn render_heavy_run(run: u8, start: u64, end: u64) -> u8 {
-    if start == 0 || end.saturating_sub(start) < RENDER_SIBLING_EXECUTION_TICKS {
-        return 0;
+    if start == 0 || end < start {
+        0
+    } else if end.saturating_sub(start) >= RENDER_SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)
+    } else {
+        run.saturating_sub(1)
     }
-    run.saturating_add(1)
 }
 
 /// Renders a busy pair of a two-pair owner takes before its next render goes to
@@ -249,10 +261,35 @@ mod tests {
         run = render_heavy_run(run, 2000, 2000 + RENDER_SIBLING_EXECUTION_TICKS);
         assert_eq!(run, 2);
         assert!(sustained(run));
-        // Returning to a short render resets the run immediately.
+        // Returning to a short render drops below the sustained threshold from run == 2.
         run = render_heavy_run(run, 3000, 3000 + RENDER_SIBLING_EXECUTION_TICKS - 1);
-        assert_eq!(run, 0);
+        assert_eq!(run, 1);
         assert!(!sustained(run));
+    }
+
+    #[test]
+    fn render_heavy_run_hysteresis_survives_isolated_short_renders() {
+        let heavy = RENDER_SIBLING_EXECUTION_TICKS;
+        let short = RENDER_SIBLING_EXECUTION_TICKS - 1;
+        let mut run = 0u8;
+        for _ in 0..6 {
+            run = render_heavy_run(run, 1000, 1000 + heavy);
+        }
+        assert_eq!(run, SIBLING_SUSTAINED_KICKS * 2);
+        // One or two isolated short (< 20 us) clears/blits keep sustained fan-out active.
+        run = render_heavy_run(run, 2000, 2000 + short);
+        assert_eq!(run, 3);
+        assert!(sustained(run));
+        run = render_heavy_run(run, 3000, 3000 + short);
+        assert_eq!(run, 2);
+        assert!(sustained(run));
+        // A third consecutive short render closes the gate.
+        run = render_heavy_run(run, 4000, 4000 + short);
+        assert_eq!(run, 1);
+        assert!(!sustained(run));
+        // Missing or backwards timestamps still reset immediately to zero.
+        assert_eq!(render_heavy_run(4, 0, heavy * 2), 0);
+        assert_eq!(render_heavy_run(4, 9_000, 1_000), 0);
     }
 
     #[test]

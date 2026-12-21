@@ -51,6 +51,16 @@ config ARM64_USER4K_EXPERIMENTAL
 	  private prctl numbers are not upstream assignments or a stable ABI
 	  promise. Programs that do not use the prctl keep the native granule.
 
+config MM_SUBPAGE_PMD
+	bool "Experimental anonymous 2 MiB blocks for 4K processes"
+	depends on ARM64_USER4K_EXPERIMENTAL && ARM64_16K_PAGES
+	depends on TRANSPARENT_HUGEPAGE && ARM64_CONTPTE
+	help
+	  Use the 2048kB anonymous THP policy for write faults in empty,
+	  aligned 4K PMDs. Retain a 4K table for allocation-free demotion.
+	  This does not enable file mappings or background collapse.
+	  Leave disabled unless testing mixed-granule block mappings.
+
 config ARM64_CPUINFO_KUNIT_TEST
 	bool "KUnit tests for the /proc/cpuinfo model name" if !KUNIT_ALL_TESTS
 	depends on KUNIT=y && DMI

@@ -1714,8 +1714,10 @@ static int aj_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420))
+	if (!apple_jpeg_can_decode(jpeg->variant, AJ_SUBSAMPLING_420, AJ_SUBSAMPLING_420)) {
+		device_enable_async_suspend(&pdev->dev);
 		return 0;
+	}
 	vdev = &jpeg->dec_vdev;
 	strscpy(vdev->name, AJ_NAME "-dec", sizeof(vdev->name));
 	vdev->fops = &aj_fops;
@@ -1729,6 +1731,8 @@ static int aj_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		aj_unbind(jpeg);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 

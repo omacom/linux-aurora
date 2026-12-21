@@ -81,16 +81,29 @@ const RENDER_CACHE_CONFIG: u64 = 0x8860;
 const FS_ISP_CTRL_DEFAULT: u64 = 0x10_0000;
 /// Default ZLS per-lane sample mask written to FS `0x15349` and mirrored at FS work `+0x940`.
 const FS_ZLS_SAMPLE_MASK_DEFAULT: u64 = 0x0404_0404;
-/// UMA page-table cache (PTC) policy words for G16G render (`0xa5a1`/`0xa5a9`) and G15S TA/FS.
-const G16G_RENDER_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x60);
+/// UMA page-table cache (PTC) policy words for G16G and G15S TA (`0xa5a1`); the FS word is its
+/// layout's.
+const G16G_TA_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x60);
 const G15S_TA_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x7f);
-const G15S_FS_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x9f);
 
 /// Write the macOS 27.2 J773g SCS enable pair (`0x017e1 = 1` before `at`, `0x017d9 = 1` at the
 /// end) in the register list of a render stage with scratch: `0x017e1 = 1` first in the TA list
 /// (before `0x1748`) and after `0x1739` in the FS list, with `0x017d9 = 1` last in both, matching
 /// `encode::compute` (`RAY_QUERY_FIRST`/`RAY_QUERY_LAST`) and the M5 render register lists.
 pub(crate) const RENDER_SCS_ENABLE: bool = true;
+
+const _: () = {
+    assert!(ta::SEL_G15S[3] == 0x1c041);
+    assert!(ta::SEL_G15S[4] == 0x1c9d0);
+    assert!(ta::SEL_G15S[21] == 0x1c948);
+    assert!(ta::SEL_G15S[22] == 0x1c888);
+    assert!(ta::SEL_G15S[23] == 0x1c890);
+    assert!(ta::SEL_G15S[24] == 0x1c918);
+    assert!(ta::SEL_G15S[29] == 0x16c41);
+    assert!(ta::SEL_G15S[30] == 0x1ca40);
+    assert!(ta::SEL_G15S[31] == 0x1c9a8);
+    assert!(ta::SEL_G15S[32] == 0x1c920);
+};
 
 /// The ray-query words of one render stage (the M4 Pro's 25G83 render programs).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -274,7 +287,7 @@ pub(crate) fn encode_ta_rt(
     ctx: u32,
     target: u32,
     geo: &Geometry,
-    _cl: Option<&ClusterLayout>,
+    cl: Option<&ClusterLayout>,
     rt: &StageRt,
     w: &mut [u8; ta::WORK_SIZE],
     q: &mut [u8; ta::SEQ_SIZE],
@@ -352,7 +365,7 @@ pub(crate) fn encode_ta_rt(
                 compact(scene_list_va(r, p)),
                 compact(scene_list_va(r, p)),
                 scratch_word,
-                G16G_RENDER_UMA_PTC,
+                G16G_TA_UMA_PTC,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),
@@ -363,7 +376,7 @@ pub(crate) fn encode_ta_rt(
             stage_regs(&mut w[ta::REGS..], &ta::SEL, &val, rt.scs, 0)
         }
         ta::RegProfile::G15S => {
-            let val: [u64; 74] = [
+            let mut val: [u64; 74] = [
                 0x200,
                 compact(p.tilemap_gva),
                 compact(p.tilemap_gva),
@@ -439,6 +452,19 @@ pub(crate) fn encode_ta_rt(
                 compact(scene_list_va(r, p)),
                 scratch_word,
             ];
+            if let Some(cl) = cl {
+                // The ten clustered TA register values in `ta::SEL_G15S`, compact form.
+                val[3] = compact(cl.ct);
+                val[4] = compact(cl.ct);
+                val[21] = compact(cl.m2);
+                val[22] = compact(cl.m3);
+                val[23] = cl.segment_control;
+                val[24] = cl.segment_index;
+                val[29] = compact(cl.m4);
+                val[30] = compact(cl.m4);
+                val[31] = cl.pb_pages;
+                val[32] = compact(cl.m1);
+            }
             stage_regs(&mut w[ta::REGS..], &ta::SEL_G15S, &val, rt.scs, 0)
         }
     };
@@ -660,7 +686,7 @@ pub(crate) fn encode_fs_rt(
                 rt.size,
                 rt.tail,
                 rt.stack,
-                G16G_RENDER_UMA_PTC,
+                layout.uma_ptc,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),
@@ -750,7 +776,7 @@ pub(crate) fn encode_fs_rt(
                 rt.stack,
                 u64::from(r.parameter_id),
                 compact(scene_list_va(r, p)),
-                G15S_FS_UMA_PTC,
+                layout.uma_ptc,
                 DEFAULT_DUPM_CONTROL,
                 u64::from(r.uuid),
                 u64::from(r.uuid),

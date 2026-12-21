@@ -60,6 +60,11 @@ MUTATIONS = {
         'let fence = self.terminal.as_ref().unwrap_or(&self.output.output().fence);',
         'let fence = &self.output.output().fence;',
     ),
+    'programs-drop-stage-scs': (
+        'render_resources.rs',
+        'let stage_scs = if has_scs {',
+        'let stage_scs = if false {',
+    ),
     'programs-always-heap': (
         'render_resources.rs',
         'let mut many = if count > RENDER_INLINE_CAP {',
@@ -124,6 +129,7 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
             'fn take_idle(',
             'fn acquire(',
             'fn acquire_for(',
+            'fn acquire_for_burst(',
             'fn unavailable_released(',
             'fn reclaimable_siblings_in(',
             'fn reclaimable_siblings(',
@@ -143,6 +149,7 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
             'fn wide(',
             'fn mark_wide(',
             'fn pick_for(',
+            'fn pick_for_burst(',
             'fn usable(',
             'fn join_for(',
             'fn record(',
@@ -222,6 +229,7 @@ pub(crate) struct Request<'a> {
     pub footprint: &'a (),
     pub sequence: u64,
     pub prefix: Option<u64>,
+    pub spread: bool,
 }
 struct InFlight {
     owner: u64, sequence: u64, slot: Option<u8>, ticket: u64,
@@ -478,17 +486,17 @@ mod res_test {
         #[derive(Clone, Copy, Default)]
         pub struct drm_asahi_render_program_v2 {
             pub legacy: drm_asahi_render_program,
-            pub scs_layout: u64,
-            pub intersection_pool: u64,
-            pub intersection_pool_bytes: u32,
-            pub intersection_first: u32,
-            pub intersection_count: u32,
-            pub intersection_default_program: u32,
-            pub intersection_default_control: u32,
-            pub auxiliary_allocation: u32,
             pub threads: u32,
             pub usage_flags: u32,
-            pub reserved: u64,
+            pub scs_layout: u64,
+            pub auxiliary_allocation: u32,
+            pub reserved: u32,
+            pub intersection_pool: u64,
+            pub intersection_pool_bytes: u64,
+            pub intersection_first: u32,
+            pub intersection_count: u32,
+            pub intersection_default_program: u64,
+            pub intersection_default_control: u64,
         }
     }
 
@@ -515,7 +523,7 @@ mod res_test {
     pub struct IntersectionTables(bool);
     impl IntersectionTables {
         pub const NONE: Self = Self(false);
-        pub fn new(pool: u64, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<Self> {
+        pub fn new(pool: u64, _: u64, _: u32, _: u32, _: u64, _: u64) -> Result<Self> {
             Ok(Self(pool != 0))
         }
         pub fn enabled(&self) -> bool { self.0 }
@@ -564,7 +572,27 @@ mod res_test {
         out
     }
 
+    // Encode the UAPI offsets independently of the fixture struct. The scratch
+    // and intersection mocks only test routing.
+    fn check_stage_scs() {
+        let mut bytes = [0u8; 104];
+        assert_eq!(size_of::<uapi::drm_asahi_render_program_v2>(), bytes.len());
+        bytes[0..4].copy_from_slice(&1u32.to_ne_bytes()); // fragment
+        bytes[44..48].copy_from_slice(&uapi::DRM_ASAHI_RENDER_PROGRAM_SCS.to_ne_bytes());
+        bytes[48..56].copy_from_slice(&1u64.to_ne_bytes()); // enabled scratch
+        bytes[56..60].copy_from_slice(&2u32.to_ne_bytes()); // auxiliary allocation
+        bytes[64..72].copy_from_slice(&1u64.to_ne_bytes()); // nonempty pool
+
+        let programs = Programs::parse_v2(&bytes).unwrap();
+        let stages = &programs.stage_scs.as_ref().expect("lost stage scratch").0;
+        assert!(!stages[0].scratch.enabled());
+        assert!(stages[1].scratch.enabled());
+        assert!(stages[1].intersection.enabled());
+        assert_eq!(stages[1].auxiliary_allocation, 2);
+    }
+
     pub fn run() {
+        check_stage_scs();
         let mut vtx = uapi::drm_asahi_render_program_v2::default();
         vtx.legacy.stage = 0;
         vtx.legacy.primary_bytes = 64;

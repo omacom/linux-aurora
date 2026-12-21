@@ -3570,10 +3570,15 @@ bool btrfs_data_csum_ok(struct btrfs_bio *bbio, struct btrfs_device *dev,
 	const u32 nr_steps = blocksize / step;
 	u64 file_offset = bbio->file_offset + bio_offset;
 	u64 end = file_offset + blocksize - 1;
+	u8 *csum_base;
 	u8 *csum_expected;
 	u8 csum[BTRFS_CSUM_SIZE];
 
-	if (!bbio->csum)
+	csum_base = bbio->csum_owner ?
+		(bbio->csum_owner->csum ?
+		 bbio->csum_owner->csum + bbio->csum_offset : NULL) :
+		bbio->csum;
+	if (!csum_base)
 		return true;
 
 	if (btrfs_is_data_reloc_root(inode->root) &&
@@ -3585,7 +3590,7 @@ bool btrfs_data_csum_ok(struct btrfs_bio *bbio, struct btrfs_device *dev,
 		return true;
 	}
 
-	csum_expected = bbio->csum + (bio_offset >> fs_info->sectorsize_bits) *
+	csum_expected = csum_base + (bio_offset >> fs_info->sectorsize_bits) *
 				fs_info->csum_size;
 	btrfs_calculate_block_csum_pages(fs_info, paddrs, csum);
 	if (unlikely(memcmp(csum, csum_expected, fs_info->csum_size) != 0))

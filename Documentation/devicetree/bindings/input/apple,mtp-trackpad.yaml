@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/apple,mtp-trackpad.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple MTP trackpad contact metadata
+
+maintainers:
+  - Ryan Murray <ryan@aurorasilicon.org>
+
+description: |
+  Contact record capabilities shared by the SPI and DockChannel transports.
+  The trackpad reports the sensor geometry separately. The units of its
+  tool ellipse need not match the position or the touching patch. Leave
+  unknown quantities unspecified. Older kernels selected palm policies
+  from the deprecated properties below. These properties are ignored by
+  the shared classifier.
+
+select: false
+
+properties:
+  apple,touch-states:
+    type: boolean
+    description:
+      The first contact word contains a stable path ID in its low byte
+      and a state in its high byte. States 3 and 4 indicate surface
+      contact. A path can retain its class while hovering.
+
+  apple,tool-resolution:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 32767
+    description:
+      Raw tool ellipse major and minor axis units per millimetre, before
+      scaling for input events. Independent of the touch ellipse and of
+      whether the controller supplies a reliable hand class.
+
+  apple,palm-debounce:
+    deprecated: true
+    type: boolean
+    description: Require two consecutive hand classes.
+
+  apple,palm-tool-area:
+    deprecated: true
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: Legacy raw tool major axis limits.
+    items:
+      - description: Hand class threshold for two consecutive reports.
+        maximum: 32767
+      - description: Surface contact threshold independent of class.
+        maximum: 32767
+
+  apple,palm-classes:
+    deprecated: true
+    type: boolean
+    description: Use the controller class and a board-specific width floor.
+
+  apple,palm-class-tool-major:
+    deprecated: true
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 32767
+    description: Legacy raw tool major axis limit for a hand class.
+
+  apple,palm-tool-major:
+    deprecated: true
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 32767
+    description: Legacy raw tool major axis limit independent of class.
+
+dependentRequired:
+  apple,palm-classes: [ "apple,palm-class-tool-major" ]
+  apple,palm-class-tool-major: [ "apple,palm-classes" ]
+  apple,palm-tool-major: [ "apple,palm-classes" ]
+
+allOf:
+  - if:
+      required:
+        - apple,palm-tool-area
+    then:
+      properties:
+        apple,palm-debounce: false
+  # One palm rule per pad.
+  - if:
+      required:
+        - apple,palm-classes
+    then:
+      properties:
+        apple,palm-debounce: false
+        apple,palm-tool-area: false
+
+additionalProperties: true

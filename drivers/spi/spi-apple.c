@@ -814,6 +814,7 @@ static int apple_spi_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret, "devm_spi_register_controller failed\n");
 
+	device_enable_async_suspend(&pdev->dev);
 	return 0;
 }
 

@@ -22,6 +22,7 @@ pub(crate) mod initdata;
 pub(crate) mod params;
 pub(crate) mod queue;
 pub(crate) mod runtime;
+pub(crate) mod stats;
 pub(crate) mod uapi;
 #[allow(dead_code)]
 pub(crate) mod debug;

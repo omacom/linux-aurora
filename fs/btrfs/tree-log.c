@@ -5415,12 +5415,14 @@ process:
 		set_bit(BTRFS_ORDERED_LOGGED, &ordered->flags);
 
 		if (!test_bit(BTRFS_ORDERED_COMPLETE, &ordered->flags)) {
-			spin_lock(&inode->ordered_tree_lock);
+			unsigned long irq_flags;
+
+			spin_lock_irqsave(&inode->ordered_tree_lock, irq_flags);
 			if (!test_bit(BTRFS_ORDERED_COMPLETE, &ordered->flags)) {
 				set_bit(BTRFS_ORDERED_PENDING, &ordered->flags);
 				atomic_inc(&trans->transaction->pending_ordered);
 			}
-			spin_unlock(&inode->ordered_tree_lock);
+			spin_unlock_irqrestore(&inode->ordered_tree_lock, irq_flags);
 		}
 		btrfs_put_ordered_extent(ordered);
 	}

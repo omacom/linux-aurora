@@ -151,6 +151,11 @@ pub(crate) fn slot_owner<T: Clone>(owners: &[Option<T>], slot: u32) -> Option<T>
     owners.get(slot as usize).and_then(|owner| owner.as_ref().cloned())
 }
 
+/// Returns how many event slots currently have an active workqueue owner.
+pub(crate) fn count_live_owners<T>(owners: &[Option<T>]) -> usize {
+    owners.iter().filter(|owner| owner.is_some()).count()
+}
+
 /// Inner data for the event manager, to be protected by the SlotAllocator lock.
 pub(crate) struct EventManagerInner {
     stamps: GpuArray<Stamp>,
@@ -299,11 +304,29 @@ impl EventManager {
             }
         }
     }
+
+    /// Returns the number of event slots currently owned by active workqueues.
+    pub(crate) fn live_slots(&self) -> usize {
+        self.alloc.with_inner(|inner| count_live_owners(&inner.owners))
+    }
+
+    /// Resets all event stamps and owners before a cold firmware restart.
+    pub(crate) fn reset_for_cold_restart(&self) {
+        self.alloc.with_inner(|inner| {
+            for slot in 0..NUM_EVENTS {
+                inner.stamps[slot as usize]
+                    .0
+                    .store(slot << 24, Ordering::Relaxed);
+                inner.fw_stamps[slot as usize].0.store(0, Ordering::Relaxed);
+                inner.owners[slot as usize] = None;
+            }
+        });
+    }
 }
 
 #[kunit_tests(asahi_event_slot_owner)]
 mod tests {
-    use super::slot_owner;
+    use super::{count_live_owners, slot_owner};
 
     #[test]
     fn firmware_slot_outside_the_table_has_no_owner() {
@@ -312,5 +335,11 @@ mod tests {
         assert_eq!(slot_owner(&owners, 1), None);
         assert_eq!(slot_owner(&owners, 2), None);
         assert_eq!(slot_owner(&owners, u32::MAX), None);
+    }
+
+    #[test]
+    fn count_live_owners_tracks_occupied_slots() {
+        assert_eq!(count_live_owners::<u32>(&[None, None]), 0);
+        assert_eq!(count_live_owners(&[Some(1u32), None, Some(2u32)]), 2);
     }
 }

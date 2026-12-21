@@ -43,13 +43,17 @@ STUBS = r'''
 #include <stdio.h>
 #include <string.h>
 typedef uint16_t u16;
+typedef uint32_t u32;
+#define PCI_VENDOR_ID 0
+#define PM_SUSPEND_ON 0
+#define PM_SUSPEND_TO_IDLE 1
 #define PCI_COMMAND 4
 #define PCI_COMMAND_MASTER 4
 #define CEN_ARENA_SIZE (1024 * 1024)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct device { int dummy; };
-struct pci_dev { struct device dev; void *data; bool state_saved; };
+struct pci_dev { struct device dev; void *data; bool state_saved; u16 vendor, device; };
 struct hci_dev { int dummy; };
 struct cen_bt {
     struct pci_dev *pdev;
@@ -72,6 +76,8 @@ static unsigned int bar_exec, bar_ipc;
 static void *handed_arena;
 static uintptr_t handed_dma;
 static bool sleep_reboot;
+static int id_error;
+static int pm_suspend_target_state __attribute__((unused));
 static void mutex_lock(int *p) { (void)p; }
 static void mutex_unlock(int *p) { (void)p; }
 static void cancel_work_sync(int *p) { *p = 0; }
@@ -160,8 +166,15 @@ static void apple_centauri_sleep_unregister(struct pci_dev *p) {
         handoffs++;
     }
 }
+static int pci_read_config_dword(struct pci_dev *p, int reg, u32 *out) {
+    assert(p == active->pdev && reg == PCI_VENDOR_ID);
+    *out = ((u32)p->device << 16) | p->vendor;
+    return id_error;
+}
+static void apple_centauri_sleep_rewake(struct pci_dev *p) { (void)p; requests++; }
 static int pci_save_state(struct pci_dev *p) { saves++; if (!save_error) p->state_saved = true; return save_error; }
 #define dev_warn(...) ((void)0)
+#define dev_err(...) ((void)0)
 '''
 
 TESTS = r'''
@@ -186,6 +199,8 @@ static void reset(void) {
     bar_exec = bar_ipc = 2;
     handed_arena = NULL; handed_dma = 0;
     sleep_reboot = true;
+    id_error = 0;
+    pm_suspend_target_state = PM_SUSPEND_ON;
 }
 static void stopped(void) {
     assert(cen_quiesce(&bt) == 0);
@@ -285,6 +300,49 @@ int main(void) {
     assert(!bt.transport_sleep_sent && bt.asleep && bt.arena && !bt.hdev);
     assert(transport_sleeps == 1 && transport_wakes == 0 && fallbacks == 1);
     assert(saves == 1 && requests == 0 && dev.state_saved && !(command & PCI_COMMAND_MASTER));
+    /* s2idle: Beta takes the host sleep and keeps HCI; resume wakes it. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    assert(cen_suspend(&dev.dev) == 0);
+    assert(bt.transport_sleep_sent && bt.transport_paused && !bt.asleep && bt.hdev == &hdev);
+    assert(transport_sleeps == 1 && fallbacks == 0 && saves == 1 && requests == 0);
+    assert(cen_resume(&dev.dev) == 0);
+    assert(!bt.transport_sleep_sent && !bt.transport_paused && bt.running && bt.io_work);
+    assert(transport_wakes == 1 && requests == 0);
+    /* s2idle: a refused host sleep is woken back and the suspend goes on awake. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE; transport_sleep_error = -ETIMEDOUT;
+    assert(cen_suspend(&dev.dev) == 0);
+    assert(!bt.transport_sleep_sent && !bt.transport_paused && bt.running && bt.io_work);
+    assert(transport_wakes == 1 && requests == 0 && saves == 1);
+    /* s2idle: if that wake fails too, admission closes and the suspend aborts. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    transport_sleep_error = -ETIMEDOUT; transport_wake_error = -EIO;
+    assert(cen_suspend(&dev.dev) == -EIO);
+    assert(!bt.transport_sleep_sent && !bt.running && !bt.io_work && bt.hdev == &hdev);
+    assert(requests == 1 && recovery_error == -EIO && saves == 0);
+    assert(cen_hci_open(&hdev) == -ENETDOWN && !bt.running);
+    assert(cen_resume(&dev.dev) == 0 && transport_wakes == 1 && requests == 1);
+    /* s2idle: a refused config save wakes Beta back. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE; save_error = -ENOMEM;
+    assert(cen_suspend(&dev.dev) == -ENOMEM);
+    assert(!bt.transport_sleep_sent && !bt.transport_paused && bt.running);
+    assert(transport_wakes == 1 && requests == 0);
+    /* s2idle resume: a lost Beta closes admission and asks for recovery. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+    assert(cen_suspend(&dev.dev) == 0);
+    id_error = 1;
+    assert(cen_resume(&dev.dev) == 0);
+    assert(!bt.transport_sleep_sent && !bt.running && transport_wakes == 0);
+    assert(requests == 1 && recovery_error == -ENODEV);
+    /* Hibernation's freeze leaves the transport running. */
+    reset(); bt.bar = (void *)0x3000; sleep_reboot = false;
+    assert(cen_suspend(&dev.dev) == 0);
+    assert(!bt.transport_sleep_sent && !bt.transport_paused && transport_sleeps == 0);
+    assert(saves == 1 && requests == 0 && bt.running);
     /* A published arena cannot be reclaimed by a local-only detach. */
     reset();
     assert(cen_stop(&bt) == -EBUSY && bt.arena && arena_frees == 0);
@@ -316,7 +374,6 @@ struct pci_host_bridge { struct device dev; };
 #define HCI_QUIRK_BROKEN_ENHANCED_SETUP_SYNC_CONN 2
 #define INIT_WORK(work, fn) (*(work) = 0)
 #define SET_HCIDEV_DEV(hdev, dev) ((void)(hdev), (void)(dev))
-#define dev_err(...) ((void)0)
 #define dev_err_probe(dev, error, ...) (error)
 static const int cen_sleep_ops;
 static struct device host_parent;
@@ -373,6 +430,7 @@ static int cen_hci_setup(struct hci_dev *dev) { (void)dev; return 0; }
 static int cen_hci_set_bdaddr(struct hci_dev *dev, const void *bdaddr) { (void)dev; (void)bdaddr; return 0; }
 static int cen_hci_post_init(struct hci_dev *dev) { (void)dev; return 0; }
 static void cen_hci_reset(struct hci_dev *dev) { (void)dev; }
+static bool cen_hci_wakeup(struct hci_dev *dev) { (void)dev; return false; }
 static int cen_hci_reset_dup_filter(struct hci_dev *dev) { (void)dev; return 0; }
 static void hci_set_quirk(struct hci_dev *dev, int quirk) { (void)dev; (void)quirk; }
 static void hci_set_drvdata(struct hci_dev *dev, void *data) { (void)dev; assert(data == active); }
@@ -395,6 +453,7 @@ int main(void) {
         unregisters = hci_frees = closes = irq_frees = 0;
         assert(cen_probe(&dev, NULL) == 0);
         assert(bt.hci_registered && probe_hci_registered && bt.hdev == &probe_hdev);
+        assert(probe_hdev.wakeup == cen_hci_wakeup);
         assert(unregisters == 0 && hci_frees == 0);
         assert(cen_hci_open(bt.hdev) == 0);
         assert(cen_quiesce(&bt) == 0);
@@ -418,10 +477,10 @@ int main(void) {
 def probe_stubs():
     stubs = STUBS.replace('struct device { int dummy; };',
                          'struct device { struct device *parent; void *of_node; };')
-    stubs = stubs.replace('struct pci_dev { struct device dev; void *data; bool state_saved; };',
+    stubs = stubs.replace('struct pci_dev { struct device dev; void *data; bool state_saved; u16 vendor, device; };',
                          'struct pci_bus { int number; };\n'
-                         'struct pci_dev { struct device dev; void *data; bool state_saved; struct pci_bus *bus; int devfn; };')
-    stubs = stubs.replace('struct hci_dev { int dummy; };', 'struct sk_buff;\nstruct hci_dev {\n    int bus;\n    int (*open)(struct hci_dev *), (*close)(struct hci_dev *);\n    int (*flush)(struct hci_dev *), (*setup)(struct hci_dev *);\n    int (*set_bdaddr)(struct hci_dev *, const void *);\n    int (*post_init)(struct hci_dev *), (*reset_dup_filter)(struct hci_dev *);\n    void (*reset)(struct hci_dev *);\n    int (*send)(struct hci_dev *, struct sk_buff *);\n};')
+                         'struct pci_dev { struct device dev; void *data; bool state_saved; u16 vendor, device; struct pci_bus *bus; int devfn; };')
+    stubs = stubs.replace('struct hci_dev { int dummy; };', 'struct sk_buff;\nstruct hci_dev {\n    int bus;\n    int (*open)(struct hci_dev *), (*close)(struct hci_dev *);\n    int (*flush)(struct hci_dev *), (*setup)(struct hci_dev *);\n    int (*set_bdaddr)(struct hci_dev *, const void *);\n    int (*post_init)(struct hci_dev *), (*reset_dup_filter)(struct hci_dev *);\n    void (*reset)(struct hci_dev *);\n    int (*send)(struct hci_dev *, struct sk_buff *);\n    bool (*wakeup)(struct hci_dev *);\n};')
     stubs = stubs.replace('static struct cen_bt *active;',
                          'static struct cen_bt *active;\nstatic bool probe_hci_registered;')
     stubs = stubs.replace('    unregisters++;',
@@ -439,7 +498,8 @@ def main():
     source = SOURCE.read_text()
     helpers = "\n".join(function(source, name) for name in (
         "cen_hci_open", "cen_quiesce", "cen_dma_stopped", "cen_release",
-        "cen_retained", "cen_stop", "cen_suspend", "cen_remove"))
+        "cen_retained", "cen_stop", "cen_pci_id", "cen_host_sleep_ready",
+        "cen_host_sleep", "cen_host_wake", "cen_suspend", "cen_resume", "cen_remove"))
     with tempfile.TemporaryDirectory(prefix="centauri-bt-test-") as tmp:
         out = args.out or Path(tmp)
         out.mkdir(parents=True, exist_ok=True)
@@ -493,6 +553,12 @@ def main():
                 "missing-quiesce-acipc-wake": (
                     "if (bt->transport_sleep_sent) {",
                     "if (false && bt->transport_sleep_sent) {"),
+                "missing-s2idle-wake-abort": (
+                    "apple_centauri_sleep_recovery_needed(pdev, ret);\n\t\t\t\treturn ret;",
+                    "apple_centauri_sleep_recovery_needed(pdev, ret);\n\t\t\t\tret = 0;"),
+                "missing-wake-admission-close": (
+                    "\t\tbt->quiescing = true;\n\t\tbt->running = false;",
+                    "\t\tbt->running = false;"),
             }
             failures = {
                 'lost-retained-tuple': 'bt.asleep && bt.arena && arena_frees == 0 && requests == 0',
@@ -500,6 +566,8 @@ def main():
                 'missing-save-recovery': 'bt.asleep && bt.arena && requests == 1 && recovery_error == -ENOMEM',
                 'missing-final-work-drain': 'p && !active->running && !active->io_work && !active->irq_count',
                 'missing-quiesce-acipc-wake': '!active->transport_sleep_sent && !active->transport_paused',
+                'missing-s2idle-wake-abort': 'cen_suspend(&dev.dev) == -EIO',
+                'missing-wake-admission-close': 'cen_hci_open(&hdev) == -ENETDOWN',
             }
             for name, (old, new) in controls.items():
                 assert helpers.count(old) == 1, name

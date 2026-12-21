@@ -19,6 +19,36 @@
 #include <linux/leafops.h>
 #include <linux/tracepoint-defs.h>
 
+/*
+ * A smaller-granule block is a set of ordinary subpage mappings with
+ * identical attributes. Never pass one to native THP code.
+ */
+#ifdef CONFIG_MM_SUBPAGE_PMD
+static inline bool subpage_pmd_mm(const struct mm_struct *mm)
+{
+	return mm_page_size(mm) == SZ_4K;
+}
+
+void __split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
+			 unsigned long addr);
+
+static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
+				     unsigned long addr)
+{
+	if (unlikely(subpage_pmd_mm(vma->vm_mm)) &&
+	    pmd_trans_huge(pmdp_get_lockless(pmd)))
+		__split_subpage_pmd(vma, pmd, addr);
+}
+#else
+static inline bool subpage_pmd_mm(const struct mm_struct *mm)
+{
+	return false;
+}
+
+static inline void split_subpage_pmd(struct vm_area_struct *vma, pmd_t *pmd,
+				     unsigned long addr) { }
+#endif
+
 /* Internal core VMA manipulation functions. */
 #include "vma.h"
 
@@ -1701,7 +1731,8 @@ static inline bool pmdp_test_and_clear_young_notify(struct vm_area_struct *vma,
 	bool young;
 
 	young = pmdp_test_and_clear_young(vma, addr, pmdp);
-	young |= mmu_notifier_clear_young(vma->vm_mm, addr, addr + PMD_SIZE);
+	young |= mmu_notifier_clear_young(vma->vm_mm, addr,
+					  addr + pmd_size_mm(vma->vm_mm));
 	return young;
 }
 

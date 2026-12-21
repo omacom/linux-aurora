@@ -126,7 +126,7 @@ gm200_devinit_preos(struct nv50_devinit *init, bool post)
 #define GM200_PMU_FALCON_CPUCTL_HALTED	BIT(4)
 
 static int
-gm200_devinit_preos_restart(struct nvkm_devinit *base)
+gm200_devinit_preos_handoff(struct nvkm_devinit *base)
 {
 	struct nv50_devinit *init = nv50_devinit(base);
 	struct nvkm_subdev *subdev = &base->subdev;
@@ -137,12 +137,13 @@ gm200_devinit_preos_restart(struct nvkm_devinit *base)
 	/*
 	 * Discrete Pascal (GP100..GP108) runs gp102_acr_unload on PMU, which
 	 * overwrites and halts VBIOS PRE_OS (leaving fan PWM L2-locked and
-	 * fan frozen at 0 RPM). Exclude Tegra GP10B (0x13b) and any board with
-	 * an ACR-managed PMU RTOS.
+	 * fan frozen at 0 RPM). ACR retains the managed-falcon bit even
+	 * after unloading. Only a live RTOS precludes explicit handback.
+	 * Exclude Tegra GP10B (0x13b).
 	 */
 	if (device->chipset < 0x130 || device->chipset > 0x138)
 		return 0;
-	if (!device->pmu || nvkm_acr_managed_falcon(device, NVKM_ACR_LSF_PMU))
+	if (!device->pmu || nvkm_pmu_ls_ready(device->pmu))
 		return 0;
 	if (nvkm_rd32(device, 0x000000) == 0xffffffffU)
 		return -ENODEV;
@@ -158,6 +159,15 @@ gm200_devinit_preos_restart(struct nvkm_devinit *base)
 			  "restarted VBIOS PRE_OS on halted PMU (cpuctl=0x%08x mbox0=0x%08x)\n",
 			  cpuctl, mbox0);
 	return ret;
+}
+
+static int
+gm200_devinit_preos_restart(struct nvkm_devinit *base)
+{
+	/* During normal POST, ACR can still be preparing its PMU. */
+	if (nvkm_acr_managed_falcon(base->subdev.device, NVKM_ACR_LSF_PMU))
+		return 0;
+	return gm200_devinit_preos_handoff(base);
 }
 
 int
@@ -223,7 +233,7 @@ gm200_devinit = {
 	.preinit = gf100_devinit_preinit,
 	.init = nv50_devinit_init,
 	.post = gm200_devinit_post,
-	.preos = gm200_devinit_preos_restart,
+	.preos = gm200_devinit_preos_handoff,
 	.pll_set = gf100_devinit_pll_set,
 	.disable = gm107_devinit_disable,
 };

@@ -1210,6 +1210,7 @@ int gpiochip_add_data_with_key(struct gpio_chip *gc, void *data,
 		goto err_cleanup_desc_srcu;
 
 	device_initialize(&gdev->dev);
+	device_enable_async_suspend(&gdev->dev);
 	/*
 	 * After this point any allocated resources to `gdev` will be
 	 * free():ed by gpiodev_release().  If you add new resources

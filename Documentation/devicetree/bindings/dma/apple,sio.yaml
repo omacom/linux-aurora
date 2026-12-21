@@ -202,6 +202,15 @@ properties:
   iommus:
     maxItems: 1
 
+  apple,dma-range:
+    $ref: /schemas/types.yaml#/definitions/uint64-array
+    minItems: 2
+    maxItems: 2
+    description:
+      Base and size in bytes of the DMA window visible to the SIO
+      coprocessor when its DART also serves other devices. If omitted,
+      the DART's allocation window applies.
+
   power-domains:
     maxItems: 1
 

@@ -248,14 +248,27 @@ int ttm_device_init(struct ttm_device *bdev, const struct ttm_device_funcs *func
 }
 EXPORT_SYMBOL(ttm_device_init);
 
+/**
+ * ttm_device_disable_swapout - withdraw a device from global reclaim
+ * @bdev: the TTM device being removed
+ *
+ * Drivers with deferred manager release must finish any global swapout
+ * walk before dismantling the hardware needed to evict a buffer.
+ */
+void ttm_device_disable_swapout(struct ttm_device *bdev)
+{
+	mutex_lock(&ttm_global_mutex);
+	list_del_init(&bdev->device_list);
+	mutex_unlock(&ttm_global_mutex);
+}
+EXPORT_SYMBOL(ttm_device_disable_swapout);
+
 void ttm_device_fini(struct ttm_device *bdev)
 {
 	struct ttm_resource_manager *man;
 	unsigned i;
 
-	mutex_lock(&ttm_global_mutex);
-	list_del(&bdev->device_list);
-	mutex_unlock(&ttm_global_mutex);
+	ttm_device_disable_swapout(bdev);
 
 	drain_workqueue(bdev->wq);
 	destroy_workqueue(bdev->wq);

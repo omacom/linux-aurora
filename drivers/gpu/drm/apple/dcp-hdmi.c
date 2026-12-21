@@ -177,9 +177,14 @@ static void dcp_hdmi_work(struct work_struct *work)
 		dev_warn_ratelimited(dcp->dev,
 				     "HDMI: converter service request not delivered: %d\n",
 				     ret);
-		/* Don't keep polling or forwarding to firmware that refuses it. */
+		/*
+		 * Stop this poll window. A failed allocation or full command
+		 * queue does not mean the firmware refused sink IRQs. Allow
+		 * a fresh pulse or link configuration to request service.
+		 */
 		cmpxchg(&hdmi->poll_until, until, 0);
-		if (ret != -ENODEV && ret != -ETIMEDOUT)
+		if (ret != -ENODEV && ret != -ETIMEDOUT &&
+		    ret != -ENOMEM && ret != -ENOSPC)
 			WRITE_ONCE(hdmi->unsupported, true);
 		return;
 	}

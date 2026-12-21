@@ -61,7 +61,7 @@ struct apple_rtkit {
  int sync_ack_fifo;
  int ioreport_lock, ioreport_state_lock;
  enum apple_rtkit_ioreport_state ioreport_state;
- bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashed, shutting_down;
+ bool sync_syslog_ack, syslog_inherited, crashlog_inherited, crashlog_retained, crashed, shutting_down;
  bool oslog_echo;
  u64 oslog_owed;
  /* Read only by the J714s firmware 27 sleep; a failed echo sets it. */
@@ -189,8 +189,10 @@ def main():
     # Older receivers have no LOG constant or inherited field writes.
     if not re.search(r'#define APPLE_RTKIT_OSLOG_LOG\s', constants):
         constants += '\n#define APPLE_RTKIT_OSLOG_LOG 2\n'
-    # The session reset reinit() and a cold restart share, where the driver has one.
     names = ['apple_rtkit_oslog_rx', 'apple_rtkit_mark_running']
+    if 'static void apple_rtkit_quiesce_rx(' in source:
+        names.append('apple_rtkit_quiesce_rx')
+    # The session reset reinit() and a cold restart share, where the driver has one.
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
     # The reinit variants' shared helper, where the driver has one.

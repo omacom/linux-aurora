@@ -141,6 +141,8 @@ pub(crate) const CONFIG: Config = Config {
     ]),
     // Two clusters of ten cores. The buffers are sized for every core slot of the board, so the
     // board's cluster and slot counts admit the GPU, whichever cores are fused off.
+    feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -218,8 +220,6 @@ pub(crate) const CONFIG_MAX: Config = Config {
             variant: &crate::g17::fw::variant::V26C5035_M5,
             config: None,
         },
-        // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
-        // build's do. The digest is that of the stock images with those ranges zeroed.
         // The 27.2 build of the Mac17,10 to Mac17,13 restore image (K114, K116), which iBoot
         // loads on the K114c and K116c: the a000 images of both roles. Its records and sections
         // sit where 26B123's do; only the text differs. Computed from the 26B8125 restore image.
@@ -250,6 +250,8 @@ pub(crate) const CONFIG_MAX: Config = Config {
             variant: &crate::g17::fw::variant::V26B123_M5,
             config: None,
         },
+        // The 27.2 (26B123) a000 images: the records and boot-filled ranges sit where the G17S
+        // build's do. The digest is that of the stock images with those ranges zeroed.
         crate::g17::fw::variant::Build {
             os_version: [27, 2, 0],
             name: "27.2 (26B123), G17C",
@@ -303,6 +305,8 @@ pub(crate) const CONFIG_MAX: Config = Config {
     ]),
     // Four clusters of ten cores. The buffers are sized for every core slot of the board, so the
     // board's cluster and slot counts admit the GPU, whichever cores are fused off.
+    feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -418,6 +422,8 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
     // (`fw::m5::render_registers`), so the deflake layout is the M5 Pro's. As on the M5 Pro, the
     // buffers are sized for all 80 core slots and the board admits the GPU by clusters and slots:
     // parts with fused-off cores (64 enabled) take the same layout.
+    feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,

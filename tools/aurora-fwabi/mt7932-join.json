@@ -1,0 +1,6 @@
+{
+  "25G83":  {"ram_bytes": 1190788, "ram_crc32": "0x5db74326", "join_bytes": 856},
+  "26A428": {"ram_bytes": 1190852, "ram_crc32": "0xca918f74", "join_bytes": 868},
+  "26B123": {"ram_bytes": 1190852, "ram_crc32": "0x9d830ac4", "join_bytes": 868},
+  "26B131": {"ram_bytes": 1190852, "ram_crc32": "0x9d830ac4", "join_bytes": 868}
+}

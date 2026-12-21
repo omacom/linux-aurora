@@ -14,7 +14,7 @@ use crate::m3::agx_attachments::Attachments;
 use crate::m3::agx_uapi::UapiRenderCommand;
 use crate::{buffer, fw};
 use core::mem::offset_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::{
     device, new_mutex,
     prelude::*,
@@ -71,6 +71,8 @@ pub(crate) struct QueueRender {
     buffer: buffer::BufferG14V13_5,
     ualloc: Arc<Mutex<crate::alloc::DefaultAllocator>>,
     binding: Pin<KBox<Mutex<Option<Binding>>>>,
+    /// Runtime publication turn when a packet of this queue was last published, for priority aging.
+    last_served: AtomicU64,
 }
 
 pub(crate) struct Prep {
@@ -143,7 +145,16 @@ impl QueueRender {
             buffer,
             ualloc,
             binding: KBox::pin_init(new_mutex!(None), GFP_KERNEL)?,
+            last_served: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn last_served(&self) -> u64 {
+        self.last_served.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_served(&self, turn: u64) {
+        self.last_served.store(turn, Ordering::Relaxed);
     }
 
     /// A new parameter buffer binding or producer update waits for existing scenes to retire.
@@ -187,6 +198,7 @@ impl QueueRender {
             Some(word)
         };
         crate::pgtable::clean_poc(scene27.as_slice().as_ptr(), scene27.len());
+        crate::pgtable::poc_barrier();
 
         let mut guard = self.binding.lock();
         if guard
@@ -214,6 +226,7 @@ impl QueueRender {
             put32(record, at(0x74)?, p.max_pages);
             put32(record, at(0x78)?, p.max_linear_pages);
             crate::pgtable::clean_poc(record.as_ptr(), record.len());
+            crate::pgtable::poc_barrier();
             *guard = Some(Binding {
                 info,
                 slot: scene.slot(),
@@ -554,9 +567,14 @@ pub(crate) fn encode_vertex(
         at(jp2(offset_of!(Rv, job_params2.preempt_buf1)))?,
         scene.preempt_buf_1_pointer().into(),
     );
+    put32(cmd, at(0x544)?, u32::MAX);
     put64(cmd, at(0x558)?, r.sampler_heap);
     put32(cmd, at(0x560)?, u32::from(r.sampler_count));
-    put32(cmd, at(0x564)?, u32::from(r.sampler_count));
+    put32(
+        cmd,
+        at(0x564)?,
+        abi::compute_sampler_max(u32::from(r.sampler_count)),
+    );
     // Allow a synchronous parameter-buffer request.
     put32(cmd, at(0x570)?, 1);
     // Vertex shader scratch flag: 13.5 uses_scratch is 8 bytes past sync_grow (0x570 -> 0x578).
@@ -1201,7 +1219,11 @@ pub(crate) fn encode_fragment(
     )?;
     put64(cmd, at(0x8bc)?, r.sampler_heap);
     put32(cmd, at(0x8c4)?, u32::from(r.sampler_count));
-    put32(cmd, at(0x8c8)?, u32::from(r.sampler_count));
+    put32(
+        cmd,
+        at(0x8c8)?,
+        abi::compute_sampler_max(u32::from(r.sampler_count)),
+    );
     w32(cmd, offset_of!(Rf, encoder_params.unk_mask), u32::MAX)?;
     w32(
         cmd,

@@ -32,6 +32,7 @@ def array_const(source, name):
 def main():
     root = Path(__file__).resolve().parents[5]
     motion = (root / "drivers/iio/common/aop_sensors/aop_motion.rs").read_text()
+    aop = (root / "rust/kernel/soc/apple/aop.rs").read_text()
     parts = ["#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nstruct Error(i32);",
              const(motion, "REPORT_LEN"), const(motion, "XYZ_OFFSET"),
              const(motion, "DIRECT_IDLE_MS"),
@@ -48,6 +49,114 @@ def main():
              const(motion, "PROP_RAW"), "type Write = (u32, u32);",
              array_const(motion, "START_COMPANIONS"),
              array_const(motion, "STOP_COMPANIONS"),
+             "mod calibration { use super::{Error, CalStatus, cal_status};",
+             block(aop, "#[derive(Default)]\nenum Calibration"),
+             block(aop, "impl Calibration"),
+             block(aop, "#[derive(Default)]\npub struct MotionCalibration"),
+             "impl MotionCalibration {",
+             block(aop, "pub fn starting("), block(aop, "pub fn paused("),
+             block(aop, "pub fn calibrate("), "}", r'''
+type Result<T = ()> = std::result::Result<T, Error>;
+const EIO: Error = Error(-5);
+const ENODEV: Error = Error(-19);
+const TIMEOUT: Error = Error(-110);
+pub type EPICService = u32;
+pub trait AOP {
+    fn service(&self, name: &[u8]) -> Option<EPICService>;
+}
+struct Services { accel: EPICService, gyro: EPICService }
+impl AOP for Services {
+    fn service(&self, name: &[u8]) -> Option<EPICService> {
+        match name {
+            b"accel" => Some(self.accel),
+            b"gyro" => Some(self.gyro),
+            _ => None,
+        }
+    }
+}
+const FIRST: Services = Services { accel: 1, gyro: 2 };
+const REBOUND: Services = Services { accel: 2, gyro: 1 };
+
+// Run the driver's real packet loop with synthetic messages. A lost
+// reply here means that the packet has already taken effect.
+use std::cell::RefCell;
+struct Controller<'a> {
+    motion: RefCell<MotionCalibration>,
+    services: &'a Services,
+    counts: RefCell<[usize; 3]>,
+    lost: Option<usize>,
+}
+impl Controller<'_> {
+    fn calibrate_motion(&self, svc: &EPICService, send: &mut dyn FnMut() -> Result) -> Result {
+        self.motion.borrow_mut().calibrate(self.services, svc, send)
+    }
+    fn epic_call(&self, _: &EPICService, _: u16, packet: &[usize]) -> Result<u32> {
+        self.counts.borrow_mut()[packet[0]] += 1;
+        if Some(packet[0]) == self.lost { Err(TIMEOUT) } else { Ok(0) }
+    }
+}
+const CALIBRATION: [(u32, ()); 3] = [(0, ()), (1, ()), (2, ())];
+const SUBTYPE_SET_PROPERTY: u16 = 0;
+macro_rules! dev_dbg { ($($args:tt)*) => { () } }
+struct Control<'a> {
+    aop: &'a Controller<'a>,
+    service: EPICService,
+    packets: [[usize; 1]; 3],
+}
+impl<'a> Control<'a> {
+    fn bind(aop: &'a Controller<'a>) -> Self {
+        Self { aop, service: aop.services.accel, packets: [[0], [1], [2]] }
+    }
+    fn refused(&self, _: u32, _: u32) -> Error { EIO }
+''',
+             block(motion, "fn calibrate(&self)"), block(motion, "fn write_calibration("), r'''
+}
+#[test]
+fn completed_packets_survive_rebind_and_changed_channels() {
+    let mut aop = Controller {
+        motion: RefCell::default(), services: &FIRST, counts: RefCell::default(), lost: None,
+    };
+    Control::bind(&aop).calibrate().unwrap();
+    Control::bind(&aop).calibrate().unwrap();
+    aop.motion.get_mut().starting(false);
+    aop.services = &REBOUND;
+    Control::bind(&aop).calibrate().unwrap();
+    assert_eq!(*aop.counts.borrow(), [1, 1, 1]);
+    assert_eq!(aop.calibrate_motion(&3, &mut || panic!()), Err(ENODEV));
+}
+
+#[test]
+fn lost_reply_quarantines_only_that_sensor_until_a_cold_start() {
+    for lost in 0..3 {
+        let mut aop = Controller {
+            motion: RefCell::default(), services: &FIRST, counts: RefCell::default(),
+            lost: Some(lost),
+        };
+        assert_eq!(Control::bind(&aop).calibrate(), Err(TIMEOUT));
+        aop.lost = None;
+        assert_eq!(Control::bind(&aop).calibrate(), Err(EIO));
+        aop.motion.get_mut().starting(false);
+        aop.services = &REBOUND;
+        assert_eq!(Control::bind(&aop).calibrate(), Err(EIO));
+        assert_eq!(*aop.counts.borrow(), std::array::from_fn(|i| usize::from(i <= lost)));
+        let state = aop.motion.get_mut();
+        let mut gyro = 0;
+        state.calibrate(&REBOUND, &REBOUND.gyro, &mut || { gyro += 1; Ok(()) }).unwrap();
+        assert_eq!(gyro, 1);
+        state.paused();
+        state.starting(true);
+        assert_eq!(state.calibrate(&REBOUND, &REBOUND.accel, &mut || panic!()), Err(EIO));
+        state.calibrate(&REBOUND, &REBOUND.gyro, &mut || panic!()).unwrap();
+        state.starting(true);
+        let mut fresh = 0;
+        for svc in [FIRST.accel, FIRST.gyro] {
+            state.calibrate(&FIRST, &svc, &mut || { fresh += 1; Ok(()) }).unwrap();
+        }
+        assert_eq!(fresh, 2);
+    }
+}
+}
+''',
              block(motion, "fn start_or_undo<E>("), r'''
 fn report(prefix: u8, xyz: [i32; 3], suffix: u8) -> Vec<u8> {
     let mut r = vec![prefix; 6];

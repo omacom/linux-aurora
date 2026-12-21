@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * A second USB-C DisplayPort processor on the J773s: dcpext2, with a route to
+ * each of the three back Type-C ports, next to dcpext1.
+ *
+ * This board's live ADT has dcpext0, dcpext1 and dcpext2, all three loaded
+ * and left running by iBoot. dcpext0 drives HDMI through the LPDPTX PHY and
+ * dcpext1 the Type-C ports. A display wider than one pipe (above 6720 px)
+ * takes a second, idle processor as its peer, so with HDMI and one USB-C
+ * display in use a third processor is what lets either of them be that wide
+ * or drive a second USB-C display alongside HDMI.
+ *
+ * The node is the J614s's dcpext2 (t6040-j614s-extdisp-hdmi.dtsi: the same
+ * block, PMP request, DARTs, mailbox and bandwidth scratch) without its HDMI
+ * path. Everything here is disabled: the boot loader fills the firmware
+ * memory from this boot's ADT (aura t6041_exts) and the display gate enables
+ * the chain once it has.
+ */
+/ {
+	aliases {
+		dcpext2 = &dcpext2;
+	};
+
+	reserved-memory {
+		dcpext2_text: dcpext2-text@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext2_data: dcpext2-data@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+
+		dcpext2_heap: dcpext2-heap@0 {
+			compatible = "apple,asc-mem";
+			reg = <0x0 0x0 0x0 0x4000>;
+			no-map;
+			status = "disabled";
+		};
+	};
+
+	dcpext2: dcp@606e00000 {
+		compatible = "apple,t6041-dcpext", "apple,dcpext";
+		reg = <0x6 0x06e00000 0x0 0x4000>,
+		      <0x6 0x04000000 0x0 0x4000000>,
+		      <0x6 0x06240000 0x0 0x10000>,
+		      <0x6 0x063a8000 0x0 0x4000>,
+		      <0x6 0x06800000 0x0 0x800000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
+		mboxes = <&dcpext2_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcpext2_dart 23>;
+		apple,hdcp-channels = <11 12>;
+		/*
+		 * PMGR bandwidth agent scratch: the bwr-agent the ADT dispext2
+		 * function-bw_req_interrupt0 (0x90) names, 0x20000 + 5 * 0x4000.
+		 * The same rule gives disp0 0x20000 and dispext1 0x30000.
+		 */
+		apple,bw-scratch = <&pmgr_dcp 0 4 0x34000>;
+		/* ADT iop-dcpext2-nub external-index */
+		apple,dcp-endpoint = <3>;
+		power-domains = <&ps_dispext2_fe>;
+		/* as dcpext0/1: without it apple-dcp's probe fails with -EINVAL */
+		apple,iomfb-surfaces = <1 1 0 0>;
+		memory-region = <&dcpext2_text>, <&dcpext2_data>, <&dcpext2_heap>;
+		memory-region-names = "text", "data", "heap";
+
+		apple,connector-type = "USB-C";
+		/*
+		 * A route to each of the three back Type-C ports, as dcpext1.
+		 * ADT: atcN-dpphy dp-switch-dfp-endpoint N; dcpext2
+		 * dp-switch-ufp-endpoint 2, port 0 = crossbar state 4.
+		 */
+		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+		phy-names = "typec0", "typec1", "typec2";
+		mux-controls = <&atcphy0_xbar 0>, <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
+		mux-control-names = "typec0", "typec1", "typec2";
+		apple,typec-dptx-phys = <0 1 2>;
+		apple,typec-mux-indices = <4 4 4>;
+		status = "disabled";
+
+		dispext2_piodma: piodma {
+			iommus = <&dispext2_dart 16>;
+		};
+
+		/* Enabled by the gate with dcpext2, as dcpext1's. */
+		typec-routes {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			route@0 {
+				reg = <0>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext2_typec0: endpoint {
+						remote-endpoint = <&typec0_dcpext2>;
+					};
+				};
+			};
+
+			route@1 {
+				reg = <1>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext2_typec1: endpoint {
+						remote-endpoint = <&typec1_dcpext2>;
+					};
+				};
+			};
+
+			route@2 {
+				reg = <2>;
+				mode-switch;
+				status = "disabled";
+
+				port {
+					dcpext2_typec2: endpoint {
+						remote-endpoint = <&typec2_dcpext2>;
+					};
+				};
+			};
+		};
+	};
+
+	dcpext2_mbox: mailbox@606e08000 {
+		compatible = "apple,t6041-asc-mailbox", "apple,asc-mailbox-v4";
+		reg = <0x6 0x06e08000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1362 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1363 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1364 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 1365 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "send-not-empty",
+				  "recv-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+		power-domains = <&ps_dispext2_fe>;
+		status = "disabled";
+	};
+
+	dispext2_dart: iommu@606300000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x6 0x06300000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1309 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext2_fe>;
+		status = "disabled";
+	};
+
+	dcpext2_dart: iommu@606340000 {
+		compatible = "apple,t6041-dart", "apple,t8110-dart";
+		reg = <0x6 0x06340000 0x0 0xc000>;
+		#iommu-cells = <1>;
+		apple,dma-range = <0x100 0x0 0x10 0x0>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1309 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_dispext2_fe>;
+		status = "disabled";
+	};
+};
+
+/*
+ * PMP device-state acknowledgement for DISPEXT2: ADT iop-pmp-nub soc-device
+ * 20 (EXT2), request bit 19, as DISPEXT0 (18, report@11) and DISPEXT1 (19,
+ * report@12).
+ */
+&pmp_report {
+	pmp_dispext2: report@13 {
+		compatible = "apple,t6041-pmp-v2-report-entry",
+			     "apple,t6000-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-dispext2";
+		#power-domain-cells = <0>;
+		apple,irq-safe;
+		status = "disabled";
+	};
+};
+
+/*
+ * ADT DISPEXT2_SYS (0x5028004e0) parents: FAB7_SOC and the DISPEXT rail (the
+ * PMP request), as DISPEXT1_SYS. DISPEXT2_CPU (0x5028004f0) is a real power
+ * state here but, as for dcpext1, is not described: the DCP's own gate is
+ * the virtual DISPEXT2-CPU-V and FE is the last state the chain needs.
+ */
+&pmgr_aux {
+	ps_dispext2_sys: power-controller@4e0 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext2_sys";
+		power-domains = <&ps_fab7_soc>, <&pmp_dispext2>;
+		status = "disabled";
+	};
+
+	ps_dispext2_fe: power-controller@4e8 {
+		compatible = "apple,t6041-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x4e8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dispext2_fe";
+		power-domains = <&ps_dispext2_sys>;
+		status = "disabled";
+	};
+};
+
+/* The second endpoint of each back port's display port, next to dcpext1's. */
+&typec0 {
+	ports {
+		port@3 {
+			typec0_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			typec1_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			typec2_dcpext2: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dcpext2_typec2>;
+			};
+		};
+	};
+};

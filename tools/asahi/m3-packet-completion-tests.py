@@ -66,9 +66,34 @@ impl Fence {
     fn signal(&self) { self.signals.set(self.signals.get() + 1); }
 }
 #[derive(Default)]
-struct Guard(Cell<bool>);
+struct Guard {
+    quarantined: Cell<bool>,
+    drops: Option<std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>>,
+}
 impl Guard {
-    fn quarantine(&self) { self.0.set(true); }
+    fn quarantine(&self) { self.quarantined.set(true); }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(log) = &self.drops {
+            log.borrow_mut().push("vm_job");
+        }
+    }
+}
+#[derive(Default)]
+struct Preempt {
+    drops: Option<std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>>,
+}
+impl Drop for Preempt {
+    fn drop(&mut self) {
+        if let Some(log) = &self.drops {
+            log.borrow_mut().push("preempt");
+        }
+    }
+}
+struct PacketGuard {
+    vm_job: Option<Guard>,
+    preempt: Option<Preempt>,
 }
 struct Packet<'a> {
     vm: &'a Vm,
@@ -78,9 +103,9 @@ struct Packet<'a> {
     completion: Fence,
     commands: [(); 1],
 }
-struct JobGuard(Mutex<Option<Guard>>);
+struct JobGuard(Mutex<PacketGuard>);
 impl JobGuard {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Guard>> { self.0.lock().unwrap() }
+    fn lock(&self) -> std::sync::MutexGuard<'_, PacketGuard> { self.0.lock().unwrap() }
 }
 macro_rules! pr_info { ($($arg:tt)*) => { let _ = format_args!($($arg)*); }; }
 mod debug {
@@ -94,9 +119,23 @@ mod m3 {
 
 impl<'a> Packet<'a> {
     fn new(vm: &'a Vm, guard: bool) -> Self {
+        Self::new_with_preempt(vm, guard, false, None)
+    }
+    fn new_with_preempt(
+        vm: &'a Vm,
+        guard: bool,
+        preempt: bool,
+        drops: Option<std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>>,
+    ) -> Self {
         Self {
             vm,
-            vm_job: JobGuard(Mutex::new(guard.then(Guard::default))),
+            vm_job: JobGuard(Mutex::new(PacketGuard {
+                vm_job: guard.then(|| Guard {
+                    quarantined: Cell::new(false),
+                    drops: drops.clone(),
+                }),
+                preempt: preempt.then(|| Preempt { drops }),
+            })),
             finish_state: AtomicU8::new(0),
             guard_pinned: AtomicBool::new(false),
             completion: Fence::default(),
@@ -118,7 +157,7 @@ fn direct_packet_rejection_leaves_vm_admissible() {
     faulty.finish(Err(EIO));
     rejected.fail_packet(EBUSY);
     assert_eq!(guilty.error.get(), -5);
-    assert!(faulty.vm_job.lock().as_ref().unwrap().0.get());
+    assert!(faulty.vm_job.lock().vm_job.as_ref().unwrap().quarantined.get());
     assert_eq!(rejected.completion.error.get(), -16);
     assert_eq!(other.error.get(), 0);
     assert!(other.submit().is_ok());
@@ -127,7 +166,7 @@ fn direct_packet_rejection_leaves_vm_admissible() {
     later.retired();
     assert_eq!(later.completion.error.get(), 0);
     assert_eq!(later.completion.signals.get(), 1);
-    assert!(later.vm_job.lock().is_none());
+    assert!(later.vm_job.lock().vm_job.is_none());
 }
 
 #[test]
@@ -137,9 +176,9 @@ fn cancellation_preserves_live_guard_and_signals_once() {
     packet.fail_packet(ECANCELED);
     assert_eq!(vm.error.get(), 0);
     assert_eq!(packet.completion.error.get(), -125);
-    assert!(packet.vm_job.lock().as_ref().unwrap().0.get());
+    assert!(packet.vm_job.lock().vm_job.as_ref().unwrap().quarantined.get());
     packet.retired();
-    assert!(packet.vm_job.lock().is_none());
+    assert!(packet.vm_job.lock().vm_job.is_none());
     assert_eq!(packet.completion.signals.get(), 1);
     assert_eq!(packet.completion.error.get(), -125);
     // Clean retirement closes the state to TERMINAL: a racing post-retirement fault must not poison VmStatus.
@@ -187,24 +226,37 @@ fn fail_packet_records_device_loss_errors() {
 #[test]
 fn terminal_fault_pins_guard_against_release_guard() {
     let vm = Vm::default();
-    let packet = Packet::new(&vm, true);
+    let packet = Packet::new_with_preempt(&vm, true, true, None);
     packet.finish(Err(EIO));
-    assert!(packet.vm_job.lock().as_ref().unwrap().0.get());
-    // Subsequent fail_front() / withdraw() calls must not release a quarantined guard.
+    assert!(packet.vm_job.lock().vm_job.as_ref().unwrap().quarantined.get());
+    // Subsequent fail_front() / withdraw() calls must not release a quarantined guard or preempt buffer.
     packet.release_guard();
-    assert!(packet.vm_job.lock().is_some());
-    assert!(packet.vm_job.lock().as_ref().unwrap().0.get());
+    assert!(packet.vm_job.lock().vm_job.is_some());
+    assert!(packet.vm_job.lock().preempt.is_some());
+    assert!(packet.vm_job.lock().vm_job.as_ref().unwrap().quarantined.get());
 }
 
 #[test]
 fn cancel_then_terminal_fault_pins_guard_against_release_guard() {
     let vm = Vm::default();
-    let packet = Packet::new(&vm, true);
+    let packet = Packet::new_with_preempt(&vm, true, true, None);
     packet.fail_packet(ECANCELED);
     packet.finish(Err(EIO));
     packet.release_guard();
-    assert!(packet.vm_job.lock().is_some());
-    assert!(packet.vm_job.lock().as_ref().unwrap().0.get());
+    assert!(packet.vm_job.lock().vm_job.is_some());
+    assert!(packet.vm_job.lock().preempt.is_some());
+    assert!(packet.vm_job.lock().vm_job.as_ref().unwrap().quarantined.get());
+}
+
+#[test]
+fn retired_packet_releases_preempt_before_vm_job_while_packet_lives() {
+    let vm = Vm::default();
+    let drops = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let packet = Packet::new_with_preempt(&vm, true, true, Some(drops.clone()));
+    packet.retired();
+    assert!(packet.vm_job.lock().preempt.is_none());
+    assert!(packet.vm_job.lock().vm_job.is_none());
+    assert_eq!(*drops.borrow(), vec!["preempt", "vm_job"]);
 }
 """
 

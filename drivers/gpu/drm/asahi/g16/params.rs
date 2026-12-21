@@ -83,6 +83,18 @@ pub(crate) fn recovery() -> bool {
     module_parameters::g16_recovery.value() != 0
 }
 
+unsafe extern "C" {
+    fn asahi_g16_vertex_clustering() -> i32;
+}
+
+/// Multi-cluster vertex clustering policy (-1=per-GPU default, 0=off, 1=32x32 1x, 2=all 1x utiles,
+/// 3=all single-layer).
+pub(crate) fn vertex_clustering_mode(cfg: &super::Config) -> u32 {
+    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
+    let raw = unsafe { asahi_g16_vertex_clustering() };
+    cfg.vertex_clustering_mode(raw)
+}
+
 /// Fills the generation part of GET_PARAMS group 0.
 pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Result {
     params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS)
@@ -90,6 +102,11 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
         | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+        | if gpu.cfg.supports_zls_depth_only() {
+            uapi::DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY as u64
+        } else {
+            0
+        }
         | if gpu.cfg.supports_few_primitives {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
         } else {
@@ -100,7 +117,13 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | if gpu.cfg.gpu_generation >= 15 {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
                 | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD)
-                | crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
+        } else {
+            0
+        }
+        // Same predicate as render admission (command.rs), so T6031 does not advertise
+        // mesh shaders until it has a measured bound.
+        | if gpu.cfg.supports_mesh_output() {
+            crate::file::DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT
         } else {
             0
         }
@@ -120,7 +143,8 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES
         | crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS
         | crate::file::DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2
-        | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
+        | uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64
+        | crate::mmu::idle_vm_reclaim_feature();
     params.gpu_generation = gpu.cfg.gpu_generation;
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;

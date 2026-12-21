@@ -3471,6 +3471,15 @@ static int follow_subpage_fragment(struct vm_area_struct *vma, unsigned long add
 	pmd = pmd_offset_mm(mm, pud, addr);
 	if (pmd_none(*pmd))
 		return PTR_ERR_OR_ZERO(no_page_table(vma, flags, addr));
+	/* A prefault needs no fragment reference. Keep a usable block intact. */
+	if (subpage_pmd_mm(mm) && !(flags & (FOLL_GET | FOLL_PIN))) {
+		pmd_t entry = pmdp_get_lockless(pmd);
+
+		if (pmd_trans_huge(entry) && pmd_young(entry) &&
+		    pmd_access_permitted(entry, flags & FOLL_WRITE))
+			return 1;
+	}
+	split_subpage_pmd(vma, pmd, addr);
 	if (pmd_leaf(*pmd) || pmd_bad(*pmd))
 		return -EOPNOTSUPP;
 	ptep = pte_offset_map_lock(mm, pmd, addr, &ptl);

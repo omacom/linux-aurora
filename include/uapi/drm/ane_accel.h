@@ -27,7 +27,14 @@ extern "C" {
  *   minor 1 adds surface mappings (%DRM_ANE_H16_MMAP_OFFSET) and
  *   %DRM_ANE_H16_EXEC_IN_PLACE. Minor 2 adds dma-buf surface export
  *   (%DRM_IOCTL_ANE_H16_EXPORT_DMABUF) and asynchronous fenced execution
- *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC).
+ *   (%DRM_IOCTL_ANE_H16_EXEC_SYNC). Minor 3 adds programs with more than
+ *   four surfaces and more than one output (%DRM_ANE_H16_LOAD_SURFACES)
+ *   and reports the limits of the engine in
+ *   &drm_ane_get_caps.h16_max_surfaces and &drm_ane_get_caps.h16_max_outputs.
+ *   Minor 4 adds multi-bank surface sets (&drm_ane_h16_load.bank_count,
+ *   &drm_ane_h16_export_dmabuf.bank_idx, &drm_ane_h16_exec_sync.bank_idx)
+ *   and persistent drm_syncobj timeline semaphore execution
+ *   (%DRM_IOCTL_ANE_H16_EXEC_TIMELINE).
  *
  * The DRM_IOCTL_VERSION major and &drm_ane_get_caps.abi_version both give
  * the ABI version. The two versions share the ioctl numbers and the
@@ -71,6 +78,7 @@ extern "C" {
 #define DRM_ANE_H16_EXEC	0x08
 #define DRM_ANE_H16_EXPORT_DMABUF	0x09
 #define DRM_ANE_H16_EXEC_SYNC	0x0a
+#define DRM_ANE_H16_EXEC_TIMELINE	0x0b
 
 /* ABI version 3: host-built program sections that H16_LOAD places */
 #define DRM_ANE_H16_SECTION_GENERIC		1
@@ -94,8 +102,23 @@ extern "C" {
 #define DRM_ANE_H16_RESOURCE_TEXT_PROPERTIES	1005
 #define DRM_ANE_H16_RESOURCE_TEXT		1006
 #define DRM_ANE_H16_RESOURCE_KERNEL		1007
-/* ABI version 3: most surfaces of one program */
+/*
+ * ABI version 3: entries of &drm_ane_h16_load.surface_size, and most
+ * surfaces of a program loaded without %DRM_ANE_H16_LOAD_SURFACES
+ */
 #define DRM_ANE_H16_SURFACES			4
+/* ABI version 3, minor 3: most surfaces that any engine allows */
+#define DRM_ANE_H16_SURFACES_MAX		16
+/* ABI version 3, minor 3: entries of &drm_ane_h16_load.ext_surface_size */
+#define DRM_ANE_H16_SURFACES_EXT \
+	(DRM_ANE_H16_SURFACES_MAX - DRM_ANE_H16_SURFACES)
+/*
+ * ABI version 3, minor 3: &drm_ane_h16_load.flags bit for the engine's own
+ * surface and output limits
+ */
+#define DRM_ANE_H16_LOAD_SURFACES		(1 << 0)
+/* ABI version 3, minor 4: most surface banks of one program */
+#define DRM_ANE_H16_MAX_BANKS			8
 
 /**
  * struct drm_ane_get_caps - DRM_IOCTL_ANE_GET_CAPS argument
@@ -111,6 +134,16 @@ extern "C" {
  * @exec_io_size: Out. Size of the &drm_ane_exec_io entries that EXEC reads,
  *	or 0 if the driver has no EXEC.
  * @pad: Must be zero.
+ * @h16_max_surfaces: Out, ABI version 3 minor 3. Most surfaces of a program
+ *	that H16_LOAD accepts with %DRM_ANE_H16_LOAD_SURFACES. 0 for ABI
+ *	versions 1 and 2.
+ * @h16_max_outputs: Out, ABI version 3 minor 3. Most outputs of such a
+ *	program. 0 for ABI versions 1 and 2.
+ *
+ * A caller that reads @h16_max_surfaces and @h16_max_outputs zeroes them
+ * first and uses them only when @size covers them. An ABI version 3 driver
+ * that does not fill them in accepts %DRM_IOCTL_ANE_H16_LOAD only without
+ * %DRM_ANE_H16_LOAD_SURFACES.
  */
 struct drm_ane_get_caps {
 	__u32 flags;
@@ -121,6 +154,8 @@ struct drm_ane_get_caps {
 	__u32 bind_size;
 	__u32 exec_io_size;
 	__u32 pad;
+	__u32 h16_max_surfaces;
+	__u32 h16_max_outputs;
 };
 
 /**
@@ -307,13 +342,29 @@ struct drm_ane_h16_section {
  * @hwx_size: In. Size of the HWX file in bytes.
  * @sections_ptr: In. Pointer to struct drm_ane_h16_section[@section_count].
  * @section_count: In. Exactly %DRM_ANE_H16_SECTIONS.
- * @flags: In. No flags are defined: must be zero.
- * @surface_count: Out. Surfaces of the program, inputs and the one output in
- *	the HWX segment order that H16_EXEC uses. A program's __DATA scratch
- *	is kernel-owned and not a surface.
- * @pad: Must be zero.
- * @surface_size: Out. Bytes of each surface, for @surface_count entries.
- * @surface_direction: Out. 1 for an input, 2 for the output.
+ * @flags: In. 0 or %DRM_ANE_H16_LOAD_SURFACES.
+ * @surface_count: Out. Surfaces of the program, inputs and outputs in the
+ *	HWX segment order that H16_EXEC uses. A program's __DATA scratch is
+ *	kernel-owned and not a surface.
+ * @bank_count: In. Number of surface banks to allocate (0 or 1 for a single
+ *	bank, 2 to %DRM_ANE_H16_MAX_BANKS for multi-bank pipelining; minor 4).
+ *	All banks share the program's read-only sections and __DATA scratch.
+ *	%DRM_ANE_H16_MMAP_OFFSET maps bank 0 only; extra banks use
+ *	%DRM_IOCTL_ANE_H16_EXPORT_DMABUF.
+ * @reserved: Must be zero.
+ * @surface_size: Out. Bytes of surfaces 0 to 3, for @surface_count entries.
+ * @surface_direction: Out. 1 for an input, 2 for an output.
+ * @ext_surface_size: Out, minor 3. Bytes of surfaces 4 to 15, as
+ *	@surface_size.
+ * @ext_surface_direction: Out, minor 3. Directions of surfaces 4 to 15, as
+ *	@surface_direction.
+ *
+ * Without %DRM_ANE_H16_LOAD_SURFACES a program has at most
+ * %DRM_ANE_H16_SURFACES surfaces and exactly one output; any other program
+ * fails with -ENOEXEC. With the flag a program has at least one input and
+ * at most the surfaces and outputs that &drm_ane_get_caps reports, and the
+ * caller passes the whole structure. A driver before minor 3 rejects the
+ * flag with -EINVAL. Unused entries of all four arrays are zero.
  *
  * The kernel validates the HWX, places every section in its own private
  * mapping, then loads the program and creates its process. The program
@@ -330,14 +381,17 @@ struct drm_ane_h16_load {
 	__u32 section_count;
 	__u32 flags;
 	__u32 surface_count;
-	__u32 pad;
+	__u8 bank_count;
+	__u8 reserved[3];
 	__u64 surface_size[DRM_ANE_H16_SURFACES];
 	__u32 surface_direction[DRM_ANE_H16_SURFACES];
+	__u64 ext_surface_size[DRM_ANE_H16_SURFACES_EXT];
+	__u32 ext_surface_direction[DRM_ANE_H16_SURFACES_EXT];
 };
 
 /**
  * struct drm_ane_h16_buffer - one surface of an H16_EXEC (ABI version 3)
- * @ptr: In. Pointer to the bytes: read for an input, written for the output.
+ * @ptr: In. Pointer to the bytes: read for an input, written for an output.
  * @size: In. Must equal the surface size that H16_LOAD reported.
  */
 struct drm_ane_h16_buffer {
@@ -346,11 +400,13 @@ struct drm_ane_h16_buffer {
 };
 
 /*
- * mmap() offset of surface @i of the loaded program (ABI version 3, accel
- * minor 1). A mapping starts at the surface's first byte and may cover a
- * prefix of it, rounded up to whole pages; read for any surface, write for
- * an input. The pages stay valid until the mapping is gone, also after the
- * program closed; they are never given to another program before that.
+ * mmap() offset of surface @i of bank 0 of the loaded program (ABI version 3,
+ * accel minor 1). mmap() offsets map bank 0 only; extra banks (1..bank_count
+ * - 1; minor 4) use %DRM_IOCTL_ANE_H16_EXPORT_DMABUF. A mapping starts at the
+ * surface's first byte and may cover a prefix of it, rounded up to whole pages;
+ * read for any surface, write for an input. The pages stay valid until the
+ * mapping is gone, also after the program closed; they are never given to
+ * another program before that.
  *
  * mmap() never waits for a parked engine to boot, for system sleep, or for
  * contended session locks while holding the process mmap lock; it queues an
@@ -361,7 +417,7 @@ struct drm_ane_h16_buffer {
 /* H16_EXEC flags */
 /*
  * Run on the surfaces in place: inputs are what the caller wrote through
- * its mappings, the output stays in its surface and is not poisoned
+ * its mappings, the outputs stay in their surfaces and are not poisoned
  * first. @buffers_ptr must be 0; @count is still the surface count.
  */
 #define DRM_ANE_H16_EXEC_IN_PLACE	(1u << 0)
@@ -374,10 +430,10 @@ struct drm_ane_h16_buffer {
  * @flags: In. 0, or %DRM_ANE_H16_EXEC_IN_PLACE.
  *
  * A successful H16_EXEC returns after the firmware reported the end of the
- * request, with the output copied to its buffer (or left in its surface for
- * %DRM_ANE_H16_EXEC_IN_PLACE). Programs, sections and scratch stay in
+ * request, with the outputs copied to their buffers (or left in their surfaces
+ * for %DRM_ANE_H16_EXEC_IN_PLACE). Programs, sections and scratch stay in
  * private kernel mappings. Without the flag inputs are copied in before the
- * request and the output is copied out after it; with it the caller reads
+ * request and the outputs are copied out after it; with it the caller reads
  * and writes the surfaces through its own mappings.
  */
 struct drm_ane_h16_exec {
@@ -393,21 +449,23 @@ struct drm_ane_h16_exec {
  * @flags: In. %DRM_CLOEXEC and/or %DRM_RDWR (for input surfaces).
  *	Output surfaces are read-only and reject %DRM_RDWR with -EACCES.
  * @fd: Out. Exported dma-buf file descriptor backed by the surface pages.
- * @pad: Must be zero.
+ * @bank_idx: In. Surface bank index (0 to bank_count - 1; minor 4).
+ * @reserved: Must be zero.
  *
- * Exports surface @index of the loaded program as a dma-buf fd whose pages
- * stay valid until the last dma-buf reference is closed, also after the
- * program is closed or quarantined. %DRM_RDWR controls CPU mmap and kernel
- * vmap write access: read-only exports (outputs and inputs without %DRM_RDWR)
- * are exported O_RDONLY, reject writable CPU mmap with -EACCES, and omit
- * kernel vmap so dma_buf_vmap() returns -EINVAL. Device importers attach with
- * standard DRM PRIME DMA_BIDIRECTIONAL mappings.
+ * Exports surface @index of bank @bank_idx of the loaded program as a dma-buf
+ * fd whose pages stay valid until the last dma-buf reference is closed, also
+ * after the program is closed or quarantined. %DRM_RDWR controls CPU mmap and
+ * kernel vmap write access: read-only exports (outputs and inputs without
+ * %DRM_RDWR) are exported O_RDONLY, reject writable CPU mmap with -EACCES,
+ * and omit kernel vmap so dma_buf_vmap() returns -EINVAL. Device importers
+ * attach with standard DRM PRIME DMA_BIDIRECTIONAL mappings.
  */
 struct drm_ane_h16_export_dmabuf {
 	__u32 index;
 	__u32 flags;
 	__s32 fd;
-	__u32 pad;
+	__u8 bank_idx;
+	__u8 reserved[3];
 };
 
 /* H16_EXEC_SYNC flags (extends H16_EXEC flags) */
@@ -428,6 +486,9 @@ struct drm_ane_h16_export_dmabuf {
  *	starting execution, or -1 for no wait.
  * @out_fence_fd: Out. Returned sync_file fd signaled when execution finishes
  *	(when %DRM_ANE_H16_EXEC_SYNC_OUT_FENCE is set), or -1 otherwise.
+ * @bank_idx: In. Surface bank index to execute on (0 to bank_count - 1;
+ *	minor 4). Trailing field zero-filled for minor 2/3 callers.
+ * @reserved: Must be zero.
  *
  * Fenced execution on the loaded program's surfaces in place. When
  * %DRM_ANE_H16_EXEC_SYNC_OUT_FENCE is omitted, the ioctl waits synchronously
@@ -443,6 +504,49 @@ struct drm_ane_h16_exec_sync {
 	__u32 flags;
 	__s32 in_fence_fd;
 	__s32 out_fence_fd;
+	__u8 bank_idx;
+	__u8 reserved[7];
+};
+
+/**
+ * struct drm_ane_h16_exec_timeline - DRM_IOCTL_ANE_H16_EXEC_TIMELINE argument
+ *	(ABI version 3, accel minor 4)
+ * @count: In. The surface count of the loaded program.
+ * @flags: In. Must include %DRM_ANE_H16_EXEC_IN_PLACE.
+ * @wait_syncobj: In. Optional DRM syncobj handle to wait on before starting
+ *	execution, or 0 for no wait.
+ * @signal_syncobj: In. Optional DRM syncobj handle to signal when execution
+ *	finishes, or 0 to wait synchronously before returning.
+ * @wait_point: In. Timeline point on @wait_syncobj (0 for a binary syncobj;
+ *	must be 0 when @wait_syncobj is 0).
+ * @signal_point: In. Timeline point to add to @signal_syncobj (0 to replace a
+ *	binary syncobj fence; must be 0 when @signal_syncobj is 0).
+ * @bank_idx: In. Surface bank index to execute on (0 to bank_count - 1).
+ * @reserved: Must be zero.
+ *
+ * Persistent drm_syncobj fenced execution on the loaded program's surfaces in
+ * place without per-frame sync_file fd churn. When @signal_syncobj is non-zero,
+ * @wait_syncobj (if non-zero) must already have a fence materialized at
+ * @wait_point (otherwise the ioctl returns -EAGAIN without waiting for
+ * submission, or -EINVAL if a non-zero @wait_point is used with a binary
+ * syncobj); the ioctl attaches the execution's completion fence to
+ * @signal_syncobj at @signal_point (or replaces its binary fence when
+ * @signal_point is 0) and returns immediately without waiting for @wait_syncobj
+ * or execution to finish, dispatching from the wait fence callback without
+ * waking userspace. When @signal_syncobj is 0, the ioctl waits for
+ * @wait_syncobj at @wait_point (waiting for submission on a blocking file, or
+ * returning -EAGAIN on O_NONBLOCK if not yet submitted or signaled) and runs
+ * synchronously before returning.
+ */
+struct drm_ane_h16_exec_timeline {
+	__u32 count;
+	__u32 flags;
+	__u32 wait_syncobj;
+	__u32 signal_syncobj;
+	__u64 wait_point;
+	__u64 signal_point;
+	__u8 bank_idx;
+	__u8 reserved[7];
 };
 
 #define DRM_IOCTL_ANE_GET_CAPS \
@@ -469,6 +573,9 @@ struct drm_ane_h16_exec_sync {
 #define DRM_IOCTL_ANE_H16_EXEC_SYNC \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_SYNC, \
 		 struct drm_ane_h16_exec_sync)
+#define DRM_IOCTL_ANE_H16_EXEC_TIMELINE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_ANE_H16_EXEC_TIMELINE, \
+		struct drm_ane_h16_exec_timeline)
 
 #if defined(__cplusplus)
 }

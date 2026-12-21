@@ -381,19 +381,21 @@ static void thermal_of_zone_unregister(struct thermal_zone_device *tz)
  * @id: An integer as sensor identifier
  * @data: A private data to be stored in the thermal zone dedicated private area
  * @ops: A set of thermal sensor ops
+ * @governor: preferred governor name, or NULL for the default
  *
  * Return: a valid thermal zone structure pointer on success.
  *	- EINVAL: if the device tree thermal description is malformed
  *	- ENOMEM: if one structure can not be allocated
  *	- Other negative errors are returned by the underlying called functions
  */
-static struct thermal_zone_device *thermal_of_zone_register(struct device_node *sensor, int id, void *data,
-							    const struct thermal_zone_device_ops *ops)
+static struct thermal_zone_device *
+thermal_of_zone_register(struct device_node *sensor, int id, void *data,
+			 const struct thermal_zone_device_ops *ops, const char *governor)
 {
 	struct thermal_zone_device_ops of_ops = *ops;
 	struct thermal_zone_device *tz;
 	struct thermal_trip *trips;
-	struct thermal_zone_params tzp = {};
+	struct thermal_zone_params tzp = { .governor_name = governor };
 	struct device_node *np;
 	const char *action;
 	int delay, pdelay;
@@ -482,7 +484,7 @@ static int devm_thermal_of_zone_match(struct device *dev, void *res,
 }
 
 /**
- * devm_thermal_of_zone_register - register a thermal tied with the sensor life cycle
+ * devm_thermal_of_zone_register_with_governor - register a thermal tied with the sensor life cycle
  *
  * This function is the device version of the thermal_of_zone_register() function.
  *
@@ -490,9 +492,12 @@ static int devm_thermal_of_zone_match(struct device *dev, void *res,
  * @sensor_id: the sensor identifier
  * @data: a pointer to a private data to be stored in the thermal zone 'devdata' field
  * @ops: a pointer to the ops structure associated with the sensor
+ * @governor: preferred governor name with static lifetime, or NULL for the default
  */
-struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, int sensor_id, void *data,
-							  const struct thermal_zone_device_ops *ops)
+struct thermal_zone_device *
+devm_thermal_of_zone_register_with_governor(struct device *dev, int sensor_id, void *data,
+					    const struct thermal_zone_device_ops *ops,
+					    const char *governor)
 {
 	struct thermal_zone_device **ptr, *tzd;
 
@@ -501,7 +506,7 @@ struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, in
 	if (!ptr)
 		return ERR_PTR(-ENOMEM);
 
-	tzd = thermal_of_zone_register(dev->of_node, sensor_id, data, ops);
+	tzd = thermal_of_zone_register(dev->of_node, sensor_id, data, ops, governor);
 	if (IS_ERR(tzd)) {
 		devres_free(ptr);
 		return tzd;
@@ -511,6 +516,14 @@ struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, in
 	devres_add(dev, ptr);
 
 	return tzd;
+}
+EXPORT_SYMBOL_GPL(devm_thermal_of_zone_register_with_governor);
+
+struct thermal_zone_device *
+devm_thermal_of_zone_register(struct device *dev, int sensor_id, void *data,
+			      const struct thermal_zone_device_ops *ops)
+{
+	return devm_thermal_of_zone_register_with_governor(dev, sensor_id, data, ops, NULL);
 }
 EXPORT_SYMBOL_GPL(devm_thermal_of_zone_register);
 

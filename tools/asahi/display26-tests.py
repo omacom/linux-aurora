@@ -100,20 +100,23 @@ int main(void) {
               'struct dev_pm_ops { int (*suspend_late)(struct device *); int (*resume_early)(struct device *); };\n'
               '#define LATE_SYSTEM_SLEEP_PM_OPS(s, r) .suspend_late = (s), .resume_early = (r),\n')
         write(tmp, 'linux/suspend.h', '#include <stdbool.h>\n'
-              'static inline bool pm_suspend_via_firmware(void) { return false; }\n'
+              'static bool stub_pm_suspend_via_firmware;\n'
+              'static inline bool pm_suspend_via_firmware(void) { return stub_pm_suspend_via_firmware; }\n'
               'static inline bool pm_resume_via_firmware(void) { return false; }\n'
               'static inline bool pm_hibernate_restored_cold(void) { return false; }\n'
               '#define PM_HIBERNATION_PREPARE 1\n#define PM_POST_HIBERNATION 2\n#define PM_POST_RESTORE 6\n')
-        # The bridge restarts the PMP after a resume from disk; this harness only counts the notifier.
+        # Exercise the hibernation notifier and DART restore gating.
         write(tmp, 'linux/notifier.h', '#pragma once\n#define NOTIFY_DONE 0\n'
               'struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); int priority; };\n'
               'static int pm_notifiers;\n'
               'static inline int register_pm_notifier(struct notifier_block *nb) { pm_notifiers++; return 0; }\n'
               'static inline int unregister_pm_notifier(struct notifier_block *nb) { pm_notifiers--; return 0; }\n')
-        # The DART lookup of the resume-from-disk restart; never reached here.
         write(tmp, 'linux/platform_device.h', '#pragma once\n#include "mock.h"\nstruct platform_device { struct device dev; };\n')
         write(tmp, 'linux/of_platform.h', '#pragma once\n#include <linux/platform_device.h>\n'
-              'static inline struct platform_device *of_find_device_by_node(struct device_node *n) { assert(!"no resume from disk here"); return NULL; }\n')
+              'static struct platform_device dart_pdev;\n'
+              'static bool stub_dart_present;\n'
+              'static int stub_dart_restore_ret, stub_restore_ret, stub_restore_calls, stub_fail_restore_calls, stub_fail_restore_errno;\n'
+              'static inline struct platform_device *of_find_device_by_node(struct device_node *n) { return stub_dart_present ? &dart_pdev : NULL; }\n')
         # The bridge's sleep-commit stop: MMIO, RTKit and the sleep driver, reached only in a suspend.
         write(tmp, 'linux/io.h', '#include "mock.h"\n'
               'static inline u32 readl_relaxed(const volatile void __iomem *a) { assert(!"no system sleep here"); return 0; }\n'
@@ -151,7 +154,11 @@ int main(void) {
 #define __iomem
 #include <string.h>
 #include <linux/types.h>
-struct device_node { int id; }; struct device { struct device_node *of_node; bool bound; int refs; };
+#define READ_ONCE(x) (x)
+enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
+struct dev_links_info { enum dl_dev_state status; };
+struct device_node { int id; };
+struct device { struct device_node *of_node; bool bound; bool locked; int refs; struct dev_links_info links; pthread_mutex_t mtx; };
 struct device_link { int unused; };
 struct mutex { pthread_mutex_t lock; };
 #define DEFINE_MUTEX(n) struct mutex n={PTHREAD_MUTEX_INITIALIZER}
@@ -164,13 +171,24 @@ static void leave(struct mutex_guard *g){pthread_mutex_unlock(&g->m->lock);}
 #define scoped_guard(x,m) for(bool once=true;once;) for(struct mutex_guard g __attribute__((cleanup(leave)))=enter(m);once;once=false)
 #define EXPORT_SYMBOL_GPL(x)
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
-static struct device_node *phandle; static bool link_fail;
+static struct device_node *phandle; static bool link_fail; static unsigned link_adds;
 static struct device_node *of_parse_phandle(struct device_node*n,const char*k,int index){return phandle;}
 static void of_node_put(struct device_node*n){}
-static bool device_is_bound(struct device*d){return d->bound;}
+static pthread_mutex_t sync_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sync_cv = PTHREAD_COND_INITIALIZER;
+static bool notify_lock_wait, worker_at_lock;
+static void device_lock(struct device*d){
+ pthread_mutex_lock(&sync_mtx);
+ if (notify_lock_wait) { worker_at_lock = true; pthread_cond_signal(&sync_cv); }
+ pthread_mutex_unlock(&sync_mtx);
+ pthread_mutex_lock(&d->mtx);
+ d->locked=true;
+}
+static void device_unlock(struct device*d){assert(d->locked);d->locked=false;pthread_mutex_unlock(&d->mtx);}
+static bool device_is_bound(struct device*d){assert(d->locked);return d->bound;}
 static struct device *get_device(struct device*d){d->refs++;return d;}
-static void put_device(struct device*d){d->refs--;}
-static struct device_link *device_link_add(struct device*c,struct device*s,unsigned flags){static struct device_link l;assert(flags==1);return link_fail?NULL:&l;}
+static void put_device(struct device*d){assert(d->refs>0);d->refs--;}
+static struct device_link *device_link_add(struct device*c,struct device*s,unsigned flags){static struct device_link l;assert(flags==1 && s->locked && s->links.status==DL_DEV_DRIVER_BOUND);link_adds++;return link_fail?NULL:&l;}
 /* This harness exercises the J613/25G83 bridge, not the T6030 GFX report, and has no sleep controller. */
 static struct device_node *of_find_node_by_name(struct device_node*from,const char*name){return NULL;}
 #define for_each_node_by_name(dn,name) for(dn=of_find_node_by_name(NULL,name);dn;dn=of_find_node_by_name(dn,name))
@@ -194,11 +212,18 @@ void apple_pmp_report_wake(struct device*d,bool real){assert(!"no system sleep h
 int apple_pmp_sleep(const void*data){assert(!"no system sleep here");return -EIO;}
 int apple_pmp_sleep_prepare(const void*data,struct apple_pmp_commit_stop*stop){assert(!"no system sleep here");return -EIO;}
 int apple_pmp_wake(const void*data){assert(!"no system sleep here");return -EIO;}
-int apple_pmp_restore(const void*data){assert(!"no resume from disk here");return -EIO;}
+int apple_pmp_restore(const void*data){stub_restore_calls++;return stub_restore_ret;}
+void apple_pmp_fail_restore(const void*data,int err){stub_fail_restore_calls++;stub_fail_restore_errno=err;}
 void apple_dart_display_unpowered(struct device*d){assert(!"no resume from disk here");}
-int apple_dart_display_restore(struct device*d){assert(!"no resume from disk here");return -EIO;}
+int apple_dart_display_restore(struct device*d){return stub_dart_restore_ret;}
+static void *link_worker(void *arg){return (void *)(long)apple_pmp_link_device(arg);}
 int main(void){
- struct device_node n={1},wrong={2}; struct device supplier={&n,true,0},consumer={NULL,false,0}; int data;
+ struct device_node n={1},wrong={2};
+ struct device supplier={&n,true,false,0,{DL_DEV_DRIVER_BOUND},PTHREAD_MUTEX_INITIALIZER};
+ struct device consumer={NULL,false,false,0,{DL_DEV_NO_DRIVER},PTHREAD_MUTEX_INITIALIZER};
+ int data;
+ pthread_t th;
+ void *th_ret;
  assert(apple_pmp_set_device_power(0xf,8,1)==-ENODEV);
  assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);
  assert(apple_pmp_link_device(&consumer)==-EINVAL);
@@ -206,10 +231,74 @@ int main(void){
  assert(apple_pmp_register(&supplier,&data)==0);
  assert(apple_pmp_register(&supplier,&data)==-EBUSY);assert(pm_notifiers==1);
  assert(apple_pmp_t602x_agx_vote(true)==-ENODEV);assert(calls==0);
- supplier.bound=false;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);supplier.bound=true;
+ assert(apple_pmp_link_device(&supplier)==-EINVAL && supplier.refs==0 && !supplier.locked);
+ supplier.bound=false;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0);supplier.bound=true;
+ supplier.links.status=DL_DEV_UNBINDING;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0 && !supplier.locked);supplier.links.status=DL_DEV_DRIVER_BOUND;
+ /* Contention on the supplier mutex waits and links once released, never stranding the consumer. */
+ device_lock(&supplier);
+ pthread_mutex_lock(&sync_mtx);
+ notify_lock_wait = true;
+ worker_at_lock = false;
+ pthread_mutex_unlock(&sync_mtx);
+ assert(pthread_create(&th, NULL, link_worker, &consumer)==0);
+ pthread_mutex_lock(&sync_mtx);
+ while (!worker_at_lock)
+  pthread_cond_wait(&sync_cv, &sync_mtx);
+ notify_lock_wait = false;
+ pthread_mutex_unlock(&sync_mtx);
+ assert(link_adds==0);
+ device_unlock(&supplier);
+ assert(pthread_join(th, &th_ret)==0 && (long)th_ret==0 && link_adds==1 && supplier.refs==0 && !supplier.locked);
+ link_adds=0;
  phandle=&wrong;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER);phandle=&n;
- link_fail=true;assert(apple_pmp_link_device(&consumer)==-EINVAL);assert(supplier.refs==0);link_fail=false;
- assert(apple_pmp_link_device(&consumer)==0);assert(supplier.refs==0);
+ link_fail=true;assert(apple_pmp_link_device(&consumer)==-EINVAL);assert(supplier.refs==0 && !supplier.locked);link_fail=false;
+ assert(apple_pmp_link_device(&consumer)==0);assert(supplier.refs==0 && !supplier.locked);
+ /* Successful DART restore allows PMP firmware restart. */
+ stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==0 && stub_restore_calls==1 && dart_pdev.dev.refs==0);
+ /* Missing DART fails closed with -ENODEV and latches terminal restore failure. */
+ stub_dart_present=false;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==1 && stub_fail_restore_errno==-ENODEV && stub_restore_calls==1);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ assert(apple_pmp_t6030_gpu_ready()==-EIO);
+ /* Subsequent restore notifications stay failed closed even if DART reappears. */
+ stub_dart_present=true; stub_dart_restore_ret=0; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==1 && stub_restore_calls==1 && dart_pdev.dev.refs==1);
+ /* Re-registering resets the latch; DART restore error also fails closed. */
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
+ stub_dart_present=true; stub_dart_restore_ret=-EIO; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
+ assert(stub_fail_restore_calls==2 && stub_fail_restore_errno==-EIO && stub_restore_calls==1 && dart_pdev.dev.refs==0);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ /* Firmware-backed system sleep must refuse even if pmp_asleep was also left set. */
+ stub_pm_suspend_via_firmware=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ pmp_asleep=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ pmp_asleep=false;
+ stub_pm_suspend_via_firmware=false;
+ /* Subsequent PM_HIBERNATION_PREPARE must not unpower the DART while failed closed. */
+ stub_dart_present=true; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_HIBERNATION_PREPARE, NULL)==NOTIFY_DONE);
+ assert(dart_pdev.dev.refs==1);
+ /* Rust restore failure on PM_POST_RESTORE also latches terminal failure. */
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
+ stub_dart_present=true; stub_dart_restore_ret=0; stub_restore_ret=-EIO; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_RESTORE, NULL)==NOTIFY_DONE);
+ assert(stub_restore_calls==2 && dart_pdev.dev.refs==0);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ stub_pm_suspend_via_firmware=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ stub_pm_suspend_via_firmware=false;
+ stub_restore_ret=0;
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
+ stub_dart_present=false;
  assert(apple_pmp_set_device_power(0xd,8,1)==-EINVAL);
  assert(apple_pmp_set_device_power(0xf,16,1)==-EINVAL);
  assert(apple_pmp_set_device_power(0xf,8,2)==-EINVAL);assert(calls==0);

@@ -3727,6 +3727,28 @@ irqreturn_t sdhci_thread_irq(int irq, void *dev_id)
 }
 EXPORT_SYMBOL_GPL(sdhci_thread_irq);
 
+static int sdhci_request_irq(struct sdhci_host *host)
+{
+	int ret;
+
+	ret = request_threaded_irq(host->irq, sdhci_irq, host->thread_irq_fn,
+				   IRQF_SHARED, mmc_hostname(host->mmc), host);
+	if (!ret)
+		host->irq_requested = true;
+
+	return ret;
+}
+
+static void sdhci_free_irq(struct sdhci_host *host)
+{
+	/* A failed resume can leave the host bound without a handler. */
+	if (!host->irq_requested)
+		return;
+
+	free_irq(host->irq, host);
+	host->irq_requested = false;
+}
+
 /*****************************************************************************\
  *                                                                           *
  * Suspend/resume                                                            *
@@ -3806,12 +3828,12 @@ int sdhci_suspend_host(struct sdhci_host *host)
 
 	mmc_retune_timer_stop(host->mmc);
 
-	if (!device_may_wakeup(mmc_dev(host->mmc)) ||
+	if (!host->irq_requested || !device_may_wakeup(mmc_dev(host->mmc)) ||
 	    !sdhci_enable_irq_wakeups(host)) {
 		host->ier = 0;
 		sdhci_writel(host, 0, SDHCI_INT_ENABLE);
 		sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
-		free_irq(host->irq, host);
+		sdhci_free_irq(host);
 	}
 
 	return 0;
@@ -3845,9 +3867,7 @@ int sdhci_resume_host(struct sdhci_host *host)
 	if (host->irq_wake_enabled) {
 		sdhci_disable_irq_wakeups(host);
 	} else {
-		ret = request_threaded_irq(host->irq, sdhci_irq,
-					   sdhci_thread_irq, IRQF_SHARED,
-					   mmc_hostname(mmc), host);
+		ret = sdhci_request_irq(host);
 		if (ret)
 			return ret;
 	}
@@ -4903,8 +4923,7 @@ int __sdhci_add_host(struct sdhci_host *host)
 
 	sdhci_init(host, 0);
 
-	ret = request_threaded_irq(host->irq, sdhci_irq, host->thread_irq_fn,
-				   IRQF_SHARED,	mmc_hostname(mmc), host);
+	ret = sdhci_request_irq(host);
 	if (ret) {
 		pr_err("%s: Failed to request IRQ %d: %d\n",
 		       mmc_hostname(mmc), host->irq, ret);
@@ -4939,7 +4958,7 @@ unirq:
 	sdhci_reset_for_all(host);
 	sdhci_writel(host, 0, SDHCI_INT_ENABLE);
 	sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
-	free_irq(host->irq, host);
+	sdhci_free_irq(host);
 unwq:
 	destroy_workqueue(host->complete_wq);
 
@@ -4998,7 +5017,7 @@ void sdhci_remove_host(struct sdhci_host *host, int dead)
 
 	sdhci_writel(host, 0, SDHCI_INT_ENABLE);
 	sdhci_writel(host, 0, SDHCI_SIGNAL_ENABLE);
-	free_irq(host->irq, host);
+	sdhci_free_irq(host);
 
 	timer_delete_sync(&host->timer);
 	timer_delete_sync(&host->data_timer);

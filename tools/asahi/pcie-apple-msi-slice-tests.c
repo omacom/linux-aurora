@@ -42,19 +42,29 @@ int main(void)
 	assert(apple_pciec_msi_slice(true, 64, 64, 1854, &irq, &n) == 0 && irq == 1918);
 	irq = 1950; n = 32;
 	assert(apple_pciec_msi_slice(true, 96, 96, 1854, &irq, &n) == 0 && irq == 1950);
-	/* Interrupt specifier parsing: 3-cell single-die and 4-cell die-0 only. */
-	assert(apple_pciec_msi_irq_index(3, 0, 1374, 1, 0, 1, false) == 1);
-	assert(apple_pciec_msi_irq_index(3, 0, 1374, 1, 0, 1, true) == 1);
-	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, true) == 2);
-	/* Disallowed multi-die, non-zero die, wrong type/flags, or wrong cell count: refused. */
-	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, false) < 0);
-	assert(apple_pciec_msi_irq_index(4, 0, 1, 1886, 1, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(4, 1, 0, 1886, 1, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 4, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(3, 1, 1374, 1, 0, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(3, 0, 1374, 4, 0, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(2, 0, 1374, 1, 0, 1, true) < 0);
-	assert(apple_pciec_msi_irq_index(5, 0, 0, 1886, 1, 1, true) < 0);
+	/* Interrupt specifier parsing: single-die and per-die MSI windows. */
+	assert(apple_pciec_msi_irq_index(3, 0, 1374, 1, 0, 1, -1) == 1);
+	assert(apple_pciec_msi_irq_index(3, 0, 1374, 1, 0, 1, 0) == 1);
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, 0) == 2);
+	/* J575d front ports use the same slices as the first two rear ports, on die 1. */
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1886, 1, 1, 1) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1918, 1, 1, 1) == 2);
+	/* J775d reuses the first two rear MSI slices on the front die. */
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1952, 1, 1, 0) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1952, 1, 1, 1) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1984, 1, 1, 1) == 2);
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1952, 1, 1, 1) < 0);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1984, 1, 1, 0) < 0);
+	/* Disallowed multi-die, mismatched die, wrong type/flags or wrong cell count. */
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, 1) < 0);
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 1, 1, -1) < 0);
+	assert(apple_pciec_msi_irq_index(4, 0, 1, 1886, 1, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(4, 1, 0, 1886, 1, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(4, 0, 0, 1886, 4, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(3, 1, 1374, 1, 0, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(3, 0, 1374, 4, 0, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(2, 0, 1374, 1, 0, 1, 0) < 0);
+	assert(apple_pciec_msi_irq_index(5, 0, 0, 1886, 1, 1, 0) < 0);
 	puts("pcie-apple-msi-slice-tests: OK");
 	return 0;
 }

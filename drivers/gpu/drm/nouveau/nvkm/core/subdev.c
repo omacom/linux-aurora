@@ -82,7 +82,8 @@ nvkm_subdev_fini(struct nvkm_subdev *subdev, enum nvkm_suspend_state suspend)
 	}
 	subdev->use.enabled = false;
 
-	nvkm_mc_reset(device, subdev->type, subdev->inst);
+	if (!nvkm_device_is_gone(device))
+		nvkm_mc_reset(device, subdev->type, subdev->inst);
 
 	time = ktime_to_us(ktime_get()) - time;
 	nvkm_trace(subdev, "%s completed in %lldus\n", action, time);

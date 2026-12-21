@@ -450,6 +450,19 @@ static irqreturn_t function_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t alpha_irq(int irq, void *data)
+{
+	struct centauri *c = data;
+
+	if (READ_ONCE(c->wowlan_irq_wake)) {
+		dev_dbg_ratelimited(&c->pdev->dev,
+				    "WoWLAN: Alpha MSI irq=%d woke host\n", irq);
+		pm_wakeup_hard_event(&c->pdev->dev);
+	}
+	centauri_wifi_kick(c);
+	return IRQ_HANDLED;
+}
+
 /* Real MSIs need an MSI controller on the port (pcie-apple, pcie-apple-msi). The data rings
  * name Alpha vectors 3 and 8, so a function gets all 16 vectors or none; one that gets none
  * keeps the DMA mailbox below (polled). Alpha asks first: on the J873 the 10GbE NIC shares
@@ -480,7 +493,9 @@ static int request_vectors(struct centauri *c, unsigned int function)
 	if (count < 0)
 		return count;
 	for (i = 0; i < count; i++) {
-		ret = request_irq(pci_irq_vector(pdev, i), function_irq, 0, "centauri", c);
+		ret = request_irq(pci_irq_vector(pdev, i),
+				  function == 1 ? alpha_irq : function_irq,
+				  0, "centauri", c);
 		if (ret) {
 			while (i--)
 				free_irq(pci_irq_vector(pdev, i), c);
@@ -682,6 +697,24 @@ bool centauri_stop_dma(struct pci_dev *pdev)
 	return pci_wait_for_pending_transaction(pdev);
 }
 
+/* Wait for any running function_irq() handlers to finish after c->wifi is cleared. */
+void centauri_sync_irqs(struct centauri *c)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	int i, v;
+
+	if (!ipc)
+		return;
+	for (i = 0; i < 3; i++) {
+		int count = READ_ONCE(ipc->vectors[i]);
+
+		if (!ipc->function[i])
+			continue;
+		for (v = 0; v < count; v++)
+			synchronize_irq(pci_irq_vector(ipc->function[i], v));
+	}
+}
+
 /*
  * Stop the IPC's interrupts and every function's DMA. Returns false if a
  * function's DMA could not be stopped; a later call (a retried restart, or
@@ -743,6 +776,54 @@ void centauri_free_ipc(struct centauri *c)
 	}
 	kfree(ipc);
 	c->ipc = NULL;
+}
+
+bool centauri_alpha_has_msi(struct centauri *c)
+{
+	return c->ipc && c->ipc->function[1] && c->ipc->vectors[1] > 0;
+}
+
+int centauri_alpha_set_irq_wake(struct centauri *c, bool enable)
+{
+	struct centauri_ipc *ipc = c->ipc;
+	struct pci_dev *fn1;
+	unsigned int i, armed = 0;
+	int ret;
+
+	if (!ipc || !ipc->function[1] || !ipc->vectors[1])
+		return -ENODEV;
+	fn1 = ipc->function[1];
+	if (enable) {
+		/*
+		 * Drain any trailing command-reply MSI from host-sleep setup
+		 * before arming wake, so it cannot immediately abort s2idle.
+		 */
+		centauri_sync_irqs(c);
+		for (i = 0; i < ipc->vectors[1]; i++) {
+			ret = enable_irq_wake(pci_irq_vector(fn1, i));
+			if (ret) {
+				while (armed--)
+					disable_irq_wake(pci_irq_vector(fn1, armed));
+				return ret;
+			}
+			armed++;
+		}
+		WRITE_ONCE(c->wowlan_irq_wake, true);
+		/* Order wake flag visible to alpha_irq() before rechecking rings. */
+		smp_mb();
+		if (centauri_wifi_wowlan_event_pending(c)) {
+			WRITE_ONCE(c->wowlan_irq_wake, false);
+			for (i = 0; i < ipc->vectors[1]; i++)
+				disable_irq_wake(pci_irq_vector(fn1, i));
+			pm_wakeup_hard_event(&c->pdev->dev);
+			return -EBUSY;
+		}
+	} else if (READ_ONCE(c->wowlan_irq_wake)) {
+		WRITE_ONCE(c->wowlan_irq_wake, false);
+		for (i = 0; i < ipc->vectors[1]; i++)
+			disable_irq_wake(pci_irq_vector(fn1, i));
+	}
+	return 0;
 }
 
 int centauri_alpha_resources(struct centauri *c, struct cen_alpha_resources *resources)

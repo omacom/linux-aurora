@@ -91,6 +91,14 @@ config PCIE_APPLE_MSI
 	  MSIs for an Apple PCIe port that Linux drives as a generic ECAM
 	  host because the bootloader trained the link (T8142 Wi-Fi).
 
+config PCIE_APPLE_KUNIT_TEST
+	bool "KUnit tests for Apple PCIe host bridge" if !KUNIT_ALL_TESTS
+	depends on PCIE_APPLE && (KUNIT=y || (KUNIT=m && PCIE_APPLE=m))
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for Apple PCIe host bridge sleep-recovery teardown and
+	  quiesce ordering.
+
 config PCI_VERSATILE
 	bool "ARM Versatile PB PCI controller"
 	depends on ARCH_VERSATILE || COMPILE_TEST

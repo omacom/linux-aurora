@@ -103,19 +103,23 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 	switch (button) {
 	case BTN_POWER:
 	case BTN_TOUCHID: {
+		bool wake;
+
 		guard(mutex)(&smcin->lid_lock);
 
-		if (macsmc_input_is_wake_event(smcin, received_ns)) {
+		wake = macsmc_input_is_wake_event(smcin, received_ns);
+		if (wake) {
 			pm_wakeup_dev_event(smcin->dev, 0, state);
 			/*
-			 * Suppress KEY_POWER reports when suspended (or queued
-			 * before resume finished) to avoid powering down
-			 * immediately after waking from s2idle, and remember a
-			 * held wake press so its post-resume release is
-			 * consumed too.
+			 * Consume a wake press and its matching release. A
+			 * release alone may belong to a press reported before
+			 * suspend. Pass it through in case suspend aborts before
+			 * the input core releases held keys.
 			 */
-			smcin->power_wake_held = state;
-			return;
+			if (state) {
+				smcin->power_wake_held = true;
+				return;
+			}
 		}
 
 		if (smcin->power_wake_held) {
@@ -124,7 +128,8 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 				return;
 		}
 
-		pm_wakeup_dev_event(smcin->dev, 0, false);
+		if (!wake)
+			pm_wakeup_dev_event(smcin->dev, 0, false);
 
 		/*
 		 * The Touch ID sensor is the power key's cap: like macOS,
@@ -251,6 +256,16 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 	}
 }
 
+static void macsmc_input_end_wakeup(struct macsmc_input *smcin)
+{
+	lockdep_assert_held(&smcin->lid_lock);
+
+	if (smcin->wakeup_mode) {
+		smcin->wake_end_ns = ktime_get_ns();
+		WRITE_ONCE(smcin->wakeup_mode, false);
+	}
+}
+
 /*
  * A suspend's first steps run before .prepare, and the SMC reports the lid and the button as
  * plain events until its AP idle notice. Treat them as wakes from the suspend's start, so a lid
@@ -270,10 +285,7 @@ static int macsmc_input_pm_notify(struct notifier_block *nb, unsigned long actio
 	} else if (action == PM_POST_SUSPEND) {
 		u8 val;
 
-		if (smcin->wakeup_mode) {
-			smcin->wake_end_ns = ktime_get_ns();
-			WRITE_ONCE(smcin->wakeup_mode, false);
-		}
+		macsmc_input_end_wakeup(smcin);
 		smcin->dark = false;
 		smcin->lid_held = false;
 		/* A suspend that ended before .prepare held its lid events back too. */
@@ -401,7 +413,12 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	if (error)
 		return error;
 
-	return devm_add_action_or_reset(&pdev->dev, macsmc_input_unregister_pm_notifier, smcin);
+	error = devm_add_action_or_reset(&pdev->dev, macsmc_input_unregister_pm_notifier, smcin);
+	if (error)
+		return error;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static int macsmc_input_pm_prepare(struct device *dev)
@@ -410,6 +427,25 @@ static int macsmc_input_pm_prepare(struct device *dev)
 	u8 val;
 
 	guard(mutex)(&smcin->lid_lock);
+	/* A lid opened as the dark wake ended may have sent its event already. */
+	if (smcin->dark) {
+		smcin->dark = false;
+		if (apple_smc_key_exists(smcin->smc, SMC_KEY(MSLD)) &&
+		    apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &val) >= 0 && !val) {
+			dev_info(dev, "the lid opened during a dark wake: not sleeping again\n");
+			/*
+			 * dpm_prepare() does not run .complete() on a device
+			 * whose .prepare() failed, and user space thaws before
+			 * PM_POST_SUSPEND. Close the wake window and report
+			 * the open lid now so the awake system sees it at once.
+			 */
+			macsmc_input_end_wakeup(smcin);
+			smcin->lid_held = false;
+			input_report_switch(smcin->input, SW_LID, 0);
+			input_sync(smcin->input);
+			return -EBUSY;
+		}
+	}
 	smcin->sleep_start = ktime_get_boottime();
 	smcin->lid_held = false;
 	if (!smcin->wakeup_mode) {
@@ -417,15 +453,6 @@ static int macsmc_input_pm_prepare(struct device *dev)
 		smcin->wake_end_ns = 0;
 	}
 	WRITE_ONCE(smcin->wakeup_mode, true);
-	/* A lid opened as the dark wake ended may have sent its event already. */
-	if (smcin->dark) {
-		smcin->dark = false;
-		if (apple_smc_key_exists(smcin->smc, SMC_KEY(MSLD)) &&
-		    apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &val) >= 0 && !val) {
-			dev_info(dev, "the lid opened during a dark wake: not sleeping again\n");
-			return -EBUSY;
-		}
-	}
 	return 0;
 }
 
@@ -442,10 +469,7 @@ static void macsmc_input_pm_complete(struct device *dev)
 		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 || lid;
 		return;
 	}
-	if (smcin->wakeup_mode) {
-		smcin->wake_end_ns = ktime_get_ns();
-		WRITE_ONCE(smcin->wakeup_mode, false);
-	}
+	macsmc_input_end_wakeup(smcin);
 	held = smcin->lid_held;
 	smcin->lid_held = false;
 

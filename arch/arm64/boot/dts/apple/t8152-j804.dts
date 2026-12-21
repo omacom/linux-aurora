@@ -21,14 +21,14 @@
 	model = "Apple MacBook Pro (14-inch, M6)";
 	chassis-type = "laptop";
 
-	/* Retain the RAM handoff and secondary CPU park contract. */
-	aurora,minimal-boot;
-
 	aliases {
 		/* Filled by the loader from ADT atc-phyN tunables. */
 		atcphy0 = &atc0_phy;
 		atcphy1 = &atc1_phy;
 		atcphy3 = &atc3_phy;
+		dcp = &dcp;
+		disp0 = &display;
+		disp0-piodma = &disp0_piodma;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
@@ -40,16 +40,11 @@
 		bluetooth0 = &n1_beta;
 	};
 
-	chosen {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		framebuffer0: framebuffer@0 {
-			compatible = "apple,simple-framebuffer", "simple-framebuffer";
-			reg = <0 0 0 0>; /* Filled by the loader. */
-			status = "disabled";
-		};
+	display: display-subsystem {
+		compatible = "apple,t8152-display-subsystem", "apple,display-subsystem";
+		iommus = <&disp0_dart 0>;
+		phandle = <&display>;
+		status = "disabled";
 	};
 
 	/* Keyboard backlight: ADT fpwm0 kbd-backlight, 25 kHz. */
@@ -64,6 +59,21 @@
 			max-brightness = <255>;
 			default-state = "keep";
 		};
+	};
+
+	/* ADT /arm-io/disp0 clock-ids (361, 433) from clock-frequencies. */
+	dcp_fw_clk361: clock-dcp-firmware-361 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <712000000>;
+		clock-output-names = "dcp_firmware_361";
+	};
+
+	dcp_fw_clk433: clock-dcp-firmware-433 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <402280000>;
+		clock-output-names = "dcp_firmware_433";
 	};
 
 	/*
@@ -116,66 +126,6 @@
 			};
 		};
 	};
-};
-
-&smc_firmware {
-	status = "okay";
-};
-
-&cpu0 {
-	status = "okay";
-};
-
-&cpu1 {
-	status = "okay";
-};
-
-&cpu2 {
-	status = "okay";
-};
-
-&cpu3 {
-	status = "okay";
-};
-
-&cpu4 {
-	status = "okay";
-};
-
-&cpu5 {
-	status = "okay";
-};
-
-&cpu6 {
-	status = "okay";
-};
-
-&cpu7 {
-	status = "okay";
-};
-
-&cpu8 {
-	status = "okay";
-};
-
-&cpu9 {
-	status = "okay";
-};
-
-&cpu10 {
-	status = "okay";
-};
-
-&cpu11 {
-	status = "okay";
-};
-
-&aic {
-	status = "okay";
-};
-
-&{/timer} {
-	status = "okay";
 };
 
 /*
@@ -303,20 +253,7 @@
 	};
 };
 
-&m6_e_cpufreq {
-	status = "okay";
-};
-
-&m6_pm_cpufreq {
-	status = "okay";
-};
-
-&smc_mbox {
-	status = "okay";
-};
-
 &smc {
-	status = "okay";
 	apple,notifications;
 
 	/* Power off (MBSE = off1) and restart (MBSE = phra). */
@@ -371,7 +308,7 @@
 		apple,thermal-pressure-key = "mTPL";
 
 		/* One fan; mode key in lower case on T8152. */
-		fan-F0Ac {
+		fan-f0ac {
 			apple,key-id = "F0Ac";
 			apple,fan-minimum = "F0Mn";
 			apple,fan-maximum = "F0Mx";
@@ -380,45 +317,41 @@
 			label = "Fan";
 		};
 
-		power-PSTR {
+		power-pstr {
 			apple,key-id = "PSTR";
 			label = "Total System Power";
 		};
 
-		power-PDTR {
+		power-pdtr {
 			apple,key-id = "PDTR";
 			label = "AC Input Power";
 		};
 
-		power-PMVR {
+		power-pmvr {
 			apple,key-id = "PMVR";
 			label = "3.8 V Rail Power";
 		};
 
-		power-PHPC {
+		power-phpc {
 			apple,key-id = "PHPC";
 			label = "Heatpipe Power";
 		};
 
-		voltage-VD0R {
+		voltage-vd0r {
 			apple,key-id = "VD0R";
 			label = "AC Input Voltage";
 		};
 
-		voltage-SBAV {
+		voltage-sbav {
 			apple,key-id = "SBAV";
 			label = "Battery Voltage";
 		};
 
-		current-ID0R {
+		current-id0r {
 			apple,key-id = "ID0R";
 			label = "AC Input Current";
 		};
 	};
-};
-
-&wdt {
-	status = "okay";
 };
 
 /*
@@ -1089,6 +1022,26 @@
 		label = "spi2";
 		power-domains = <&ps_spi_p>;
 	};
+
+	ps_disp_cpu: power-controller@14000 {
+		compatible = "apple,t8152-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x14000 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "disp_cpu";
+		apple,firmware-owned;
+	};
+};
+
+&dcp_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_disp_cpu>;
+};
+
+&disp0_dart {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+	power-domains = <&ps_disp_cpu>;
 };
 
 /*
@@ -1224,6 +1177,73 @@
 					<0 0 0 4 &port02 0 0 0 3>;
 		};
 	};
+
+	/*
+	 * Internal display pipeline: iBoot leaves DCP running with its firmware
+	 * mapped through locked Gen3 display DARTs. The loader verifies those
+	 * mappings, publishes apple,firmware-uuid, apple,firmware-compat and
+	 * reserved-memory regions, and enables dcp, display, disp0-piodma,
+	 * and both DARTs atomically.
+	 */
+	/* disp0 reg[4] + 0x20000: PMC BWR agent 0 (DISP_INT) scratch slot. */
+	dcp_pmc: pmc-metadata@302820000 {
+		reg = <0x3 0x02820000 0x0 0x8>;
+		#apple,bw-scratch-cells = <3>;
+	};
+
+	dcp_mbox: mailbox@316020500 {
+		compatible = "apple,t8152-ascwrap-v8-mailbox";
+		reg = <0x3 0x16020500 0x0 0x80>;
+		interrupts = <AIC_IRQ 304 IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_IRQ 264 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "send-empty", "recv-not-empty";
+		#mbox-cells = <0>;
+	};
+
+	dcp: dcp@286e00000 {
+		compatible = "apple,t8152-dcp", "apple,dcp";
+		reg = <0x2 0x86e00000 0x0 0x74000>,
+		      <0x2 0x84000000 0x0 0xd14000>,
+		      <0x2 0x86240000 0x0 0x10000>,
+		      <0x2 0x863ac000 0x0 0x4000>,
+		      <0x2 0x86800000 0x0 0x7f4000>,
+		      <0x3 0x02800000 0x0 0x1d4000>,
+		      <0x2 0x86850000 0x0 0x4000>;
+		reg-names = "coproc", "disp-0", "disp-1", "disp-2",
+			    "disp-3", "disp-4", "iop-vbar";
+		mboxes = <&dcp_mbox>;
+		mbox-names = "mbox";
+		iommus = <&dcp_dart 23>;
+		power-domains = <&ps_disp_cpu>;
+		dma-coherent;
+		/* ADT pmgr bwr-agent DISP_INT (BIRQ 0x2b, agent 0 -> +0x20000). */
+		apple,bw-scratch = <&dcp_pmc 0 5 0>;
+		apple,clock-ids = <361 433>;
+		clocks = <&dcp_fw_clk361>, <&dcp_fw_clk433>;
+		clock-names = "firmware-0", "firmware-1";
+		apple,notch-height = <74>;
+		phandle = <&dcp>;
+		/* Required bus properties for 'piodma' subdevice iommu-addresses. */
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "disabled";
+
+		disp0_piodma: piodma {
+			iommus = <&disp0_dart 16>;
+			phandle = <&disp0_piodma>;
+			status = "disabled";
+		};
+
+		/* 14.2-inch 3024x1964 Liquid Retina XDR mini-LED panel. */
+		panel: panel {
+			compatible = "apple,panel-j804", "apple,panel-mini-led", "apple,panel";
+			width-mm = <302>;
+			height-mm = <196>;
+			adj-height-mm = <189>;
+			apple,max-brightness = <600>;
+		};
+	};
 };
 
 /*
@@ -1274,6 +1294,7 @@
 
 	sep: sep@28a600000 {
 		compatible = "apple,sep";
+		aurora,sep-handoff-version = <1>;
 		reg = <0x2 0x8a600000 0x0 0x74000>;
 		mboxes = <&sep_mbox>;
 		mbox-names = "mbox";
@@ -1325,6 +1346,8 @@
 
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j804-dcpext.dtsi"
+#include "t8152-j804-sleep.dtsi"
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 &stockholm {
 	enable-gpios = <&smc_pcio 2 GPIO_ACTIVE_HIGH>;

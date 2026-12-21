@@ -287,8 +287,10 @@ nvkm_falcon_fw_ctor_hs(const struct nvkm_falcon_fw_func *func, const char *name,
 		nvkm_firmware_put(blob);
 
 		ret = nvkm_firmware_load_name(subdev, bl, "", ver, &blob);
-		if (ret)
+		if (ret) {
+			nvkm_falcon_fw_dtor(fw);
 			return ret;
+		}
 
 		hdr = nvfw_bin_hdr(subdev, blob->data);
 		desc = nvfw_bl_desc(subdev, blob->data + hdr->header_offset);

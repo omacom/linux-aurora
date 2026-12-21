@@ -369,13 +369,18 @@ rejects unknown command kinds, duplicate descriptors, overlapping segments,
 sections and file regions; and validates symbols against the complete
 section-ordinal table. Tensor names, directions, normalized fp16 dimensions,
 overflow-checked strides and full batched spans must agree with their
-surfaces and buffer references. There must be at least one input and one
-output, with the single output last.
+surfaces and buffer references. Surfaces keep their segment order, inputs
+and outputs in any order. There must be at least one input and one output,
+and no more surfaces and outputs than the target allows: four and one on
+H15 and H16, 16 and 15 on H17. H16_LOAD without
+``DRM_ANE_H16_LOAD_SURFACES`` also refuses a program with more than four
+surfaces or more than one output. GET_CAPS reports the target's limits.
 
 The linear and scratch program descriptors have exact fixed fields and
-zero reserved bytes. All five 16-byte aperture records must equal whole
-surface segment bases in order, followed by the optional kernel base;
-reserved halves and unused records are zero. Interior, duplicate, reordered
+zero reserved bytes. One 16-byte aperture record per surface must equal the
+whole surface segment base in order, followed by the optional kernel base,
+and these records, from the first aperture slot on, must fit in the 64
+DMA slots. Reserved halves and unused records are zero. Interior, duplicate, reordered
 and scratch/text aperture addresses are refused. Task counts and word counts
 must agree with the independent stream walk. Relocations use the actual
 kernel section ordinal, unique bounded offsets and valid addends, and may
@@ -845,7 +850,7 @@ operation, procedure and text properties. The kernel imports the HWX once,
 validates it with the HWX and task-stream checks, and plans whole-segment
 mappings. Each region and each host-built section gets its own private
 mapping in a program window above the SHAREDMALLOC range. Only the output
-surface and scratch are device-writable. Userspace never supplies a DVA,
+surfaces and scratch are device-writable. Userspace never supplies a DVA,
 firmware ID, resource index or command. The LOAD_PROGRAM slots come from one
 table:
 
@@ -875,7 +880,7 @@ otherwise the ``__TEXT,__const`` constants, which macOS loads in every
 program.
 
 EXECUTE resources come from a kernel-owned map. The class follows the
-resource usage mapping (inputs 0, the output 1). Each descriptor names its
+resource usage mapping (inputs 0, outputs 1). Each descriptor names its
 buffer by the ID of the generic section that LOAD installs: generic entry
 k describes surface k in HWX surface order, and the kernel refuses a generic
 section whose count, direction, type or size disagrees with the program,
@@ -885,13 +890,13 @@ selector 1, value type 0 and the first pool DSID, 36. The scratch form sends
 none.
 
 Each H16_EXEC copies inputs into the private input mappings and does not
-touch the output mapping. The surfaces are zeroed at H16_LOAD and belong to
+touch the output mappings. The surfaces are zeroed at H16_LOAD and belong to
 one open file, so output bytes that the engine does not write keep the
 value of that file's previous execute. H16_EXEC then sends 0x002d with 0,
 keeps the request UUID pending before publishing EXECUTE on channel 7, and
 treats the channel-7 reply as transport acknowledgment only. Completion is
 a state-1 0x0300 report whose UUID, program, process and procedure IDs all
-match. Then 0x002d with 1 and a DMA read barrier precede the output copy. A
+match. Then 0x002d with 1 and a DMA read barrier precede the output copies. A
 state-2 report, a mismatched ID, a malformed report or a timeout
 quarantines the session. Reports with an unknown UUID never complete a
 request. Closing the file sends TERMINATE then UNLOAD. Mappings stay until

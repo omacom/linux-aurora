@@ -110,7 +110,7 @@ static int apple_psd_probe(struct platform_device *pdev)
 		psd->genpd.name = dev_name(dev);
 	psd->genpd.power_on = apple_psd_power_on;
 	psd->genpd.power_off = apple_psd_power_off;
-	psd->genpd.flags = GENPD_FLAG_IRQ_SAFE;
+	psd->genpd.flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_ACTIVE_WAKEUP;
 
 	if (of_property_read_bool(np, "apple,always-on")) {
 		psd->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
@@ -145,7 +145,7 @@ static struct platform_driver apple_psd_driver = {
 		.suppress_bind_attrs = true,
 	},
 };
-module_platform_driver(apple_psd_driver);
+builtin_platform_driver(apple_psd_driver);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple T8152 PMGR2 PSD power domains");

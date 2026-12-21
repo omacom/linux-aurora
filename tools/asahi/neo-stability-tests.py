@@ -79,8 +79,16 @@ static int devm_request_threaded_irq(struct device*d,int irq,int(*h)(int,void*),
  assert(h==dockchannel_rx_irq&&t==dockchannel_rx_irq_thread&&!strcmp(n,"apple-dockchannel-rx"));rx_irq_requested=irq;rx_flags=f;return 0;}
 enum dwc3_apple_state {DWC3_APPLE_PROBE_PENDING,DWC3_APPLE_NO_CABLE,DWC3_APPLE_HOST,DWC3_APPLE_DEVICE,DWC3_APPLE_SUSPENDED};
 #define DWC3_GCTL_PRTCAP_HOST 1
+#define DWC31_IP 0x3331
+#define DWC31_REVISION_190A 0x3139302aU
+#define DWC31_VERSIONTYPE_SO09 0x736f3039U
+#define DWC3_IP_IS(_ip) ((dwc)->ip == _ip##_IP)
+#define DWC3_VER_IS(_ip, _ver) (DWC3_IP_IS(_ip) && (dwc)->revision == _ip##_REVISION_##_ver)
+#define DWC3_VER_TYPE_IS_WITHIN(_ip, _ver, _from, _to) \
+ (DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
+  (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
 enum usb_device_speed {USB_SPEED_UNKNOWN,USB_SPEED_LOW,USB_SPEED_FULL,USB_SPEED_HIGH,USB_SPEED_WIRELESS,USB_SPEED_SUPER,USB_SPEED_SUPER_PLUS};
-struct dwc3 {int num_usb3_ports,num_usb2_ports;int usb3_generic_phy[2],usb2_generic_phy[2],usb3_phy,usb2_phy;int current_dr_role;bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable;enum usb_device_speed maximum_speed;};
+struct dwc3 {int num_usb3_ports,num_usb2_ports;int usb3_generic_phy[2],usb2_generic_phy[2],usb3_phy,usb2_phy;int current_dr_role;unsigned int ip,revision,version_type;bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;enum usb_device_speed maximum_speed;};
 struct dwc3_apple {struct device*dev;struct dwc3 dwc;int lock,reset;enum dwc3_apple_state state;bool fixed_hub,host_only,rpm_held,core_active,core_exit_pending,reset_pending,dt_dis_u3_susphy,sleep_ddr,sleep_gadget_off,sleep_dead;unsigned usb3_power_off_pending,usb2_power_off_pending;int usb2_phy;
  int sleep_pm_lock;enum dwc3_apple_sleep_phase sleep_phase;bool sleep_syscore;enum usb_device_speed maximum_speed;};
 static void apple_sleep_usb_slp_ddr(bool on){(void)on;}
@@ -139,7 +147,7 @@ static void rtnl_lock(void){assert(!rtnl_depth++);}
 static void rtnl_unlock(void){assert(rtnl_depth--==1);}
 static void wiphy_lock(struct wiphy*w){assert(rtnl_depth&& !wiphy_depth++);}
 static void wiphy_unlock(struct wiphy*w){assert(wiphy_depth--==1);}
-struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
+struct mt7932 {struct ieee80211_channel channels[MT7932_CHANNELS_2G],channels5[MT7932_CHANNELS_5G],channels6[MT7932_CHANNELS_6G];struct wiphy*wiphy;struct net_device*netdev;struct {struct device dev;}*pdev;struct mt7932_reg_snapshot reg_desired,reg_deferred;unsigned reg_generation,response_lock,startup_work;bool reg_pending,stopping,interface_registered,connecting,connected,disconnecting,reg_deferral,data_ready,six_ap_valid,roam_moving;int data_lock;int connect_error,assoc_start,assoc_done,discovery_done;struct {bool requested,filtering,match_enabled;} idle;uint64_t policy_disabled[(MT7932_CHANNELS+63)/64];};
 #define spin_lock(l) ((void)(l))
 #define spin_unlock(l) ((void)(l))
 static void mt_data_kick_locked(struct mt7932*m){assert(0 && "unexpected TX boundary");}

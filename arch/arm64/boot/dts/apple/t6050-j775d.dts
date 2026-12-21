@@ -10,7 +10,10 @@
 /dts-v1/;
 
 #include "t6050-ultra.dtsi"
+#define T6050_ATC2_USB4_ROUTER
+#include "t6050-atc2-usb4.dtsi"
 #include "t6050-studio-audio.dtsi"
+#include "t6050-j775d-front.dtsi"
 
 / {
 	compatible = "apple,j775d", "apple,t6050", "apple,arm-platform";
@@ -28,13 +31,20 @@
 		atcphy2 = &atc2_phy;
 		/* The same fills /arm-io/atc-phy1's (rear USB-C port 2, USB data). */
 		atcphy1 = &atc1_phy;
-		/* And rear port 4's and the front ports' (die 1), while their chains wait for the PHY. */
+		/* Rear port 4 and the two front ports (die 1). */
 		atcphy3 = &atc3_phy;
 		atcphy4 = &atc4_phy;
 		atcphy5 = &atc1_phy_die1;
-		/* Aura's ACIO tunable copy fills rear port 4's router (/arm-io/acio3) through these. */
+		/* Aura matches each router and NHI by the global ADT index. */
 		usb4-3-acio = &acio3;
 		usb4-3-nhi = &acio3_nhi;
+		usb4-3-pcie = &apciec3;
+		usb4-4-acio = &acio4;
+		usb4-4-nhi = &acio4_nhi;
+		usb4-4-pcie = &apciec4;
+		usb4-5-acio = &acio5;
+		usb4-5-nhi = &acio5_nhi;
+		usb4-5-pcie = &apciec5;
 		/* asahi-bless and the boot loader's dt_set_nvram find the partition by this alias */
 		nvram = &nvram;
 	};
@@ -94,6 +104,12 @@
  *
  * Port 0 carries the N1 (Wi-Fi and Bluetooth), described disabled until the boot loader trains
  * it (pci@0,0 below).
+ *
+ * Port 1 carries the SD card reader (t6050-sdreader.dtsi), as on the MacBook Pros. From this
+ * board's ADT: port1, phy1 and intr2axi1 are apcie0 reg[22], reg[24] and reg[25], its interrupt
+ * 1531 (apcie0 interrupts[1]). The kernel does not train it here: the bus it would number the
+ * port is port 3's. Like port 0, it stays disabled with its DART until a boot loader that powers
+ * and trains it enables both and renumbers the buses.
  */
 &pcie0 {
 	reg = <0x1c 0xb0000000 0x0 0x10000000>,
@@ -106,25 +122,31 @@
 	      <0x4 0x13024000 0x0 0x4000>,
 	      <0x4 0x10028000 0x0 0x8000>,
 	      <0x4 0x17010000 0x0 0x4000>,
-	      <0x4 0x10024000 0x0 0x4000>;
+	      <0x4 0x10024000 0x0 0x4000>,
+	      <0x4 0x11028000 0x0 0x8000>,
+	      <0x4 0x17014000 0x0 0x4000>,
+	      <0x4 0x11024000 0x0 0x4000>;
 	reg-names = "config", "rc", "port2", "phy2", "intr2axi2",
 		    "port3", "phy3", "intr2axi3",
-		    "port0", "phy0", "intr2axi0";
+		    "port0", "phy0", "intr2axi0",
+		    "port1", "phy1", "intr2axi1";
 	interrupts = <AIC_IRQ 0 1539 IRQ_TYPE_LEVEL_HIGH>,
 		     <AIC_IRQ 0 1547 IRQ_TYPE_LEVEL_HIGH>,
-		     <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>;
-	interrupt-names = "port2", "port3", "port0";
+		     <AIC_IRQ 0 1523 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1531 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "port2", "port3", "port0", "port1";
 
 	/*
 	 * The boot loader numbers port 2's secondary bus 1 and port 3's 2;
-	 * port 0's is 3 until a boot loader that trains it renumbers all three
-	 * in the PCI core's order. The N1's three functions are on DART
-	 * streams 1-3.
+	 * port 0's is 3 and port 1's 4 until a boot loader that trains them
+	 * renumbers all four in the PCI core's order. The N1's three functions
+	 * are on DART streams 1-3, the SD reader on stream 1.
 	 */
 	iommu-map = <0x100 &dart_apcie2 1 1>,
 		    <0x200 &dart_apcie3 1 1>,
-		    <0x300 &dart_apcie0 1 3>;
-	bus-range = <0 3>;
+		    <0x300 &dart_apcie0 1 3>,
+		    <0x400 &dart_apcie1 1 1>;
+	bus-range = <0 4>;
 
 	port03: pci@3,0 {
 		device_type = "pci";
@@ -202,17 +224,29 @@
 	};
 };
 
+#define T6050_SDREADER_BUS 4
+#include "t6050-sdreader.dtsi"
+
+/* Down at boot: a boot loader that powers and trains port 1 enables both */
+&port01 {
+	status = "disabled";
+};
+
+&dart_apcie1 {
+	status = "disabled";
+};
+
 /* The pins this board's nodes name, and no others */
 &pinctrl_ap {
 	/*
 	 * Every pin reads cleanly, but only
-	 * the pins a node in this file names are exposed: 80 (PCIe port 0's PERST#, ADT
-	 * pci-bridge0 function-perst), 106 (amp IRQ), 107 (amp shutdown), 134 (jack IRQ)
+	 * the pins a node in this file names are exposed: 80 and 81 (PCIe ports 0 and 1's
+	 * PERST#, ADT pci-bridge0 and pci-bridge1 function-perst), 106 (amp IRQ), 107 (amp shutdown), 134 (jack IRQ)
 	 * and 139 (jack codec reset), from the ADT's audio-speaker and audio-codec-output.
 	 * A reserved line cannot be requested (gpiolib answers -EINVAL), so a node that
 	 * names a new pin of pinctrl_ap opens it here too.
 	 */
-	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 4>, <140 81>;
+	gpio-reserved-ranges = <0 80>, <82 24>, <108 26>, <135 4>, <140 81>;
 };
 
 /*
@@ -245,8 +279,8 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
-		/* Single-wire, as on T8132's J713: no quad-enable status write at probe */
-		spi-rx-bus-width = <1>;
+		/* Dual-IO 1-1-2 reads (0x3B), as on T8132/T8140: no QE status write at probe */
+		spi-rx-bus-width = <2>;
 		spi-tx-bus-width = <1>;
 
 		partitions {
@@ -353,6 +387,13 @@
 						remote-endpoint = <&atc4_phy_ep>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					hpm4_tbt: endpoint {
+						remote-endpoint = <&acio4_tbt>;
+					};
+				};
 			};
 		};
 	};
@@ -385,6 +426,13 @@
 						remote-endpoint = <&atc5_phy_ep>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					hpm5_tbt: endpoint {
+						remote-endpoint = <&acio5_tbt>;
+					};
+				};
 			};
 		};
 	};
@@ -392,6 +440,11 @@
 
 /* Rear USB-C port 4 (HPM3, "back-left"): ATC3, and its USB4/Thunderbolt router */
 &atc3_phy {
+	power-domains = <&ps_atc3_usb_aon>, <&ps_atc3_common>, <&ps_atc3_phymxwrap>,
+			<&ps_atc3_usb>, <&ps_atc3_common_dp_0>, <&ps_atc3_common_dp_1>,
+			<&ps_atc3_common_dp_2>, <&ps_atc3_common_dp_3>;
+	power-domain-names = "usb-aon", "common", "wrapper", "usb", "dp0", "dp1", "dp2", "dp3";
+
 	port {
 		atc3_phy_ep: endpoint {
 			remote-endpoint = <&hpm3_ss>;
@@ -407,7 +460,19 @@
 	};
 };
 
+&acio3_mbox {
+	status = "okay";
+};
+
 &acio3 {
+	power-domains = <&ps_atc3_cio>, <&ps_atc3_cio_pcie>, <&ps_atc3_cio_usb>,
+			<&ps_atc3_cio_auss>, <&ps_atc3_pcie>;
+	apple,pcie-tunnel = <&acio3_pcie_tunnel>;
+	interrupts = <AIC_IRQ 0 1699 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1700 IRQ_TYPE_LEVEL_HIGH>,
+		     <AIC_IRQ 0 1705 IRQ_TYPE_LEVEL_HIGH>, <AIC_IRQ 0 1706 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "dpin0", "dpin1", "dpin2", "dpin3";
+	status = "okay";
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -417,6 +482,81 @@
 			usb4_3_ep: endpoint {
 				remote-endpoint = <&hpm3_tbt>;
 			};
+		};
+	};
+};
+
+/*
+ * ATC3 shares the LIOA window with its PHY, which owns the mapping.
+ * The PCIe-C host uses vectors 224-255 of the die 0 MSI window.
+ */
+/ {
+	acio3_pcie_tunnel: pcie-tunnel-3 {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		nonposted-mmio;
+
+		apciec3_dart: iommu@38c000000 {
+			compatible = "apple,t6050-dart", "apple,t8110-dart";
+			reg = <0x3 0x8c000000 0x0 0x20000>;
+			interrupts = <AIC_IRQ 0 1502 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc3_pcie>;
+			#iommu-cells = <1>;
+			apple,bypass-sids = <253 255>;
+			apple,full-error-reporting;
+			apple,ctc-flush;
+		};
+
+		apciec3: pcie@1c80000000 {
+			compatible = "apple,t6050-pciec";
+			device_type = "pci";
+			reg = <0x1c 0x80000000 0x0 0x10000000>,
+			      <0x3 0x8c034000 0x0 0x4000>, <0x3 0x8c020000 0x0 0x8000>,
+			      <0x3 0x8c038000 0x0 0x4000>, <0x3 0x8c060000 0x0 0x4000>,
+			      <0x3 0x8c02c000 0x0 0x4000>, <0x3 0x8c028000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "fabric", "debug", "ltssm", "intr2axi";
+			interrupts = <AIC_IRQ 0 1501 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_atc3_pcie>;
+			apple,pciec-kernel-init;
+			msi-controller;
+			msi-parent = <&apciec3>;
+			msi-ranges = <&aic AIC_IRQ 0 2048 IRQ_TYPE_EDGE_RISING 32>;
+			apple,msi-vector-base = <224>;
+
+			iommu-map = <0x0 &apciec3_dart 0x0 0x40>;
+			iommu-map-mask = <0x3f>;
+			linux,pci-domain = <4>;
+			bus-range = <0x0 0x7f>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x14 0x0 0x14 0x0 0x2 0x0>,
+				 <0x02000000 0x0 0x00100000 0x16 0x00100000 0x0 0x3ff00000>,
+				 <0x42000000 0x0 0x40000000 0x16 0x40000000 0x0 0x40000000>;
+
+			apciec3_port: pci@0,0 {
+				device_type = "pci";
+				reg = <0x0 0x0 0x0 0x0 0x0>;
+				external-facing;
+				#address-cells = <3>;
+				#size-cells = <2>;
+				ranges;
+				interrupt-controller;
+				#interrupt-cells = <1>;
+				interrupt-map-mask = <0 0 0 7>;
+				interrupt-map = <0 0 0 1 &apciec3_port 0 0 0 0>,
+						<0 0 0 2 &apciec3_port 0 0 0 1>,
+						<0 0 0 3 &apciec3_port 0 0 0 2>,
+						<0 0 0 4 &apciec3_port 0 0 0 3>;
+			};
+		};
+
+		apciec3_piodma: dma@38c068000 {
+			compatible = "apple,t6050-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x3 0x8c068000 0x0 0x4000>, <0x3 0x8c06c000 0x0 0x4000>,
+			      <0x3 0x8c070000 0x0 0x4000>, <0x3 0x8c03c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 0 1503 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&apciec3_dart 254>;
 		};
 	};
 };
@@ -535,13 +675,13 @@
  * dart-acio0-3 and apciec0-3 have the J775c's interrupts, and the T6050 boards' router, NHI, DART
  * and tunnel tunables and host DROM body are the same on every board checked. Rear port 1's PHY
  * gets its tables from the boot loader on a normal boot (aura#574). The CIO RX_TOP values are not
- * in hand for this board and are left unset. Rear port 3's router waits for aura's dcpext0
- * display handoff, which enables that port's USB chain; rear port 4's (acio3, hpm3) for its own
- * port check.
+ * in hand for this board and are left unset.
  */
-#include "t6050-j714s-left-usb4.dtsi"
-#include "t6050-atc1-dp-tunnel.dtsi"
-#include "t6050-atc0-enable.dtsi"
+#include "t6050-desktop-usb4.dtsi"
+
+&atc0_typec {
+	label = "USB-C Back-right";
+};
 
 &atc0_phy {
 	/delete-property/ apple,tunable-lane0-rx-top-cio;
@@ -553,11 +693,54 @@
 	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
-/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
-&pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+&ps_atc3_cio {
+	status = "okay";
 };
 
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&ps_atc3_cio_auss {
+	status = "okay";
+};
+
+&ps_atc3_pcie {
+	power-domains = <&ps_atc3_common>, <&ps_atc3_usb_aon>;
+	status = "okay";
+};
+
+&ps_atc3_common_dp_0 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_1 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_2 {
+	status = "okay";
+};
+
+&ps_atc3_common_dp_3 {
+	status = "okay";
+};
+
+&atc3_dpxbar {
+	status = "okay";
+};
+
+/* HDMI hotplug on AOP GPIO 14 and LSTX on 77, 79, 81 and 83 for acio0..3. */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 1>, <84 1>;
+};
+
+/* The SD card reader DART's power states (t6050-sdreader.dtsi) */
+#include "t6050-sdreader-power.dtsi"
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */
 &aop_spmi0 {
 	status = "okay";

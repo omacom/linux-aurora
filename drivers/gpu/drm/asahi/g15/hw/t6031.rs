@@ -124,6 +124,8 @@ pub(crate) const LAYOUT: Layout = Layout {
     iomaps: &IOMAPS,
     record_slots: &RECORD_SLOTS,
     record_empty_writable: &RECORD_EMPTY_WRITABLE,
+    // The 2419 G15C render path drew mesh-only and task/mesh renders on a J516C.
+    mesh_output: true,
 };
 
 /// What iBoot writes into the macOS 14.x G15C b000 TEXT (RTKit-2419.140.12, LC_UUID

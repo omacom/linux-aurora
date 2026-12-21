@@ -24,6 +24,7 @@ properties:
           - apple,t8103-battery-monitor
           - apple,t6000-battery-monitor
           - apple,t6041-battery-monitor
+          - apple,t8122-battery-monitor
           - apple,t8140-battery-monitor
           - apple,t8142-battery-monitor
       - const: apple,battery-monitor

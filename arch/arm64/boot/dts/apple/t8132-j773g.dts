@@ -250,9 +250,33 @@
 /*
  * ADT /arm-io/dp2hdmi-gpio0: hdmi_hpd on AOP GPIO 41, hdmi_pwr_en on SMC
  * gP0f and dp2hdmi_pwr_en on SMC gP1a (the J575c's rails). No Type-C route:
- * dcpext0 drives only this port.
+ * dcpext0 drives only this port. With the rear Type-C crossbars wired to
+ * dcpext0 as well, its firmware offers DCPDP2XService instead of the PS190
+ * converter's service, and the HDMI link never trains (DPTX link fault 22,
+ * device not responding, then -110), so HDMI stays dark.
  */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+
+	pmp_report_dispext1: report@11 {
+		compatible = "apple,t6000-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-dispext1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu>;
+		apple,always-on;
+	};
+};
+
 &dcpext0 {
+	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,display-power = <&dcp_power>;
 	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,connector-type = "HDMI-A";
@@ -305,6 +329,7 @@
  * validating the live handoff. The display gate then enables its chain.
  */
 &dcpext1 {
+	apple,pmp-report = <&pmp_report_dispext1>;
 	apple,display-power = <&dcp_power>;
 	apple,connector-type = "USB-C";
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
@@ -438,6 +463,15 @@
 	status = "okay";
 };
 
+/*
+ * Back Middle and Back Right's port controllers are told the system's power state around a
+ * firmware-driven suspend (SSPS S3 before it, S0 after), as the port controllers are on the
+ * boards of every other SoC family. Back Left's is left out until a row covers it.
+ */
+&hpm0 {
+	apple,sleep-ssps;
+};
+
 &typec0 {
 	label = "USB-C Back Middle";
 
@@ -474,6 +508,7 @@
 			     <71 IRQ_TYPE_EDGE_RISING>;
 		interrupt-names = "irq", "sleep", "wake";
 		wakeup-source;
+		apple,sleep-ssps;
 
 		typec3: connector {
 			compatible = "usb-c-connector";
@@ -681,17 +716,6 @@
 };
 
 &dart_apcie2 {
-	status = "okay";
-};
-
-/*
- * Unlike the T8132 laptops (which place dart_apcie0 above 1 TiB via
- * apple,dma-range), J773g keeps dart_apcie0 in the default low aperture,
- * within the 36-bit IOVA limit enforced by apple-piodma's 4-word request
- * packet (APPLE_PIODMA_PACKET_MASK in drivers/dma/apple-piodma.c)
- * regardless of apple,address-bits = <42>.
- */
-&apcie0_piodma {
 	status = "okay";
 };
 

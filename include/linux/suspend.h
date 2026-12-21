@@ -212,6 +212,7 @@ static inline void pm_set_suspend_fallback_s2idle(void)
 }
 
 void pm_consume_dark_wake(void);
+bool pm_dark_wake_window(void);
 
 /**
  * pm_suspend_via_firmware - Check if platform firmware will suspend the system.
@@ -356,6 +357,7 @@ static inline bool pm_suspend_no_platform(void) { return false; }
 static inline void pm_set_dark_wake_irq(unsigned int irq) {}
 static inline void pm_set_dark_wake(void) {}
 static inline void pm_consume_dark_wake(void) {}
+static inline bool pm_dark_wake_window(void) { return false; }
 static inline bool pm_dark_wake(void) { return false; }
 static inline void pm_set_suspend_fallback_s2idle(void) {}
 static inline bool pm_suspend_fallback_s2idle(void) { return false; }

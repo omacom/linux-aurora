@@ -91,6 +91,9 @@ extern const struct nvkm_falcon_fw_func gm200_acr_unload_0;
 extern const struct nvkm_falcon_fw_func gm20b_acr_load_0;
 
 int gp102_acr_load_setup(struct nvkm_falcon_fw *);
+int gp102_acr_hsfw_ctor_v1(struct nvkm_acr *acr, const char *bl, const char *fw,
+			   const char *name, int ver,
+			   const struct nvkm_acr_hsf_fwif *fwif);
 
 extern const struct nvkm_falcon_fw_func gp108_acr_load_0;
 
@@ -107,6 +110,7 @@ struct nvkm_acr_lsf {
 	const struct nvkm_acr_lsf_func *func;
 	struct nvkm_falcon *falcon;
 	enum nvkm_acr_lsf_id id;
+	u32 img; /* Offset of the image in WPR. */
 	struct list_head head;
 };
 

@@ -1289,6 +1289,33 @@ static int smaps_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	pte_t *pte;
 	spinlock_t *ptl;
 
+#ifdef CONFIG_MM_SUBPAGE_PMD
+	if (mm_page_size(vma->vm_mm) == SZ_4K && pmd_trans_huge(pmdp_get_lockless(pmd))) {
+		struct mem_size_stats *mss = walk->private;
+		unsigned long size = end - addr;
+		struct folio *folio;
+		pmd_t entry;
+
+		ptl = pmd_lock(vma->vm_mm, pmd);
+		entry = pmdp_get(pmd);
+		if (!pmd_trans_huge(entry)) {
+			spin_unlock(ptl);
+			walk->action = ACTION_AGAIN;
+			return 0;
+		}
+		/* Blocks are exclusive until demotion for fork or sharing. */
+		folio = pmd_folio(entry);
+		mss->resident += size;
+		mss->anonymous += size;
+		mss->anonymous_thp += size;
+		if (pmd_young(entry) || folio_test_young(folio) || folio_test_referenced(folio))
+			mss->referenced += size;
+		smaps_page_accumulate(mss, folio, size, size << PSS_SHIFT, pmd_dirty(entry),
+				      vma->vm_flags & VM_LOCKED, true);
+		spin_unlock(ptl);
+		goto out;
+	}
+#endif
 	ptl = pmd_trans_huge_lock(pmd, vma);
 	if (ptl) {
 		smaps_pmd_entry(pmd, addr, walk);
@@ -1449,12 +1476,14 @@ static int smaps_hugetlb_range(pte_t *pte, unsigned long hmask,
 
 static const struct mm_walk_ops smaps_walk_ops = {
 	.pmd_entry		= smaps_pte_range,
+	.handles_subpage_pmd	= true,
 	.hugetlb_entry		= smaps_hugetlb_range,
 	.walk_lock		= PGWALK_RDLOCK,
 };
 
 static const struct mm_walk_ops smaps_shmem_walk_ops = {
 	.pmd_entry		= smaps_pte_range,
+	.handles_subpage_pmd	= true,
 	.hugetlb_entry		= smaps_hugetlb_range,
 	.pte_hole		= smaps_pte_hole,
 	.walk_lock		= PGWALK_RDLOCK,
@@ -1464,12 +1493,14 @@ static const struct mm_walk_ops smaps_shmem_walk_ops = {
 
 static const struct mm_walk_ops smaps_walk_vma_lock_ops = {
 	.pmd_entry		= smaps_pte_range,
+	.handles_subpage_pmd	= true,
 	.hugetlb_entry		= smaps_hugetlb_range,
 	.walk_lock		= PGWALK_VMA_RDLOCK_VERIFY,
 };
 
 static const struct mm_walk_ops smaps_shmem_walk_vma_lock_ops = {
 	.pmd_entry		= smaps_pte_range,
+	.handles_subpage_pmd	= true,
 	.hugetlb_entry		= smaps_hugetlb_range,
 	.pte_hole		= smaps_pte_hole,
 	.walk_lock		= PGWALK_VMA_RDLOCK_VERIFY,

@@ -547,6 +547,7 @@ int spmi_controller_add(struct spmi_controller *ctrl)
 	ret = device_add(&ctrl->dev);
 	if (ret)
 		return ret;
+	device_enable_async_suspend(&ctrl->dev);
 
 	if (IS_ENABLED(CONFIG_OF))
 		of_spmi_register_devices(ctrl);

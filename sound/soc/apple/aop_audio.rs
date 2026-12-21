@@ -579,6 +579,8 @@ struct SndSocAopData {
     hwdata: &'static SndSocAopHwConfig,
     /// Array captures open now (each holds the 'pwrd' state it set at open).
     open_streams: Atomic<u32>,
+    /// PCM 0's single capture substream has a cyclic transfer paused for resume.
+    dma_paused: AtomicFlag,
     /// The display confirmed the array's indicator and it is not released
     /// yet. Stays set while the firmware may still run the array.
     indicator_held: AtomicFlag,
@@ -671,6 +673,7 @@ impl SndSocAopData {
                 hwdata,
                 pstate_cookie: Atomic::new(1),
                 open_streams: Atomic::new(0),
+                dma_paused: AtomicFlag::new(false),
                 indicator_held: AtomicFlag::new(false),
                 regate: AtomicFlag::new(false),
                 stop_unconfirmed: AtomicFlag::new(false),
@@ -951,10 +954,41 @@ unsafe fn dmaengine_slave_config(
     }
 }
 
+/// ALSA skips the STOP trigger when preparing or dropping a suspended
+/// stream. ADMAC keeps the paused transfer current for RESUME, so a new
+/// START would queue behind it forever. Retire it in sleepable context
+/// before a fresh prepare or a change of buffer. A real RESUME skips these
+/// callbacks and continues the same transfer.
+unsafe extern "C" fn aop_pcm_discard_pause(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: the PCM owns its private data and DMA channel from open to close.
+    let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
+    if !data.dma_paused.load(Acquire) {
+        return 0;
+    }
+    // SAFETY: ALSA serializes these callbacks against starting the substream.
+    let ret = unsafe {
+        bindings::snd_dmaengine_pcm_trigger(substream, bindings::SNDRV_PCM_TRIGGER_STOP as i32)
+    };
+    if ret < 0 {
+        return ret;
+    }
+    // SAFETY: the asynchronous stop above must complete before reusing the channel.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) };
+    if ret == 0 {
+        data.dma_paused.store(false, Release);
+    }
+    ret
+}
+
 unsafe extern "C" fn aop_hw_params(
     substream: *mut bindings::snd_pcm_substream,
     params: *mut bindings::snd_pcm_hw_params,
 ) -> i32 {
+    // A drop can be followed directly by hw_params without hw_free.
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
     let mut slave_config = bindings::dma_slave_config::default();
     let ret =
@@ -1095,6 +1129,10 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
 /// indicator first, then `'pwrd'`. Another refusal is not an error: trigger
 /// START refuses the stream.
 unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
     let _power = data.power.lock();
     if !data.deferred.load(Acquire) {
@@ -1130,7 +1168,21 @@ unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream
             _ => 0,
         };
     }
-    unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+    // SAFETY: ALSA holds the stream lock and the runtime is live for this trigger.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
+    if ret == 0 {
+        // A stream already paused at suspend gets no SUSPEND trigger.
+        let paused = match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_PAUSE_PUSH => true,
+            bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                // SAFETY: the runtime's negotiated capabilities are stable under the lock.
+                unsafe { (*(*substream).runtime).info & bindings::SNDRV_PCM_INFO_PAUSE != 0 }
+            }
+            _ => false,
+        };
+        data.dma_paused.store(paused, Release);
+    }
+    ret
 }
 
 unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
@@ -1138,6 +1190,7 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     // ALSA discards close's error and detaches the runtime. Its host DMA
     // callbacks must be drained before a firmware RPC can fail or time out.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    data.dma_paused.store(false, Release);
     if ret != 0 {
         dev_err!(data.dev, "Unable to close channel");
         return ret;
@@ -1188,7 +1241,7 @@ impl SndSocAopDriver {
         pointer: Some(bindings::snd_dmaengine_pcm_pointer),
         ioctl: None,
         hw_params: Some(aop_hw_params),
-        hw_free: None,
+        hw_free: Some(aop_pcm_discard_pause),
         sync_stop: Some(bindings::snd_dmaengine_pcm_sync_stop),
         get_time_info: None,
         fill_silence: None,

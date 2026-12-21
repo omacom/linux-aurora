@@ -35,6 +35,19 @@ pub(crate) fn qualify(dev: &device::Device, adt: &GpuAdt) -> Result<Performance>
             performance.voltage[i],
             performance.sram[i]
         );
+        for (cluster, v) in performance.clusters[..performance.tables - 1]
+            .iter()
+            .enumerate()
+        {
+            dev_info!(
+                dev,
+                "GPU ADT DVFS S{}: cluster {} core={} mV SRAM={} mV\n",
+                i,
+                cluster + 1,
+                v.voltage[i],
+                v.sram[i]
+            );
+        }
     }
     Ok(performance)
 }

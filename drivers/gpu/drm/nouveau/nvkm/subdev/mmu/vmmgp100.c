@@ -22,6 +22,7 @@
 #include "vmm.h"
 
 #include <subdev/fb.h>
+#include <subdev/ltc.h>
 #include <subdev/timer.h>
 #include <engine/gr.h>
 
@@ -419,6 +420,38 @@ gp100_vmm_desc_12[] = {
 	{}
 };
 
+static bool
+gp100_vmm_cbc_clear_mem(struct nvkm_device *device, struct nvkm_vmm_map *map)
+{
+	struct nvkm_ltc *ltc = device->ltc;
+	struct nvkm_mm_node *n;
+
+	if (!ltc || !ltc->cbc_ready || !map->mem || !map->memory)
+		return false;
+
+	for (n = map->mem; n; n = n->next) {
+		u64 base = (u64)n->offset << NVKM_RAM_MM_SHIFT;
+		u64 len  = (u64)n->length << NVKM_RAM_MM_SHIFT;
+		u64 last = len ? (1ULL + ((base + len - 1) >> 16)) : 0;
+
+		if (!len || last >= ltc->num_tags)
+			return false;
+	}
+
+	if (!atomic_xchg(&map->memory->cbc_cleared, 1)) {
+		for (n = map->mem; n; n = n->next) {
+			u64 base = (u64)n->offset << NVKM_RAM_MM_SHIFT;
+			u64 len  = (u64)n->length << NVKM_RAM_MM_SHIFT;
+			u32 first = 1U + (u32)(base >> 16);
+			u32 last  = 1U + (u32)((base + len - 1) >> 16);
+
+			nvkm_ltc_tags_clear(device, first, last - first + 1);
+		}
+	}
+
+	return true;
+}
+
 int
 gp100_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
 		struct nvkm_vmm_map *map)
@@ -469,9 +502,9 @@ gp100_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
 	if (kindm[kind] != kind) {
 		struct nvkm_device *device = vmm->mmu->subdev.device;
 
-		/* Compression is only supported when using GSP-RM, as
-		 * PMU firmware is required in order to initialise the
-		 * compbit backing store.
+		/* Compression is supported either when using GSP-RM or when
+		 * PMU LS firmware has initialised the Pascal LTC compbit
+		 * backing store.
 		 */
 		if (nvkm_gsp_rm(device->gsp)) {
 			/* Turing GPUs require PTE_COMPTAGLINE to be filled,
@@ -481,6 +514,12 @@ gp100_vmm_valid(struct nvkm_vmm *vmm, void *argv, u32 argc,
 				map->ctag  = gp100_vmm_pte_comptagline_incr(1 << map->page->shift);
 				map->next |= map->ctag;
 			}
+		} else if (aper == 0 && (page->type & NVKM_VMM_PAGE_COMP) &&
+			   gp100_vmm_cbc_clear_mem(device, map)) {
+			VMM_DEBUG(vmm, "CBC map kind=%02x shift=%u",
+				  kind, page->shift);
+			map->ctag  = gp100_vmm_pte_comptagline_incr(1 << map->page->shift);
+			map->next |= map->ctag;
 		} else {
 			/* Revert to non-compressed kind. */
 			kind = kindm[kind];
@@ -610,6 +649,26 @@ gp100_vmm = {
 	}
 };
 
+static const struct nvkm_vmm_func
+gp100_vmm_comp = {
+	.join = gp100_vmm_join,
+	.part = gf100_vmm_part,
+	.aper = gf100_vmm_aper,
+	.valid = gp100_vmm_valid,
+	.flush = gp100_vmm_flush,
+	.mthd = gp100_vmm_mthd,
+	.invalidate_pdb = gp100_vmm_invalidate_pdb,
+	.page = {
+		{ 47, &gp100_vmm_desc_16[4], NVKM_VMM_PAGE_Sxxx },
+		{ 38, &gp100_vmm_desc_16[3], NVKM_VMM_PAGE_Sxxx },
+		{ 29, &gp100_vmm_desc_16[2], NVKM_VMM_PAGE_Sxxx },
+		{ 21, &gp100_vmm_desc_16[1], NVKM_VMM_PAGE_SVxC },
+		{ 16, &gp100_vmm_desc_16[0], NVKM_VMM_PAGE_SVxC },
+		{ 12, &gp100_vmm_desc_12[0], NVKM_VMM_PAGE_SVHx },
+		{}
+	}
+};
+
 int
 gp100_vmm_new_(const struct nvkm_vmm_func *func,
 	       struct nvkm_mmu *mmu, bool managed, u64 addr, u64 size,
@@ -644,6 +703,11 @@ gp100_vmm_new(struct nvkm_mmu *mmu, bool managed, u64 addr, u64 size,
 	      void *argv, u32 argc, struct lock_class_key *key,
 	      const char *name, struct nvkm_vmm **pvmm)
 {
-	return gp100_vmm_new_(&gp100_vmm, mmu, managed, addr, size,
+	struct nvkm_device *device = mmu->subdev.device;
+	const struct nvkm_vmm_func *func =
+		(device->ltc && device->ltc->cbc_ready) ? &gp100_vmm_comp
+							: &gp100_vmm;
+
+	return gp100_vmm_new_(func, mmu, managed, addr, size,
 			      argv, argc, key, name, pvmm);
 }

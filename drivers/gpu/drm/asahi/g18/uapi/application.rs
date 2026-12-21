@@ -57,8 +57,11 @@ pub(crate) const G18_MAIN_TILE_FLAGS: u64 = 0xc0_0000;
 const RENDER_PROCESS_EMPTY_TILES: u32 = 1 << 1;
 const RENDER_RSRC_SPEC_HI: u32 = 1 << 4;
 const RENDER_DBIAS_IS_INT: u32 = 1 << 18;
-const G18_RENDER_FLAGS: u32 =
-    RENDER_PROCESS_EMPTY_TILES | RENDER_RSRC_SPEC_HI | RENDER_DBIAS_IS_INT;
+const RENDER_FRAGMENT_BARRIERS: u32 = g17_uapi::RENDER_FRAGMENT_BARRIERS;
+const G18_RENDER_FLAGS: u32 = RENDER_PROCESS_EMPTY_TILES
+    | RENDER_RSRC_SPEC_HI
+    | RENDER_DBIAS_IS_INT
+    | RENDER_FRAGMENT_BARRIERS;
 // ZLS control: stencil load (14) / store (18), stencil compression (4, 8),
 // depth load (15) / store (19), depth format (25-26: 0 = Z32F, 2 = Z16).
 const ZLS_STENCIL_TRANSFER: u64 = (1 << 14) | (1 << 18);
@@ -569,6 +572,28 @@ pub(crate) fn translate_g18_render_admitting<A: g17_uapi::GpuAddressSpace>(
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub(crate) struct G18RenderRetirement {
     pub(crate) stage_ticks: Option<[u64; 4]>,
+}
+
+/// Qualify firmware-written render stage timestamps
+/// `[ta_start, ta_end, frag_start, frag_end]` against non-zero and monotonic
+/// stage bounds. Fails closed to `None` if either stage is missing or reversed.
+pub(crate) const fn qualify_render_stage_ticks(raw: [u64; 4]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] && raw[2] != 0 && raw[3] >= raw[2] {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Qualify firmware-written compute timestamps `[start, end]`, returning
+/// `[start, end, start, end]` so both `[0..2]` and `[0, _, _, 3]` unpack to
+/// `[start, end]`. Fails closed to `None` if zero or reversed.
+pub(crate) const fn qualify_compute_stage_ticks(raw: [u64; 2]) -> Option<[u64; 4]> {
+    if raw[0] != 0 && raw[1] >= raw[0] {
+        Some([raw[0], raw[1], raw[0], raw[1]])
+    } else {
+        None
+    }
 }
 
 /// The job boundary. The conductor implements this over the G18 render

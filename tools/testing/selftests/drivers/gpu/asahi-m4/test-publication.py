@@ -165,6 +165,10 @@ assert publish_prefix_body_fn.index('self.engine.stats.fs_order =') > _ta_pub
 assert 'msaa' not in publish_prefix_body_fn and 'msaa' not in can_queue_behind_fn
 assert 'earliest_unfinished_ta_draw' not in source and 'rearm_ta_threshold' not in source
 assert 'let pipe_fold_cap = if heavy_compute && c_waits == [None; sizes::COMPUTE_PIPES]' in publish_prefix_body_fn, 'pipe_fold_cap must only apply to heavy barrier-free compute'
+assert 'let mut compute_ts_floor = self.compute_horizon_timestamp_floor(&job.queue);' in publish_prefix_body_fn
+assert publish_prefix_body_fn.count('if f.has_timestamps {') >= 3, 'publish_prefix_body must track intra-flight f.has_timestamps after head, base-job fold, and pending-job fold'
+assert 'job.can_fold_horizon_cmd(end, next_seq, compute_wait_cap, compute_ts_floor)' in publish_prefix_body_fn
+assert 'j2.can_fold_horizon_job(' in publish_prefix_body_fn and 'compute_ts_floor,' in publish_prefix_body_fn
 
 
 # The final boot control (`run` in boot.rs) and the compute UMA idle check read one GPU power
@@ -205,6 +209,8 @@ harness = r'''
 #![allow(dead_code, unused_variables)]
 #[path = "__USAGE__"]
 mod usage;
+#[path = "__POLICY__"]
+mod policy;
 pub mod g17 { pub mod status { #[derive(Default, Clone, Debug, PartialEq, Eq)] pub struct VmStatus; } }
 use std::sync::{Arc, atomic::{AtomicU32,AtomicU64,AtomicBool,Ordering}};
 use std::collections::VecDeque;
@@ -214,8 +220,8 @@ type Result<T=()> = std::result::Result<T,Error>;
 macro_rules! dev_err {($($argument:tt)*)=>{()};}
 __PUBLICATION_ERROR__
 #[derive(Copy,Clone,Debug,PartialEq,Eq)]enum Channel { Ta = 0, Fs = 1, Compute = 2 }
-#[derive(Copy,Clone)]struct ComputeCommand { query_access: bool, rt: bool }
-impl ComputeCommand { fn is_rt(&self) -> bool { self.rt } }
+#[derive(Copy,Clone)]struct ComputeCommand { query_access: bool, rt: bool, has_timestamps: bool }
+impl ComputeCommand { fn is_rt(&self) -> bool { self.rt } fn has_timestamps(&self) -> bool { self.has_timestamps } }
 #[derive(Copy,Clone)]struct RenderCommand;
 impl RenderCommand{fn mesh_output(&self)->bool{false}}
 #[derive(Copy,Clone)]enum Command { Compute(ComputeCommand), Render(RenderCommand) }
@@ -370,9 +376,69 @@ mod boundary {
     }
 }
 struct Stage{result:Result,visible:bool}
-// Record the CLPC work boundary without running the power governor or transport.
-#[derive(Default)]struct Power{work:Vec<bool>,publications:usize}
-impl Power{fn report_work(&mut self,in_flight:bool){self.work.push(in_flight);}fn report_publishing(&mut self){self.publications+=1;}}
+// Record the CLPC work boundary and optional production thermal-policy probe.
+struct ThermalProbe {
+    zone_backstop: policy::ZoneBackstop,
+    utilization: policy::Governor,
+    last_sample_ns: Option<u64>,
+    effective: u32,
+    selectors: [u32; 3],
+    wmb_done: bool,
+    service_calls: u32,
+    fail_service: Option<Error>,
+    zone_seq: u64,
+    zone_ns: u64,
+    zone_mc: i64,
+    zone_limits: Option<policy::ZoneLimits>,
+    zone_err: Option<Error>,
+    zone_reconfirm: bool,
+    observed_at_publish: Vec<(u32, [u32; 3], bool)>,
+    events: Vec<&'static str>,
+}
+impl ThermalProbe {
+    fn new() -> Self {
+        Self {
+            zone_backstop: policy::ZoneBackstop::new(),
+            utilization: policy::Governor::new(),
+            last_sample_ns: None,
+            effective: 1,
+            selectors: [100; 3],
+            wmb_done: true,
+            service_calls: 0,
+            fail_service: None,
+            zone_seq: 0,
+            zone_ns: 0,
+            zone_mc: 0,
+            zone_limits: None,
+            zone_err: None,
+            zone_reconfirm: false,
+            observed_at_publish: vec![],
+            events: vec![],
+        }
+    }
+}
+#[derive(Default)]
+struct Power {
+    work: Vec<bool>,
+    publications: usize,
+    thermal: Option<ThermalProbe>,
+}
+impl Power {
+    fn sample_due(&self, now: u64) -> bool {
+        self.thermal
+            .as_ref()
+            .is_some_and(|t| policy::read_due(t.last_sample_ns, now))
+    }
+    fn report_work(&mut self, in_flight: bool) {
+        self.work.push(in_flight);
+    }
+    fn report_publishing(&mut self) {
+        self.publications += 1;
+        if let Some(t) = self.thermal.as_mut() {
+            t.events.push("report_publishing");
+        }
+    }
+}
 struct Firmware{
     session:Session,objects:Checks,recovery:Recovery,engine:Engine,slots:Slots,pools:Pools,power:Power,
     unavailable:Vec<(usize,Error)>,stages:VecDeque<Stage>,retained:Vec<u32>,attempted:Vec<u32>,fail_stops:u32,
@@ -403,7 +469,49 @@ impl Firmware {
         if self.block_compute_behind&&matches!(command(job,job.progress.sent()),Some(Command::Compute(_))){return false;}
         true
     }
-    fn service_power(&self)->Result{Ok(())}
+    fn service_power(&mut self)->Result{
+        const ASAHI_G16_ZONE_STALE_NS: u64 = 3_000_000_000;
+        let Some(t) = self.power.thermal.as_mut() else {
+            return Ok(());
+        };
+        t.service_calls += 1;
+        if let Some(err) = t.fail_service {
+            t.events.push("service_power:err");
+            return Err(err);
+        }
+        let now = now_ns();
+        let idle = self.engine.flights.is_empty();
+        if policy::read_due(t.last_sample_ns, now) {
+            t.last_sample_ns = Some(now);
+            let stale = t.zone_ns == 0
+                || (now > t.zone_ns && now - t.zone_ns > ASAHI_G16_ZONE_STALE_NS);
+            let sensor_err = t.zone_err.is_some() || stale;
+            let (mc, limits) = if sensor_err {
+                (0, None)
+            } else {
+                (t.zone_mc, t.zone_limits)
+            };
+            let reconfirm = std::mem::take(&mut t.zone_reconfirm);
+            t.zone_backstop.sample_cached(now, t.zone_seq, mc, limits, sensor_err, reconfirm);
+        }
+        let ceiling = policy::cooling_ceiling(policy::TOP_DEFAULT, t.zone_backstop.level());
+        let limit = policy::limit(policy::TOP_DEFAULT, ceiling, policy::TOP_DEFAULT);
+        let target = t.utilization.govern(now, limit, !idle);
+        if target != t.effective {
+            t.wmb_done = false;
+            t.selectors = [target * 100; 3];
+            t.wmb_done = true;
+            t.effective = target;
+            t.events.push(if target == 1 {
+                "service_power:S1"
+            } else {
+                "service_power:update"
+            });
+        } else {
+            t.events.push("service_power:noop");
+        }
+        Ok(())
+    }
     __NOTE_GPU_IDLE_IF_ANY__
     fn drain_rings(&mut self)->Result{Ok(())}
     fn check_hangs(&mut self,_done:&mut Completions)->Result{Ok(())}
@@ -418,6 +526,10 @@ impl Firmware {
     // The wire encoder/transport is replaced only at this boundary. The production wrapper,
     // dependency selection and error isolation execute verbatim above and below it.
     fn publish_prefix_into(&mut self,job:&Arc<Job>,_flight:&mut Flight,visible:&mut bool,pending_rings:&mut u8)->Result{
+        if let Some(t) = self.power.thermal.as_mut() {
+            t.observed_at_publish.push((t.effective, t.selectors, t.wmb_done));
+            t.events.push("publish_prefix");
+        }
         self.attempted.push(job.id);
         UMA_IDLE.with(|u|{let mut s=u.get();s.before_post=s.invalidations;u.set(s);});
         let stage=self.stages.pop_front().expect("unexpected hardware publication");
@@ -448,7 +560,7 @@ fn job_on_vm(id:u32,vm:Arc<Vm>,render:bool,sent:u32,dependency:Result)->Arc<Job>
     Arc::new(Job{id,vm,
         queue:Queue::new(0,0),
         progress:Progress{sent:AtomicU32::new(sent),count:sent+1,pending:AtomicBool::new(true)},
-        commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})};sent as usize+1],dependency,terminal_marked:AtomicBool::new(false),resources:Resources})
+        commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:true, rt:false, has_timestamps: false })};sent as usize+1],dependency,terminal_marked:AtomicBool::new(false),resources:Resources})
 }
 fn job(id:u32,render:bool,sent:u32,dependency:Result)->Arc<Job>{
     job_on_vm(id,mk_vm(id),render,sent,dependency)
@@ -611,7 +723,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
             id,vm:vm1.clone(),
             queue:Queue::new(0,priority),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         // Head render (prio 2) is blocked behind active render flight; alt-class fallback
@@ -635,7 +747,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
             id,vm:vm1.clone(),
             queue:Queue::new(0,priority),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         let low=mk_prio(1,3);
@@ -669,7 +781,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
             id,vm:vm1.clone(),
             queue:Queue::new(turn,2),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         // Least recently served first, at any age; submission order breaks a tie.
@@ -830,7 +942,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         let mk_q=|id:u32,q:Arc<Queue>,render:bool|Arc::new(Job{
             id,vm:vm1.clone(),queue:q,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             dependency:Ok(()),terminal_marked:AtomicBool::new(false),resources:Resources,
         });
         // q1 has blocked render job 1 followed by compute job 2 on the SAME queue q1;
@@ -919,7 +1031,7 @@ fn firmware(jobs:Vec<Arc<Job>>,stages:Vec<(Result,bool)>)->Firmware{
         let ja = Arc::new(Job {
             id: 1, vm: vm_a.clone(), queue: qa,
             progress: Progress { sent: AtomicU32::new(0), count: 1, pending: AtomicBool::new(true) },
-            commands: vec![Command::Compute(ComputeCommand { query_access: false, rt: false })],
+            commands: vec![Command::Compute(ComputeCommand { query_access: false, rt: false , has_timestamps: false })],
             dependency: Ok(()), terminal_marked: AtomicBool::new(false), resources: Resources,
         });
         let mut fl = Flight::new(ja);
@@ -976,6 +1088,7 @@ impl QueueBehindSlots{
         self.compute_available && (pipe == 0 || n > hw::sizes::PIPE1_COMPUTE_START)
     }
     fn pass_available(&self,_n:usize)->bool{self.pass_available}
+    fn abandoned_compute_pipes(&self)->u32{0}
 }
 mod resources { pub const BASE_COMPUTE_UNITS: usize = 2; }
 struct QueueBehindPools{exhausted:bool,can_pipeline:bool,block_pipeline_vm:Option<u32>}
@@ -1042,6 +1155,8 @@ mod queue_behind_scope {
         __WAIT_STAMP_FOR__
         __CROSS_ENGINE_WAIT__
         __WAIT_COMPUTE_STAMPS_FOR__
+        __COMPUTE_HORIZON_WAIT_CAP__
+        __COMPUTE_HORIZON_TIMESTAMP_FLOOR__
         __COMPUTE_QUEUE_IS_HEAVY__
         __COMPUTE_HANDOFF_PIPE__
         __HAS_COMPUTE_PIPE_FOR_VM__
@@ -1053,7 +1168,7 @@ mod queue_behind_scope {
         let q1=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:true, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1098,7 +1213,7 @@ mod queue_behind_scope {
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,uma_slot:u32|Arc::new(QueueBehindJob{
             id,vm,queue,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),
             resources:Resources{uma_mask:1u32<<uma_slot},fw_waits:vec![],
@@ -1150,7 +1265,7 @@ mod queue_behind_scope {
         let q2=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,rt:bool|Arc::new(QueueBehindJob{
             id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1207,7 +1322,7 @@ mod queue_behind_scope {
         let mk=|id:u32,queue:Arc<Queue>,query_access:bool,wait_vdm:Option<u64>,wait_cdm:Option<u64>|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:u64::from(id),wait_through:[wait_vdm,wait_cdm]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1250,7 +1365,7 @@ mod queue_behind_scope {
         let q1=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue:q1.clone(),progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:true,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:true, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1298,7 +1413,7 @@ mod queue_behind_scope {
         let q2=Queue::new(0,0);
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue,progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1381,7 +1496,7 @@ mod queue_behind_scope {
         let (vm1,vm2,vm3)=(mkvm(4,1),mkvm(6,2),mkvm(8,3));
         let mk=|id:u32,vm:Arc<Vm>,render:bool|Arc::new(QueueBehindJob{
             id,vm,queue:Queue::new(0,0),progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1456,7 +1571,7 @@ mod queue_behind_scope {
         let mk=|id:u32,queue:Arc<Queue>,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1488,7 +1603,7 @@ mod queue_behind_scope {
         let multi_c=Arc::new(QueueBehindJob{
             id:6,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:3,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false});3],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false });3],
             order:Order{engine:command::COMPUTE,sequence:1,wait_through:[None,None]},
             extra_orders:vec![
                 Order{engine:command::COMPUTE,sequence:1,wait_through:[None,None]},
@@ -1528,7 +1643,7 @@ mod queue_behind_scope {
         let mk=|id:u32,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1642,6 +1757,156 @@ mod queue_behind_scope {
         assert_eq!(fw2.session.checks.load(Ordering::Relaxed),1);
         assert_eq!(fw2.session.transports.load(Ordering::Relaxed),1);
     }
+    #[test]fn first_publication_out_of_idle_applies_due_thermal_clamp_before_publish_prefix(){
+        let limits = policy::ZoneLimits {
+            release_mc: 85_000,
+            hot_mc: 100_000,
+            critical_mc: 110_000,
+        };
+        let settled_idle = |jobs: Vec<Arc<super::Job>>, stages: Vec<(Result, bool)>| -> (Firmware, u64) {
+            let mut fw = firmware(jobs, stages);
+            fw.power.thermal = Some(ThermalProbe::new());
+            let mut now = 1_000_000_000u64;
+            let mut seq = 0u64;
+            for _ in 0..policy::ZONE_CONFIRM_READS {
+                now += policy::ZONE_CONFIRM_NS;
+                seq += 1;
+                CLOCK.with(|c| c.set(now));
+                let t = fw.power.thermal.as_mut().unwrap();
+                t.zone_seq = seq;
+                t.zone_ns = now;
+                t.zone_mc = 45_000;
+                t.zone_limits = Some(limits);
+                t.zone_err = None;
+                fw.service_power().unwrap();
+            }
+            for _ in 0..policy::COOLING_MAX {
+                now += policy::ZONE_RELEASE_NS;
+                seq += 1;
+                CLOCK.with(|c| c.set(now));
+                let t = fw.power.thermal.as_mut().unwrap();
+                t.zone_seq = seq;
+                t.zone_ns = now;
+                t.zone_mc = 45_000;
+                t.zone_limits = Some(limits);
+                t.zone_err = None;
+                fw.service_power().unwrap();
+            }
+            let t = fw.power.thermal.as_mut().unwrap();
+            assert_eq!(t.zone_backstop.level(), 0);
+            assert!(!t.zone_backstop.is_unsettled());
+            assert_eq!(t.effective, policy::FLOOR);
+            assert_eq!(t.selectors, [policy::FLOOR * 100; 3]);
+            assert!(t.wmb_done);
+            t.events.clear();
+            t.observed_at_publish.clear();
+            (fw, now)
+        };
+
+        // 1. Critical cached temperature while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_crit, mut now) = settled_idle(vec![job(1, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_crit.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_mc = 115_000;
+        }
+        let mut done = vec![];
+        assert_eq!(fw_crit.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_crit.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+        assert_eq!(fw_crit.session.rings, vec![Channel::Compute]);
+
+        // 2. Cached sensor error while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_err, mut now) = settled_idle(vec![job(2, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_err.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_err = Some(EIO);
+        }
+        assert_eq!(fw_err.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_err.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // A fault followed by a fresh cool poll still clamps the first publication.
+        let (mut fw_cool, now) = settled_idle(vec![job(7, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        let now = now + 1_250_000_000;
+        CLOCK.with(|c| c.set(now));
+        let t = fw_cool.power.thermal.as_mut().unwrap();
+        t.zone_seq += 2;
+        t.zone_ns = now;
+        t.zone_reconfirm = true;
+        assert_eq!(fw_cool.publish_checked(&mut done), Ok(()));
+        let t = fw_cool.power.thermal.as_ref().unwrap();
+        assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+        assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+
+        // 3. Stale cached reading (> 3 s) while idle clamps to S1 before publish_prefix_into.
+        let (mut fw_stale, mut now) = settled_idle(vec![job(3, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 3_000_000_001;
+        CLOCK.with(|c| c.set(now));
+        assert_eq!(fw_stale.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_stale.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // 4. Delayed publication of pending work (initially blocked on EAGAIN) clamps to S1
+        //    before publish_prefix_into once unblocked out of idle.
+        let (mut fw_delayed, mut now) = settled_idle(vec![job(4, false, 0, Err(EAGAIN))], vec![(Ok(()), true)]);
+        assert_eq!(fw_delayed.publish_checked(&mut done), Ok(()));
+        assert!(fw_delayed.engine.flights.is_empty());
+        assert!(fw_delayed.power.thermal.as_ref().unwrap().observed_at_publish.is_empty());
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        {
+            let t = fw_delayed.power.thermal.as_mut().unwrap();
+            t.zone_seq += 1;
+            t.zone_ns = now;
+            t.zone_mc = 115_000;
+            t.events.clear();
+        }
+        fw_delayed.engine.pending[0] = job(4, false, 0, Ok(()));
+        assert_eq!(fw_delayed.publish_checked(&mut done), Ok(()));
+        {
+            let t = fw_delayed.power.thermal.as_ref().unwrap();
+            assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+            assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
+        }
+
+        // 5. Active stream (`!flights.is_empty()`) does not invoke idle pre-publish power check.
+        let (mut fw_busy, mut now) = settled_idle(vec![job(5, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        fw_busy.allow_behind = true;
+        fw_busy.engine.flights.push(super::Flight::new(job(99, false, 0, Ok(()))));
+        let calls_before = fw_busy.power.thermal.as_ref().unwrap().service_calls;
+        now += policy::SAMPLE_NS + 1;
+        CLOCK.with(|c| c.set(now));
+        assert_eq!(fw_busy.publish_checked(&mut done), Ok(()));
+        assert_eq!(fw_busy.power.thermal.as_ref().unwrap().service_calls, calls_before);
+
+        // 6. Selector write failure aborts before PMP busy assertion, publication, or doorbell.
+        let (mut fw_fail, mut now) = settled_idle(vec![job(6, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        now += 100_000_000;
+        CLOCK.with(|c| c.set(now));
+        fw_fail.power.thermal.as_mut().unwrap().fail_service = Some(EIO);
+        assert_eq!(fw_fail.publish_checked(&mut done), Err(EIO));
+        assert_eq!(fw_fail.power.publications, 0);
+        assert!(fw_fail.attempted.is_empty());
+        assert!(fw_fail.session.rings.is_empty());
+        assert!(fw_fail.power.thermal.as_ref().unwrap().observed_at_publish.is_empty());
+    }
     #[test]fn multi_queue_concurrent_compute_and_render_on_same_vm(){
         let vm1=Arc::new(Vm{id:1,status:Status(AtomicU32::new(0)),slot:1});
         let q_comp=Queue::new(0,2);
@@ -1649,7 +1914,7 @@ mod queue_behind_scope {
         let c_job=Arc::new(QueueBehindJob{
             id:1,vm:vm1.clone(),queue:q_comp.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1686,7 +1951,7 @@ mod queue_behind_scope {
         let mk=|id:u32,render:bool,seq:u64,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access:false,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:seq,wait_through:wait},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -1837,7 +2102,7 @@ mod queue_behind_scope {
         let mk=|id:u32,vm:Arc<Vm>,render:bool,dep:Result,query_access:bool,wait:[Option<u64>;2]|Arc::new(QueueBehindJob{
             id,vm,queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand{query_access,rt:false})}],
+            commands:vec![if render{Command::Render(RenderCommand)}else{Command::Compute(ComputeCommand { query_access, rt:false, has_timestamps: false })}],
             order:Order{engine:if render{command::RENDER}else{command::COMPUTE},sequence:u64::from(id),wait_through:wait},
             extra_orders:vec![],dependency:dep,resources:Resources,fw_waits:vec![],
         });
@@ -2127,7 +2392,7 @@ mod queue_behind_scope {
         let mk=|id:u32,vm:Arc<Vm>,queue:Arc<Queue>,seq:u64|Arc::new(QueueBehindJob{
             id,vm,queue,
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:seq,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -2276,7 +2541,7 @@ mod queue_behind_scope {
         let mk=|id:u32,seq:u64,wait_c:Option<u64>|Arc::new(QueueBehindJob{
             id,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:seq,wait_through:[None,wait_c]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -2317,6 +2582,30 @@ mod queue_behind_scope {
         let w2 = host.wait_compute_stamps_for(&c4, Some(2)).unwrap();
         assert_eq!(w2, exp2);
         assert_eq!(host.choose_compute_pipe(&q1, &vm1, w2, u64::MAX, false, false), Some(0));
+        // compute_horizon_wait_cap: pipe 1 holds seq 2 > head_waited (0 or 1), so folding onto
+        // pipe 0 caps waits at head_waited; once head_waited >= 2, pipe 1 is covered (u64::MAX).
+        assert_eq!(host.compute_horizon_wait_cap(&q1, 0, 0), 0);
+        assert_eq!(host.compute_horizon_wait_cap(&q1, 0, 1), 1);
+        assert_eq!(host.compute_horizon_wait_cap(&q1, 0, 2), u64::MAX);
+        // On pipe 1, pipe 0 holds seq 1: head_waited == 0 caps at 0, head_waited >= 1 covers it.
+        assert_eq!(host.compute_horizon_wait_cap(&q1, 1, 0), 0);
+        assert_eq!(host.compute_horizon_wait_cap(&q1, 1, 1), u64::MAX);
+        // Another queue's flights do not cap q2.
+        let q2 = Queue::new(0, 2);
+        assert_eq!(host.compute_horizon_wait_cap(&q2, 0, 0), u64::MAX);
+        // compute_horizon_timestamp_floor tracks the earliest unretired timestamped compute
+        // ordinal of the queue (ignoring non-timestamped, render-only, and other-queue flights).
+        assert_eq!(host.compute_horizon_timestamp_floor(&q1), None);
+        host.engine.flights[1].has_timestamps = true;
+        assert_eq!(host.compute_horizon_timestamp_floor(&q1), Some(2));
+        assert_eq!(host.compute_horizon_timestamp_floor(&q2), None);
+        host.engine.flights[0].has_timestamps = true;
+        assert_eq!(host.compute_horizon_timestamp_floor(&q1), Some(1));
+        host.engine.flights[0].computes = 0;
+        assert_eq!(host.compute_horizon_timestamp_floor(&q1), Some(2));
+        host.engine.flights[0].computes = 1;
+        host.engine.flights[0].has_timestamps = false;
+        host.engine.flights[1].has_timestamps = false;
         // Unpublished seq 3 returns Err(EAGAIN).
         assert_eq!(host.wait_compute_stamps_for(&c4, Some(3)), Err(EAGAIN));
         // If seq 2 retired out-of-order on pipe 1 while seq 1 is still active on pipe 0,
@@ -2340,7 +2629,7 @@ mod queue_behind_scope {
         let c1=Arc::new(QueueBehindJob{
             id:1,vm:vm1.clone(),queue:q1.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,fw_waits:vec![],
         });
@@ -2354,7 +2643,7 @@ mod queue_behind_scope {
         let c2_wait_q1=Arc::new(QueueBehindJob{
             id:3,vm:vm1.clone(),queue:q2.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:false,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:false, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:1,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,
             fw_waits:vec![fence::FwWait{queue:q1.clone(),last_ordinal:[Some(1),Some(1)]}],
@@ -2362,7 +2651,7 @@ mod queue_behind_scope {
         let c2_query_wait_q1=Arc::new(QueueBehindJob{
             id:4,vm:vm1.clone(),queue:q2.clone(),
             progress:Progress{sent:AtomicU32::new(0),count:1,pending:AtomicBool::new(true)},
-            commands:vec![Command::Compute(ComputeCommand{query_access:true,rt:false})],
+            commands:vec![Command::Compute(ComputeCommand { query_access:true, rt:false, has_timestamps: false })],
             order:Order{engine:command::COMPUTE,sequence:2,wait_through:[None,None]},
             extra_orders:vec![],dependency:Ok(()),resources:Resources,
             fw_waits:vec![fence::FwWait{queue:q1.clone(),last_ordinal:[None,Some(1)]}],
@@ -2498,7 +2787,13 @@ mod compute_horizon_scope {
         }
     }
     #[derive(Copy, Clone)]
-    enum Command { Compute(()), Render(()) }
+    struct ComputeCmd { query_access: bool, has_timestamps: bool }
+    impl ComputeCmd { fn has_timestamps(&self) -> bool { self.has_timestamps } }
+    const C_NO_QA: Command = Command::Compute(ComputeCmd { query_access: false, has_timestamps: false });
+    const C_QA: Command = Command::Compute(ComputeCmd { query_access: true, has_timestamps: false });
+    const C_TS: Command = Command::Compute(ComputeCmd { query_access: false, has_timestamps: true });
+    #[derive(Copy, Clone)]
+    enum Command { Compute(ComputeCmd), Render(()) }
     mod fence {
         use super::{Result, EAGAIN};
         pub fn check_dependencies(inputs: &[bool]) -> Result {
@@ -2560,7 +2855,7 @@ mod compute_horizon_scope {
             terminal_retired: AtomicBool::new(false),
         };
         let ok_job = mk(
-            vec![Command::Compute(()), Command::Compute(())],
+            vec![C_NO_QA, C_NO_QA],
             vec![
                 Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, None] },
                 Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, None] },
@@ -2568,31 +2863,107 @@ mod compute_horizon_scope {
             vec![true],
             0,
         );
-        assert!(ok_job.can_fold_horizon_cmd(0, 2));
-        assert!(ok_job.can_fold_horizon_cmd(1, 3));
-        assert!(!ok_job.can_fold_horizon_cmd(0, 5));
-        assert!(ok_job.can_fold_horizon_job(2));
-        assert!(!ok_job.can_fold_horizon_job(3));
+        assert!(ok_job.can_fold_horizon_cmd(0, 2, u64::MAX, None));
+        assert!(ok_job.can_fold_horizon_cmd(1, 3, u64::MAX, None));
+        assert!(!ok_job.can_fold_horizon_cmd(0, 5, u64::MAX, None));
+        assert!(ok_job.can_fold_horizon_job(2, u64::MAX, None));
+        assert!(!ok_job.can_fold_horizon_job(3, u64::MAX, None));
 
-        // Render barrier or compute barrier breaks the batch.
+        // Unretired render barrier breaks the batch; once retired it may fold.
         let r_bar = mk(
-            vec![Command::Compute(())],
+            vec![C_NO_QA],
             vec![Order { engine: command::COMPUTE, sequence: 2, wait_through: [Some(1), None] }],
             vec![],
             0,
         );
-        assert!(!r_bar.can_fold_horizon_job(2));
+        assert!(!r_bar.can_fold_horizon_cmd(0, 2, u64::MAX, None));
+        assert!(!r_bar.can_fold_horizon_job(2, u64::MAX, None));
+        r_bar.queue.completed[command::RENDER].store(1, Ordering::Release);
+        assert!(r_bar.can_fold_horizon_cmd(0, 2, u64::MAX, None));
+        assert!(r_bar.can_fold_horizon_job(2, u64::MAX, None));
+
+        // Same-pipe compute barrier folds when within compute_wait_cap and < sequence,
+        // and breaks the batch when above compute_wait_cap (cross-pipe wait needed) or >= sequence.
         let c_bar = mk(
-            vec![Command::Compute(())],
-            vec![Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, Some(1)] }],
+            vec![C_NO_QA, C_NO_QA],
+            vec![
+                Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, Some(1)] },
+                Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, Some(2)] },
+            ],
             vec![],
             0,
         );
-        assert!(!c_bar.can_fold_horizon_job(2));
+        assert!(c_bar.can_fold_horizon_cmd(0, 2, u64::MAX, None));
+        assert!(c_bar.can_fold_horizon_cmd(1, 3, u64::MAX, None));
+        assert!(c_bar.can_fold_horizon_job(2, u64::MAX, None));
+        assert!(c_bar.can_fold_horizon_cmd(0, 2, 1, None));
+        assert!(!c_bar.can_fold_horizon_cmd(1, 3, 1, None));
+        assert!(!c_bar.can_fold_horizon_job(2, 1, None));
+        assert!(!c_bar.can_fold_horizon_job(2, 0, None));
+
+        // Timestamp retirement guard (inter-flight and intra-flight):
+        // A query_access compute dispatch whose wait_through[COMPUTE] reaches an unretired
+        // timestamped compute ordinal (>= compute_ts_floor) must break the horizon so CPU
+        // publish_timestamps() runs before the dispatch executes.
+        let qa_bar = mk(
+            vec![C_QA, C_QA],
+            vec![
+                Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, Some(1)] },
+                Order { engine: command::COMPUTE, sequence: 4, wait_through: [None, Some(2)] },
+            ],
+            vec![],
+            0,
+        );
+        // No unretired timestamps -> query_access barriered compute may fold.
+        assert!(qa_bar.can_fold_horizon_cmd(0, 3, u64::MAX, None));
+        assert!(qa_bar.can_fold_horizon_job(3, u64::MAX, None));
+        // Timestamped ordinal at 2: cmd 0 waits only through 1 (< 2, allowed), cmd 1 waits
+        // through 2 (>= 2, refused), so the whole job is refused.
+        assert!(qa_bar.can_fold_horizon_cmd(0, 3, u64::MAX, Some(2)));
+        assert!(!qa_bar.can_fold_horizon_cmd(1, 4, u64::MAX, Some(2)));
+        assert!(!qa_bar.can_fold_horizon_job(3, u64::MAX, Some(2)));
+        // Timestamped ordinal at 1 (or conservative 0) refuses cmd 0 as well.
+        assert!(!qa_bar.can_fold_horizon_cmd(0, 3, u64::MAX, Some(1)));
+        assert!(!qa_bar.can_fold_horizon_cmd(0, 3, u64::MAX, Some(0)));
+        // NO_QUERY_ACCESS (query_access == false) still folds even with compute_ts_floor == Some(1).
+        assert!(c_bar.can_fold_horizon_cmd(0, 2, u64::MAX, Some(1)));
+        assert!(c_bar.can_fold_horizon_job(2, u64::MAX, Some(1)));
+        // query_access without a compute wait does not wait on prior compute timestamps.
+        let qa_nowait = mk(
+            vec![C_QA],
+            vec![Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, None] }],
+            vec![],
+            0,
+        );
+        assert!(qa_nowait.can_fold_horizon_cmd(0, 3, u64::MAX, Some(1)));
+        assert!(qa_nowait.can_fold_horizon_job(3, u64::MAX, Some(1)));
+        // Intra-job timestamped command followed by a query_access command waiting on it must
+        // refuse the job even when compute_ts_floor started as None.
+        let intra_ts = mk(
+            vec![C_TS, C_QA],
+            vec![
+                Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, None] },
+                Order { engine: command::COMPUTE, sequence: 4, wait_through: [None, Some(3)] },
+            ],
+            vec![],
+            0,
+        );
+        assert!(!intra_ts.can_fold_horizon_job(3, u64::MAX, None));
+        // If cmd 1 only waits on seq 2 (before cmd 0's timestamp at seq 3), it is still safe.
+        let intra_ts_earlier = mk(
+            vec![C_TS, C_QA],
+            vec![
+                Order { engine: command::COMPUTE, sequence: 3, wait_through: [None, None] },
+                Order { engine: command::COMPUTE, sequence: 4, wait_through: [None, Some(2)] },
+            ],
+            vec![],
+            0,
+        );
+        assert!(intra_ts_earlier.can_fold_horizon_job(3, u64::MAX, None));
 
         // Render interleaved breaks the batch.
         let mixed = mk(
-            vec![Command::Compute(()), Command::Render(())],
+            vec![C_NO_QA, Command::Render(())],
             vec![
                 Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, None] },
                 Order { engine: command::RENDER, sequence: 1, wait_through: [None, None] },
@@ -2600,32 +2971,32 @@ mod compute_horizon_scope {
             vec![],
             0,
         );
-        assert!(!mixed.can_fold_horizon_job(2));
+        assert!(!mixed.can_fold_horizon_job(2, u64::MAX, None));
 
         // Pending input fence or cancelled queue breaks the batch.
         let unready = mk(
-            vec![Command::Compute(())],
+            vec![C_NO_QA],
             vec![Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, None] }],
             vec![false],
             0,
         );
-        assert!(!unready.can_fold_horizon_job(2));
+        assert!(!unready.can_fold_horizon_job(2, u64::MAX, None));
         let cancelled = mk(
-            vec![Command::Compute(())],
+            vec![C_NO_QA],
             vec![Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, None] }],
             vec![],
             2,
         );
-        assert!(!cancelled.can_fold_horizon_job(2));
+        assert!(!cancelled.can_fold_horizon_job(2, u64::MAX, None));
         let mut with_fw_wait = mk(
-            vec![Command::Compute(())],
+            vec![C_NO_QA],
             vec![Order { engine: command::COMPUTE, sequence: 2, wait_through: [None, None] }],
             vec![],
             0,
         );
         with_fw_wait.fw_waits.push(());
-        assert!(!with_fw_wait.can_fold_horizon_cmd(0, 2));
-        assert!(!with_fw_wait.can_fold_horizon_job(2));
+        assert!(!with_fw_wait.can_fold_horizon_cmd(0, 2, u64::MAX, None));
+        assert!(!with_fw_wait.can_fold_horizon_job(2, u64::MAX, None));
     }
 
     #[test]
@@ -2709,7 +3080,7 @@ mod compute_horizon_scope {
         assert!(!r_job.can_fold_render_horizon_job(3));
         // Mixed compute+render job is rejected.
         let mixed = mk(
-            vec![Command::Render(()), Command::Compute(())],
+            vec![Command::Render(()), C_NO_QA],
             vec![
                 Order { engine: command::RENDER, sequence: 2, wait_through: [None, None] },
                 Order { engine: command::COMPUTE, sequence: 1, wait_through: [None, None] },
@@ -3141,22 +3512,99 @@ mod compute_horizon_scope {
             },
             recovery: RecState { last_retired },
         };
+        // A missing or conflicting ASID hint cannot assign guilt from unfinished
+        // stamps alone. Explicit snapshot attribution must still work afterwards.
+        let mut guilty=0;
+        fw.recovery_prepare_suspects(st(0,0,0,0),16,None,|_|guilty+=1).unwrap();
+        assert_eq!(guilty,0);
+        assert!(fw.engine.flights.iter().all(|f|f.recovery_suspect && !f.doomed));
+
+        // When VM 2's compute flight on pipe 1 fails (snapshot + latched fault ASID 2),
+        // VM 1's unfinished compute flight on pipe 0 shares the single hardware CDM and
+        // fails as an innocent collateral victim without being charged via note_guilty.
+        let mut guilty = 0;
         assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
-        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| {}), Ok(()));
-        assert!(!fw.engine.flights[0].doomed);
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[0].recovery_suspect);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+
+        // The same without a latched fault (compute hang): snapshot names pipe 1;
+        // unfinished pipe 0 is doomed without any note_guilty call in recovery_prepare_suspects.
+        let reset = |fw: &mut RecFirmware| for f in fw.engine.flights.iter_mut() {
+            f.doomed = false;
+            f.recovery_suspect = false;
+        };
+        reset(&mut fw);
+        let mut guilty = 0;
+        assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, None, |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 0);
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[0].recovery_suspect);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+
+        // The same when the recovery snapshot is empty (event=0xffffffff) and only fault_asid
+        // attributes VM 2's compute fault: unfinished collateral compute on pipe 0 still fails
+        // without charging VM 1 guilt.
+        reset(&mut fw);
+        let mut guilty = 0;
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 0xffff_ffff, Some(2), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
 
         // If pipe 0 already finished (stage[2] == 0x100) before recovery snapshot, pipe 0 is not
-        // even marked recovery_suspect while pipe 1 is.
-        fw.engine.flights[0].recovery_suspect = false;
-        fw.engine.flights[1].recovery_suspect = false;
-        fw.engine.flights[1].doomed = false;
+        // marked recovery_suspect or doomed while pipe 1 is.
+        reset(&mut fw);
         assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0x100, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect);
+        assert!(!fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
+
+        // Render-only recovery (no compute flight failed) leaves unfinished compute flights
+        // suspect rather than doomed.
+        reset(&mut fw);
+        fw.engine.ta_target[0] = 0x100;
+        fw.engine.fs_target[0] = 0x100;
+        let mut r_ta = [0u32; 16];
+        let mut r_fs = [0u32; 16];
+        r_ta[0] = 0x100;
+        r_fs[0] = 0x100;
+        fw.engine.flights.push(RecFlight {
+            render_pair: 0,
+            job: RecJob { vm: RecVm::new(3), resources: Resources { passes: vec![] } },
+            claims: RecClaims { pass: [0; 16] },
+            computes: 0,
+            renders: 1,
+            compute_pipe: 0,
+            target: 0,
+            ta_target: 0x100,
+            fs_target: 0x100,
+            cstamp: [0; 16],
+            r_ta_stamp: r_ta,
+            r_fs_stamp: r_fs,
+            doomed: false,
+            recovery_suspect: false,
+            recovery_started_ns: 0,
+            gate_passed_ns: None,
+            unsettled_polls: 0,
+        });
+        let mut guilty = 0;
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 0x71, Some(3), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].recovery_suspect && !fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect && !fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[2].recovery_suspect && fw.engine.flights[2].doomed);
+        fw.engine.flights.pop();
+        fw.engine.ta_target[0] = 0;
+        fw.engine.fs_target[0] = 0;
 
         // last_retired_target distinguishes event 15 (slot 0), event 16 (slot 1), and event 22 (slot 7).
         assert!(fw.recovery_prepare(1, 15, 0x300, st(0, 0, 0, 0)).is_ok());
@@ -3195,13 +3643,60 @@ mod busy_coalesce_scope {
     impl Job {
         fn long(&self) -> bool { self.is_long }
         fn command_order(&self, idx: u32) -> Option<Order> { self.orders.get(idx as usize).copied() }
-        fn can_fold_horizon_cmd(&self, idx: u32, expected: u64) -> bool {
+        fn can_fold_horizon_cmd(
+            &self,
+            idx: u32,
+            expected: u64,
+            compute_wait_cap: u64,
+            compute_ts_floor: Option<u64>,
+        ) -> bool {
+            let render_completed = self.queue.completed[crate::command::RENDER].load(Ordering::Acquire);
+            let Some(Command::Compute(c)) = self.commands.get(idx as usize) else {
+                return false;
+            };
             self.foldable
-                && self.orders.get(idx as usize).is_some_and(|o| o.engine == crate::command::COMPUTE && o.sequence == expected && o.wait_through == [None, None])
+                && self.orders.get(idx as usize).is_some_and(|o| {
+                    o.engine == crate::command::COMPUTE
+                        && o.sequence == expected
+                        && o.wait_through[crate::command::RENDER].is_none_or(|last| render_completed >= last)
+                        && o.wait_through[crate::command::COMPUTE].is_none_or(|last| {
+                            last < expected
+                                && last <= compute_wait_cap
+                                && (!c.query_access || compute_ts_floor.is_none_or(|floor| last < floor))
+                        })
+                })
         }
-        fn can_fold_horizon_job(&self, first: u64) -> bool {
-            self.foldable
-                && self.orders.iter().enumerate().all(|(i, o)| o.engine == crate::command::COMPUTE && o.sequence == first + i as u64 && o.wait_through == [None, None])
+        fn can_fold_horizon_job(
+            &self,
+            first: u64,
+            compute_wait_cap: u64,
+            mut compute_ts_floor: Option<u64>,
+        ) -> bool {
+            let render_completed = self.queue.completed[crate::command::RENDER].load(Ordering::Acquire);
+            if !self.foldable {
+                return false;
+            }
+            for (i, o) in self.orders.iter().enumerate() {
+                let expected = first + i as u64;
+                let Some(Command::Compute(c)) = self.commands.get(i) else {
+                    return false;
+                };
+                if o.engine != crate::command::COMPUTE
+                    || o.sequence != expected
+                    || o.wait_through[crate::command::RENDER].is_some_and(|last| render_completed < last)
+                    || o.wait_through[crate::command::COMPUTE].is_some_and(|last| {
+                        last >= expected
+                            || last > compute_wait_cap
+                            || (c.query_access && compute_ts_floor.is_some_and(|floor| last >= floor))
+                    })
+                {
+                    return false;
+                }
+                if c.has_timestamps() {
+                    compute_ts_floor = Some(compute_ts_floor.map_or(expected, |cur| cur.min(expected)));
+                }
+            }
+            true
         }
         fn can_fold_render_cmd(&self, idx: u32, expected: u64) -> bool {
             self.foldable
@@ -3215,10 +3710,12 @@ mod busy_coalesce_scope {
     fn command(job: &Job, k: u32) -> Option<&Command> { job.commands.get(k as usize) }
     struct Flight {
         job: Arc<Job>,
+        first: usize,
         computes: u32,
         renders: u32,
         compute_pipe: u8,
         published_ns: u64,
+        has_timestamps: bool,
         doomed: bool,
         recovery_suspect: bool,
         initbm: bool,
@@ -3245,6 +3742,7 @@ mod busy_coalesce_scope {
     impl Host {
         fn can_queue_behind(&self, _job: &Arc<Job>) -> bool { self.allow_behind }
         fn choose_compute_pipe(&self, _q: &Arc<Queue>, _vm: &Arc<Vm>, _w: [Option<()>; crate::hw::sizes::COMPUTE_PIPES], _m: u64, _rt: bool, _heavy: bool) -> Option<usize> { Some(0) }
+        __COMPUTE_HORIZON_TIMESTAMP_FLOOR__
         __COMPUTE_QUEUE_IS_HEAVY__
         __CAN_DEFER_BUSY_COALESCE__
         __DEFER_BUSY_COALESCE__
@@ -3254,7 +3752,7 @@ mod busy_coalesce_scope {
             vm: vm.clone(),
             queue: q.clone(),
             progress: Progress { sent: AtomicU32::new(0), count: 1, pending: AtomicBool::new(true) },
-            commands: vec![if render { Command::Render(RenderCommand) } else { Command::Compute(ComputeCommand { query_access: false, rt: false }) }],
+            commands: vec![if render { Command::Render(RenderCommand) } else { Command::Compute(ComputeCommand { query_access: false, rt: false , has_timestamps: false }) }],
             orders: vec![Order { engine: if render { crate::command::RENDER } else { crate::command::COMPUTE }, sequence: seq, wait_through: wait }],
             fw_waits: vec![],
             resources: Resources { units: 24, scs: false },
@@ -3271,7 +3769,7 @@ mod busy_coalesce_scope {
         let mut h = Host {
             recovery: Recovery { error: None, publication_wait_deadline: None },
             engine: Engine {
-                flights: vec![Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 90_000, doomed: false, recovery_suspect: false, initbm: false }],
+                flights: vec![Flight { job: c1.clone(), first: 0, computes: 1, renders: 0, compute_pipe: 0, published_ns: 90_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false }],
                 pending: vec![mk_job(&vm1, &q1, false, 2, [None, None])],
                 frozen: false,
                 chan_wait: false,
@@ -3317,9 +3815,88 @@ mod busy_coalesce_scope {
         h.engine.pending.push(mk_job(&vm1, &q2, false, 1, [None, None]));
         assert_eq!(h.defer_busy_coalesce(302_000), None);
 
-        // Barriered compute flushes immediately (0 delay).
+        // Same-pipe barriered compute coalesces up to K=6; cross-pipe or unretired render
+        // barriers flush immediately (0 delay).
+        h.engine.pending = vec![
+            mk_job(&vm1, &q1, false, 3, [None, Some(2)]),
+            mk_job(&vm1, &q1, false, 4, [None, Some(3)]),
+        ];
+        assert_eq!(h.defer_busy_coalesce(400_000), Some(18));
+        // Unretired render barrier flushes immediately.
+        h.engine.pending = vec![mk_job(&vm1, &q1, false, 3, [Some(1), Some(2)])];
+        assert_eq!(h.defer_busy_coalesce(402_000), None);
+        // Active compute on another pipe makes barriered compute flush immediately.
+        h.engine.flights.push(Flight { job: c1.clone(), first: 0, computes: 1, renders: 0, compute_pipe: 1, published_ns: 95_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false });
         h.engine.pending = vec![mk_job(&vm1, &q1, false, 3, [None, Some(2)])];
-        assert_eq!(h.defer_busy_coalesce(400_000), None);
+        assert_eq!(h.defer_busy_coalesce(404_000), None);
+        h.engine.flights.pop();
+
+        // Inter-flight timestamp guard: an in-flight timestamped compute (seq 1) prevents
+        // coalescing a pending query_access compute that waits through >= 1, while NO_QUERY_ACCESS
+        // still coalesces.
+        let mk_compute_ex = |seq: u64, wait: Option<u64>, query_access: bool, has_timestamps: bool| {
+            Arc::new(Job {
+                vm: vm1.clone(),
+                queue: q1.clone(),
+                progress: Progress { sent: AtomicU32::new(0), count: 1, pending: AtomicBool::new(true) },
+                commands: vec![Command::Compute(ComputeCommand { query_access, rt: false, has_timestamps })],
+                orders: vec![Order { engine: crate::command::COMPUTE, sequence: seq, wait_through: [None, wait] }],
+                fw_waits: vec![],
+                resources: Resources { units: 24, scs: false },
+                is_long: false,
+                foldable: true,
+            })
+        };
+        h.engine.flights[0].has_timestamps = true;
+        h.engine.pending = vec![
+            mk_compute_ex(3, Some(2), false, false),
+            mk_compute_ex(4, Some(2), true, false),
+        ];
+        assert_eq!(h.defer_busy_coalesce(406_000), None);
+        // NO_QUERY_ACCESS still coalesces behind the in-flight timestamped compute.
+        h.engine.pending = vec![
+            mk_compute_ex(3, Some(2), false, false),
+            mk_compute_ex(4, Some(2), false, false),
+        ];
+        assert_eq!(h.defer_busy_coalesce(408_000), Some(18));
+        h.engine.coalesce_deadline_ns = 0;
+        h.engine.flights[0].has_timestamps = false;
+
+        // Intra-flight timestamp guard (cross-job): head (seq 3) carries timestamps and pending[1]
+        // (seq 4) has query_access waiting on seq 3 -> flushes immediately instead of folding.
+        h.engine.pending = vec![
+            mk_compute_ex(3, None, false, true),
+            mk_compute_ex(4, Some(3), true, false),
+        ];
+        assert_eq!(h.defer_busy_coalesce(410_000), None);
+        // Positive control: pending[1] waiting only on seq 2 (before seq 3's timestamp) or without
+        // query_access still coalesces.
+        h.engine.pending = vec![
+            mk_compute_ex(3, None, false, true),
+            mk_compute_ex(4, Some(2), true, false),
+        ];
+        assert_eq!(h.defer_busy_coalesce(412_000), Some(18));
+        h.engine.coalesce_deadline_ns = 0;
+        // Intra-flight timestamp guard (multi-command head): cmd 0 (seq 3) carries timestamps and
+        // cmd 1 (seq 4) has query_access waiting on seq 3 -> flushes immediately.
+        h.engine.pending = vec![Arc::new(Job {
+            vm: vm1.clone(),
+            queue: q1.clone(),
+            progress: Progress { sent: AtomicU32::new(0), count: 2, pending: AtomicBool::new(true) },
+            commands: vec![
+                Command::Compute(ComputeCommand { query_access: false, rt: false, has_timestamps: true }),
+                Command::Compute(ComputeCommand { query_access: true, rt: false, has_timestamps: false }),
+            ],
+            orders: vec![
+                Order { engine: crate::command::COMPUTE, sequence: 3, wait_through: [None, None] },
+                Order { engine: crate::command::COMPUTE, sequence: 4, wait_through: [None, Some(3)] },
+            ],
+            fw_waits: vec![],
+            resources: Resources { units: 24, scs: false },
+            is_long: false,
+            foldable: true,
+        })];
+        assert_eq!(h.defer_busy_coalesce(414_000), None);
 
         // Heavy compute queue (EWMA >= 140 us) bypasses busy coalescing so 2-pipe fanout runs immediately.
         h.engine.pending = vec![mk_job(&vm1, &q1, false, 3, [None, None])];
@@ -3330,23 +3907,23 @@ mod busy_coalesce_scope {
 
         // Active flight from another queue bypasses busy coalescing immediately (multi-queue/async_cr).
         let r_other = mk_job(&vm1, &q2, true, 1, [None, None]);
-        h.engine.flights.push(Flight { job: r_other, computes: 0, renders: 1, compute_pipe: 0, published_ns: 410_000, doomed: false, recovery_suspect: false, initbm: false });
+        h.engine.flights.push(Flight { job: r_other, first: 0, computes: 0, renders: 1, compute_pipe: 0, published_ns: 410_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false });
         assert_eq!(h.defer_busy_coalesce(425_000), None);
         h.engine.flights.pop();
 
         // Same-queue interleaved render active alongside computes bypasses compute coalescing.
         let r_same = mk_job(&vm1, &q1, true, 1, [None, None]);
-        h.engine.flights.push(Flight { job: r_same, computes: 0, renders: 1, compute_pipe: 0, published_ns: 415_000, doomed: false, recovery_suspect: false, initbm: false });
+        h.engine.flights.push(Flight { job: r_same, first: 0, computes: 0, renders: 1, compute_pipe: 0, published_ns: 415_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false });
         assert_eq!(h.defer_busy_coalesce(430_000), None);
         h.engine.flights.pop();
 
         // A render with queue_active == 2 coalesces up to K=6 passes before flushing.
         let r1 = mk_job(&vm1, &q1, true, 1, [None, None]);
-        h.engine.flights = vec![Flight { job: r1, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, doomed: false, recovery_suspect: false, initbm: false }];
+        h.engine.flights = vec![Flight { job: r1, first: 0, computes: 0, renders: 2, compute_pipe: 0, published_ns: 490_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false }];
         h.engine.pending = vec![mk_job(&vm1, &q1, true, 3, [Some(2), None])];
         assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
         // Same-queue interleaved compute active alongside renders bypasses render coalescing.
-        h.engine.flights.push(Flight { job: c1.clone(), computes: 1, renders: 0, compute_pipe: 0, published_ns: 495_000, doomed: false, recovery_suspect: false, initbm: false });
+        h.engine.flights.push(Flight { job: c1.clone(), first: 0, computes: 1, renders: 0, compute_pipe: 0, published_ns: 495_000, has_timestamps: false, doomed: false, recovery_suspect: false, initbm: false });
         assert_eq!(h.defer_busy_coalesce(501_000), None);
         h.engine.flights.pop();
         assert_eq!(h.defer_busy_coalesce(500_000), Some(18));
@@ -3496,6 +4073,7 @@ for token, text in {
     _scope = _scope.replace(token, text)
 harness = harness[:_scope_start] + _scope
 harness = harness.replace('__USAGE__', str(production.parent.parent / 'usage.rs'))
+harness = harness.replace('__POLICY__', str(production.parent / 'power/policy.rs'))
 harness = harness.replace('__FLIGHTS_LINE__', flights_line.strip())
 harness = harness.replace('__MAX_QUEUES_LINE__', max_queues_line.strip())
 harness = harness.replace('__HEAVY_LIMITS__', ' '.join(heavy_limits))
@@ -3570,6 +4148,8 @@ for token, declaration in {
     '__WAIT_STAMP_FOR__': 'fn wait_stamp_for(',
     '__CROSS_ENGINE_WAIT__': 'fn cross_engine_wait(',
     '__WAIT_COMPUTE_STAMPS_FOR__': 'fn wait_compute_stamps_for(',
+    '__COMPUTE_HORIZON_WAIT_CAP__': 'fn compute_horizon_wait_cap(',
+    '__COMPUTE_HORIZON_TIMESTAMP_FLOOR__': 'fn compute_horizon_timestamp_floor(',
     '__COMPUTE_QUEUE_IS_HEAVY__': 'fn compute_queue_is_heavy(',
     '__COMPUTE_HANDOFF_PIPE__': 'fn compute_handoff_pipe(',
     '__HAS_COMPUTE_PIPE_FOR_VM__': 'fn has_compute_pipe_for_vm(',

@@ -787,6 +787,14 @@ static int pci_pm_prepare(struct device *dev)
 	return 1;
 }
 
+static bool pci_pm_config_unavailable(struct pci_dev *dev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(dev->bus);
+
+	return bridge && bridge->resume_config_unavailable &&
+	       bridge->resume_config_unavailable(bridge, dev);
+}
+
 static void pci_pm_complete(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
@@ -795,7 +803,8 @@ static void pci_pm_complete(struct device *dev)
 	pm_generic_complete(dev);
 
 	/* Resume device if platform firmware has put it in reset-power-on */
-	if (pm_runtime_suspended(dev) && pm_resume_via_firmware()) {
+	if (pm_runtime_suspended(dev) && pm_resume_via_firmware() &&
+	    !pci_pm_config_unavailable(pci_dev)) {
 		pci_power_t pre_sleep_state = pci_dev->current_state;
 
 		pci_refresh_power_state(pci_dev);
@@ -1011,6 +1020,10 @@ static int pci_pm_resume_noirq(struct device *dev)
 	if (dev_pm_skip_resume(dev))
 		return 0;
 
+	/* Keep the driver's recovery callbacks, but leave config to the host. */
+	if (pci_pm_config_unavailable(pci_dev))
+		return pm_generic_resume_noirq(dev);
+
 	/*
 	 * In the suspend-to-idle case, devices left in D0 during suspend will
 	 * stay in D0, so it is not necessary to restore or update their
@@ -1047,6 +1060,10 @@ static int pci_pm_resume(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+
+	/* The host may already have restored the device in resume_early. */
+	if (pci_pm_config_unavailable(pci_dev))
+		return pm_generic_resume(dev);
 
 	/*
 	 * This is necessary for the suspend error path in which resume is

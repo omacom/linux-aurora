@@ -166,13 +166,13 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 10U);
 
 	/*
-	 * Firmware 27 wake clears blank/suspend early: the matching backlight
+	 * Firmware 27 wake clears suspend early: the matching backlight
 	 * core resume keeps a loader level below the floor, and only a later
 	 * request raises it.
 	 */
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
-	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, true), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
 	KUNIT_ASSERT_EQ(test, dcp_bl_prepare(&state, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 4U);
@@ -183,11 +183,14 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 10U);
 
-	/* Same wake path when only core_blank was set (v27_keep_level=1). */
+	/* An explicit blank survives both early wake and core resume. */
 	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 1000, true, 4, false, 0), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_set_minimum(&state, 10), 0);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, true), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 0);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, true, false), 0);
-	KUNIT_EXPECT_EQ(test, dcp_bl_wake_lit(&state), 4);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
+	KUNIT_EXPECT_EQ(test, state.target, 4U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);
 	KUNIT_EXPECT_EQ(test, state.target, 4U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 4, false, false), 0);

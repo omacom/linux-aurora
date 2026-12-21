@@ -112,12 +112,21 @@ properties:
   apple,camera-indicator:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
-      Optional. The display coprocessor that presents the software camera
-      indicator while the camera streams. Capture waits until the indicator is
-      presented, except with H17G display firmware, which cannot confirm it.
-      Set it only on Macs without a camera indicator light (MacBook Neo,
-      MacBook Pro with PROLED display); elsewhere the light already shows that
-      the camera is on.
+      Optional. The display next to this camera, whose built-in panel shows
+      the capture privacy indicator while the camera captures. A hardware
+      fact, set on every built-in camera that sits by a built-in panel,
+      whether or not the Mac also has a camera light. Capture waits until the
+      display reported a present carrying the indicator (see
+      Documentation/ABI/testing/sysfs-capture-privacy-indicator). On a camera
+      with apple,camera-privacy-led only when the user asked for it.
+
+  apple,camera-privacy-led:
+    type: boolean
+    description:
+      The camera has a hardware in-use light next to the lens that comes on
+      whenever the sensor is powered, with no software involved. A hardware
+      fact. Absent on cameras without one (MacBook Neo, MacBook Pro with
+      PROLED display).
 
   apple,center-stage:
     type: boolean

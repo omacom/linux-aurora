@@ -60,8 +60,8 @@ pub(crate) enum Board {
     None,
 }
 
-/// Per-SoC placement and size of the initdata objects that differ between G15 firmware
-/// builds; everything else keeps the canonical [`va`] values.
+/// Per-SoC placement and size of the initdata objects, and the render path capabilities, that
+/// differ between G15 firmware builds; everything else keeps the canonical [`va`] values.
 pub(crate) struct Layout {
     /// Root object version word.
     pub(crate) root_magic: u64,
@@ -78,6 +78,10 @@ pub(crate) struct Layout {
     /// may write the window; and the unmapped slots whose flag word is nevertheless 1.
     pub(crate) record_slots: &'static [(u32, u32, bool)],
     pub(crate) record_empty_writable: &'static [u8],
+    /// The firmware render path takes the mesh output hint (`DRM_ASAHI_RENDER_MESH_OUTPUT`)
+    /// over a primed parameter buffer: submit admits the hint and GET_PARAMS publishes
+    /// `DRM_ASAHI_FEATURE_RENDER_MESH_OUTPUT`.
+    pub(crate) mesh_output: bool,
 }
 
 /// Compute command register values that scale with the cluster count.
@@ -111,6 +115,8 @@ pub(crate) mod t6030 {
         iomaps: &super::IOMAPS,
         record_slots: &[],
         record_empty_writable: &[],
+        // Not qualified: no mesh render has run on the G15S render path.
+        mesh_output: false,
     };
 
     /// The two-cluster compute register values.

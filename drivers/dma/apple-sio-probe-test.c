@@ -29,16 +29,17 @@ static void sio_probe_nodes_test(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, apple_sio_probe_test));
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct device_node *np __free(device_node) = of_find_node_by_path(cases[i].path);
 		struct platform_device *pdev;
 		u64 mask;
 
+		KUNIT_ASSERT_NOT_NULL_MSG(test, np, "%s", cases[i].path);
 		pdev = kunit_platform_device_alloc(test, "apple-sio-probe-test", i);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
-		/* The device's release drops this reference */
-		pdev->dev.of_node = of_find_node_by_path(cases[i].path);
-		KUNIT_ASSERT_NOT_NULL_MSG(test, pdev->dev.of_node, "%s", cases[i].path);
+		platform_device_set_of_node(pdev, np);
 		mask = pdev->dev.coherent_dma_mask;
 		KUNIT_EXPECT_EQ_MSG(test, sio_probe(pdev), cases[i].err, "%s", cases[i].path);
+		platform_device_set_of_node(pdev, NULL);
 		/* Bad protocol tables are refused before DMA setup. */
 		if (cases[i].err == -ENODEV)
 			KUNIT_EXPECT_EQ_MSG(test, pdev->dev.coherent_dma_mask, mask, "%s",

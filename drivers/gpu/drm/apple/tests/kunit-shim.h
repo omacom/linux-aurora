@@ -10,6 +10,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+
+typedef int64_t s64;
 
 /* The fields of the DRM structs that dcp_ind_plane_check() reads. */
 struct drm_crtc;
@@ -52,8 +55,16 @@ struct kunit_suite { const char *name; struct kunit_case *test_cases; };
 } while (0)
 #define KUNIT_ASSERT_EQ(t, a, b) KUNIT_EXPECT_EQ(t, a, b)
 #define KUNIT_EXPECT_PTR_EQ(t, a, b) KUNIT_EXPECT_EQ(t, (uintptr_t)(a), (uintptr_t)(b))
+#define KUNIT_EXPECT_STREQ(t, a, b) do {				\
+	const char *_a = (a), *_b = (b);				\
+	if (!_a || !_b || strcmp(_a, _b) != 0) {			\
+		printf("FAIL %s:%d\n", __FILE__, __LINE__);		\
+		(t)->fail = 1;						\
+	}								\
+} while (0)
 #define KUNIT_EXPECT_TRUE(t, a) KUNIT_EXPECT_EQ(t, !!(a), 1)
 #define KUNIT_EXPECT_FALSE(t, a) KUNIT_EXPECT_EQ(t, !!(a), 0)
+#define KUNIT_ASSERT_TRUE(t, a) KUNIT_EXPECT_TRUE(t, a)
 #define KUNIT_SHIM_MAIN(s) int main(void)				\
 {									\
 	int bad = 0;							\

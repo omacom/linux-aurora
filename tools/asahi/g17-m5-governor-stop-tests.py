@@ -51,6 +51,12 @@ MUTATIONS = {
         MOD,
         '            self.governor.publish_failed();\n',
         ''),
+    'drop-unset-target-fallback': (
+        MOD,
+        '        if current == 0 && !self.power_target.engaged() {\n'
+        '            return false;\n'
+        '        }\n',
+        ''),
 }
 
 
@@ -383,6 +389,28 @@ mod tests {
         assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 24_240);
         assert_eq!(firmware(&device, |fw| fw.init.target_reason.load(Ordering::Relaxed)), 0x3000_001d);
         assert_eq!(firmware(&device, |fw| fw.port.reported_power.load(Ordering::Relaxed)), 0);
+    }
+
+    /// The M5 Pro/Max images ship the status-config target as 0: the firmware does not act on
+    /// it, so the cap goes through Region C and the target words stay untouched.
+    #[test]
+    fn low_power_cap_with_an_unset_target_uses_region_c() {
+        let device = device();
+        TARGET.store(0, Ordering::Relaxed);
+        firmware(&device, |fw| {
+            fw.init.target_word.store(0, Ordering::Relaxed);
+            fw.port.cap.store(3_300, Ordering::Relaxed);
+        });
+        assert!(busy(&device, 1));
+        assert_eq!(word(&device), 3_250, "Region C carries the cap, in 250 mW steps");
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 0);
+        assert_eq!(firmware(&device, |fw| fw.init.target_reason.load(Ordering::Relaxed)), 0);
+
+        firmware(&device, |fw| fw.port.cap.store(0, Ordering::Relaxed));
+        assert!(busy(&device, 2));
+        assert_eq!(word(&device), MAXIMUM, "the calibrated maximum goes back with the cap");
+        assert_eq!(firmware(&device, |fw| fw.init.target_word.load(Ordering::Relaxed)), 0);
+        assert_eq!(firmware(&device, |fw| fw.init.target_reason.load(Ordering::Relaxed)), 0);
     }
 }
 '''

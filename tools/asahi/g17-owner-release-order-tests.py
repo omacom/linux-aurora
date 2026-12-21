@@ -140,7 +140,7 @@ impl Pair {
     // This ordering fixture models no faulted/executed unstamped pair.
     fn executed_for_kill(&self, _: &Arc<Context>) -> bool { false }
     // Nor a guilty pair of a killed context.
-    fn guilty_for_kill(&self, _: &Arc<Context>, _: u64) -> bool { false }
+    fn guilty_for_kill(&self, _: &Arc<Context>) -> bool { false }
     fn guilty_released(&self) -> bool { false }
 SWITCH
     /// Host stand-in for a successful publication of `ordinal` (stand-in, not production).
@@ -211,23 +211,23 @@ fn main() {
     let mut render = RenderState { entries: vec![Some(RenderEntry {
         context: Some(c.clone()), preparing: None, growing: false, pair: Some(Box::new(pair)), borrowed_switch: None,
     })] };
-    assert!(!render.teardown_idle(&d, 0).unwrap(), "release waits for the new owner's first command");
-    assert!(render.teardown_idle(&b, 0).unwrap(), "unrelated releases are not held");
+    assert!(!render.teardown_idle(&d).unwrap(), "release waits for the new owner's first command");
+    assert!(render.teardown_idle(&b).unwrap(), "unrelated releases are not held");
     // A borrowed pair is judged by its snapshot; a stale snapshot outside a borrow is ignored.
     let borrowed = render.entries[0].as_mut().unwrap();
     let pair = borrowed.pair.take().unwrap();
     borrowed.borrowed_switch = pair.switch_in_flight();
     borrowed.preparing = Some(());
-    assert!(!render.teardown_idle(&d, 0).unwrap(), "a borrowed switching pair still holds the release");
+    assert!(!render.teardown_idle(&d).unwrap(), "a borrowed switching pair still holds the release");
     let entry = render.entries[0].as_mut().unwrap();
     entry.preparing = None;
     entry.pair = Some(pair);
     entry.pair.as_mut().unwrap().active.clear();
-    assert!(render.teardown_idle(&d, 0).unwrap(), "retirement of the first command releases the hold");
+    assert!(render.teardown_idle(&d).unwrap(), "retirement of the first command releases the hold");
     let entry = render.entries[0].as_mut().unwrap();
     entry.pair.as_mut().unwrap().active.push(Active { ticket: Ticket { ordinal: 1 } });
     entry.pair = None;
-    assert!(render.teardown_idle(&d, 0).unwrap(), "a stale snapshot without a borrow holds nothing");
+    assert!(render.teardown_idle(&d).unwrap(), "a stale snapshot without a borrow holds nothing");
 
     // Compute: only a published first command after the change holds the release.
     let mut service = Service { compute: vec![Some(ComputeEntry { queue: Some(Box::new(Queue {

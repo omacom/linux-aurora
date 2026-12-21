@@ -587,13 +587,19 @@ static int dwc3_gadget_set_ep_config(struct dwc3_ep *dep, unsigned int action)
 	const struct usb_endpoint_descriptor *desc;
 	struct dwc3_gadget_ep_cmd_params params;
 	struct dwc3 *dwc = dep->dwc;
+	u8 ep_type;
+	bool int_as_bulk;
 
 	comp_desc = dep->endpoint.comp_desc;
 	desc = dep->endpoint.desc;
+	ep_type = usb_endpoint_type(desc);
+	int_as_bulk = dwc->int_ep_as_bulk_quirk &&
+		      ep_type == USB_ENDPOINT_XFER_INT &&
+		      dwc->gadget->speed <= USB_SPEED_HIGH;
 
 	memset(&params, 0x00, sizeof(params));
 
-	params.param0 = DWC3_DEPCFG_EP_TYPE(usb_endpoint_type(desc))
+	params.param0 = DWC3_DEPCFG_EP_TYPE(int_as_bulk ? USB_ENDPOINT_XFER_BULK : ep_type)
 		| DWC3_DEPCFG_MAX_PACKET_SIZE(usb_endpoint_maxp(desc));
 
 	/* Burst size is only needed in SuperSpeed mode */
@@ -657,7 +663,8 @@ static int dwc3_gadget_set_ep_config(struct dwc3_ep *dep, unsigned int action)
 		else
 			dep->interval = 1 << (desc->bInterval - 1);
 
-		params.param1 |= DWC3_DEPCFG_BINTERVAL_M1(bInterval_m1);
+		if (!int_as_bulk)
+			params.param1 |= DWC3_DEPCFG_BINTERVAL_M1(bInterval_m1);
 	}
 
 	return dwc3_send_gadget_ep_cmd(dep, DWC3_DEPCMD_SETEPCONFIG, &params);

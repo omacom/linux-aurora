@@ -2,8 +2,15 @@
 
 //! Correlation for PMP's untagged, serialized device-power replies.
 
+pub(crate) const ENDPOINT: u8 = 0x20;
 pub(crate) const MARKER: u64 = 1 << 53;
 pub(crate) const SHIFT: u32 = 44;
+
+pub(crate) fn is_power_reply(ep: u8, message: u64) -> bool {
+    ep == ENDPOINT
+        && (message & MARKER) != 0
+        && matches!((message >> SHIFT) & 0xff, 0x0f | 0x10)
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -64,6 +71,15 @@ mod tests {
             assert!(state.begin(0x0f));
             state.reply(reply);
             assert_eq!(state, Command::Failed);
+        }
+    }
+
+    #[test]
+    fn wrong_endpoint_is_not_a_power_reply() {
+        let valid_reply = 0x0021000000000000;
+        assert!(is_power_reply(ENDPOINT, valid_reply));
+        for ep in [0x00, 0x07, 0x1f, 0x21, 0xff] {
+            assert!(!is_power_reply(ep, valid_reply));
         }
     }
 }

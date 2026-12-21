@@ -803,7 +803,46 @@ static void mt7932_awdl_event_ring_and_kick_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m->data_unkicked, 0U);
 }
 
+static void mt7932_awdl_netdev_naming_test(struct kunit *test)
+{
+	struct mt7932 *m = kunit_kzalloc(test, sizeof(*m), GFP_KERNEL);
+	struct pci_dev *pdev = kunit_kzalloc(test, sizeof(*pdev), GFP_KERNEL);
+	struct wiphy *wiphy = kunit_kzalloc(test, sizeof(*wiphy), GFP_KERNEL);
+	struct device_node *fake_of = kunit_kzalloc(test, sizeof(*fake_of),
+						    GFP_KERNEL);
+	struct net_device *netdev;
+
+	KUNIT_ASSERT_NOT_NULL(test, m);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, fake_of);
+
+	pdev->dev.of_node = fake_of;
+	wiphy->dev.parent = &pdev->dev;
+	wiphy->dev.of_node = NULL;
+	m->pdev = pdev;
+	m->wiphy = wiphy;
+	m->mac[0] = 0x00;
+	m->mac[5] = 0x10;
+
+	netdev = mt_awdl_alloc_netdev(m);
+	KUNIT_ASSERT_NOT_NULL(test, netdev);
+
+	KUNIT_EXPECT_EQ(test, netdev->name_assign_type,
+			(unsigned char)NET_NAME_PREDICTABLE);
+	KUNIT_EXPECT_STREQ(test, netdev->name, "awdl%d");
+	KUNIT_EXPECT_EQ(test, netdev->dev_port, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, netdev->dev.parent, &wiphy->dev);
+	KUNIT_EXPECT_PTR_NE(test, netdev->dev.parent, &pdev->dev);
+	KUNIT_EXPECT_NULL(test, netdev->dev.parent->of_node);
+	KUNIT_EXPECT_EQ(test, netdev->dev_addr[0], (u8)0x02);
+	KUNIT_EXPECT_EQ(test, netdev->dev_addr[5], (u8)0x11);
+
+	free_netdev(netdev);
+}
+
 static struct kunit_case mt7932_awdl_cases[] = {
+	KUNIT_CASE(mt7932_awdl_netdev_naming_test),
 	KUNIT_CASE(mt7932_awdl_routing_test),
 	KUNIT_CASE(mt7932_awdl_lifecycle_test),
 	KUNIT_CASE(mt7932_awdl_rollback_test),

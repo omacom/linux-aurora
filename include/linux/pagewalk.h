@@ -91,6 +91,8 @@ struct mm_walk_ops {
 	int (*install_pte)(unsigned long addr, unsigned long next,
 			   pte_t *ptep, struct mm_walk *walk);
 	enum page_walk_lock walk_lock;
+	/* The PMD callback understands leaves smaller than native PMD_SIZE. */
+	bool handles_subpage_pmd;
 };
 
 /*

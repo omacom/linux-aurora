@@ -46,6 +46,14 @@
 	};
 };
 
+&i2c0 {
+	status = "okay";
+};
+
+&ps_i2c0 {
+	status = "okay";
+};
+
 /*
  * The ISP and camera sensor have no power states here (J773s ADT no_ps), and
  * the ISP's own PMGR block sits behind ISP_SYS: keep every ISP domain off.

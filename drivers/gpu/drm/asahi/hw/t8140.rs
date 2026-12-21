@@ -77,6 +77,8 @@ const BASE: Config = Config {
     // Replaced by CONFIG. Keeping the old graph here makes every field of the 25G83
     // configuration explicit and gives the 26B123 override a non-recursive base.
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428),
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
+    firmware_render_barriers: false,
     // The layouts the A18 Pro has always run with.
     core_layout: crate::g17::CoreLayout {
         cores: None,

@@ -24,6 +24,8 @@ pub(crate) struct GpuAdt {
     pub(crate) text: Range<u64>,
     pub(crate) data: Range<u64>,
     pub(crate) performance: perf::Source,
+    /// The clock domains and memory controllers of a GPU whose layout needs them.
+    pub(crate) fabric: Option<perf::Fabric>,
     /// The firmware layout the boot loader's handoff describes.
     pub(crate) layout: &'static hw::FwLayout,
 }
@@ -280,6 +282,18 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config, regions: Regions) -> Resu
         );
         EINVAL
     })?;
+    let fabric = if layout.initdata.aux_tables.is_some() {
+        Some(perf::parse_fabric(&copy).map_err(|error| {
+            dev_err!(
+                dev,
+                "G16: the ADT's CS and AFR states or memory controllers rejected: {:?}\n",
+                error
+            );
+            EINVAL
+        })?)
+    } else {
+        None
+    };
     dev_info!(
         dev,
         "M4 original ADT performance source PA={:#x} bytes={:#x} sha256={} states={}\n",
@@ -298,6 +312,7 @@ pub(crate) fn read(dev: &device::Device, cfg: &Config, regions: Regions) -> Resu
             text,
             data,
             performance,
+            fabric,
             layout,
         }),
         GFP_KERNEL,

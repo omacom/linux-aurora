@@ -21,6 +21,7 @@ properties:
     oneOf:
       - items:
           - enum:
+              - apple,t6000-clpc
               - apple,t6020-clpc
               - apple,t6022-clpc
               - apple,t6030-clpc

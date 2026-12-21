@@ -89,8 +89,10 @@ static bool dcp_crtc_route_ready(struct drm_crtc *c,struct drm_atomic_commit *a,
 static bool dcp_crtc_needs_route_start(struct apple_dcp *d){return false;}
 static int dcp_typec_prepare_route(struct apple_dcp *d){return 0;}
 static int apple_drm_fabric_hold(void){return 0;}
-static void dcp_poweron(struct apple_dcp *d){assert(d->typec_enable_pending);powered++;}
-static void dcp_external_recover(struct apple_dcp *d){}
+static int dcp_poweron(struct apple_dcp *d){assert(d->typec_enable_pending);powered++;return 0;}
+static int dcp_external_recover(struct apple_dcp *d){return 0;}
+/* The capture indicator re-arms on a lit CRTC; not under test here. */
+static void dcp_indicator_crtc_lit(struct apple_dcp *d,bool lit){}
 static bool pipe_off;
 static bool dcp_external_pipe_off(struct apple_dcp *d){return pipe_off;}
 static bool drm_atomic_crtc_needs_modeset(struct drm_crtc_state *s){return true;}

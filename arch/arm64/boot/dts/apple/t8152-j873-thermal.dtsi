@@ -42,7 +42,7 @@
 	temperature-TCMb { apple,key-id = "TCMb"; label = "SMC TCMb"; };
 	temperature-TH0a { apple,key-id = "TH0a"; label = "SMC TH0a"; };
 	temperature-TH0b { apple,key-id = "TH0b"; label = "SMC TH0b"; };
-	temperature-TH0x { apple,key-id = "TH0x"; label = "SMC TH0x"; };
+	temperature-th0x { apple,key-id = "TH0x"; label = "SMC TH0x"; };
 	temperature-THSP { apple,key-id = "THSP"; label = "SMC THSP"; };
 	temperature-TIED { apple,key-id = "TIED"; label = "SMC TIED"; };
 	temperature-TMVR { apple,key-id = "TMVR"; label = "SMC TMVR"; };
@@ -92,7 +92,7 @@
 	temperature-TVN1 { apple,key-id = "TVN1"; label = "SMC TVN1"; };
 	temperature-TVNS { apple,key-id = "TVNS"; label = "SMC TVNS"; };
 	temperature-TVS0 { apple,key-id = "TVS0"; label = "SMC TVS0"; };
-	temperature-TW0P { apple,key-id = "TW0P"; label = "SMC TW0P"; };
+	temperature-tw0p { apple,key-id = "TW0P"; label = "SMC TW0P"; };
 	temperature-Ta0O { apple,key-id = "Ta0O"; label = "SMC Ta0O"; };
 	temperature-Ta0P { apple,key-id = "Ta0P"; label = "SMC Ta0P"; };
 	temperature-Ta0Q { apple,key-id = "Ta0Q"; label = "SMC Ta0Q"; };

@@ -16,6 +16,7 @@
 
 /dts-v1/;
 
+#define T6050_ATC2_USB4_ROUTER
 #include "t6050-max.dtsi"
 
 / {
@@ -29,6 +30,8 @@
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
 		bluetooth0 = &n1_beta;
+		atcphy1 = &atc1_phy;
+		atcphy2 = &atc2_phy;
 	};
 
 	chosen {
@@ -151,14 +154,14 @@
 #include "hwmon-mini.dtsi"
 
 &smc_hwmon {
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tw0p;
 
 	/*
 	 * The T6050 SMC spells the fan mode key F0md, as on J714s, J716s, K116s
 	 * and J775d. No apple,fan-manual-control: the SMC drives the fan.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 	};
 };
@@ -170,6 +173,9 @@
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
 
+/* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
+#include "t6050-jack.dtsi"
+
 /*
  * Rear ports 1 and 2's USB4 routers with their PCIe and DP tunnels, and rear port 1 (ATC0, hpm0,
  * the debug port) itself. The J873s ADT has acio0-2, acio-cpu0-2, dart-acio0-2 and apciec0-2
@@ -177,12 +183,13 @@
  * NHI, DART and tunnel tunables and host DROM body are the same on every T6050 board checked
  * (K114s, K116s, J714s, J716c). Rear port 1's PHY gets its tables from the boot loader on a normal
  * boot (aura#574). The CIO RX_TOP values are not in hand for this board and are left unset (the
- * PHY driver skips an absent CIO80 tunable). Rear port 3's router (acio2) waits: its USB chain is
- * enabled by aura's dcpext0 display handoff (t6050-desktop.dtsi), which must stay in charge of it.
+ * PHY driver skips an absent CIO80 tunable).
  */
-#include "t6050-j714s-left-usb4.dtsi"
-#include "t6050-atc1-dp-tunnel.dtsi"
-#include "t6050-atc0-enable.dtsi"
+#include "t6050-desktop-usb4.dtsi"
+
+&atc0_typec {
+	label = "USB-C Back-middle";
+};
 
 &atc0_phy {
 	/delete-property/ apple,tunable-lane0-rx-top-cio;
@@ -194,9 +201,9 @@
 	/delete-property/ apple,tunable-lane1-rx-top-cio;
 };
 
-/* The LSTX pins of the two routers: 77 (acio0) and 79 (acio1) */
+/* LSTX on AOP GPIOs 77, 79 and 81 for acio0..2. */
 &pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 5>;
+	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
 };
 
 /* Stockholm NFC: this ADT lists it at aop-spmi0 follower 9 (t6050-peripherals.dtsi). */

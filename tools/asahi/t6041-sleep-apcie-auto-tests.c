@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Host regression test for T6041 sleep APCIe auto-PM wake before GP PCIe save/stop/restore. */
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,6 +79,8 @@ static bool test_bit(unsigned int bit, const unsigned long *addr)
 struct t6041_sleep {
 	void __iomem **ps_restore;
 	unsigned int n_restore;
+	unsigned long ps_memory[1];
+	unsigned long ps_auto_pending[1];
 	void __iomem *ps_spmi_a0;
 	void __iomem *ps_apcie[T6041_APCIE_PS_COUNT];
 	void __iomem *cluster;
@@ -117,6 +120,7 @@ struct t6041_sleep {
 	u32 pre_disp_cluster[2];
 	u32 pre_ways[4 * AMCC_MAX_GROUPS];
 	u32 pre_cache[4 * AMCC_MAX_GROUPS];
+	bool mcc_restore_pending;
 	bool pre_a0;
 	u32 aop_pre[AOP_PS_WORDS];
 };
@@ -295,6 +299,39 @@ static void writel(u32 val, void __iomem *addr)
 #define readl_poll_timeout_atomic(reg, val, cond, sleep_us, timeout_us) \
 	((void)(sleep_us), t6041_poll_until_us(reg, val, cond, timeout_us))
 
+/* One word covers all registers of the model. */
+#define __set_bit(bit, addr) ((addr)[0] |= BIT(bit))
+
+static inline bool __test_and_clear_bit(unsigned int bit, unsigned long *addr)
+{
+	bool was_set = test_bit(bit, addr);
+
+	addr[0] &= ~BIT(bit);
+	return was_set;
+}
+
+static bool held;
+static int wake_checks, wake_on_check;
+static int enclave_error, enclave_calls, mcc_calls;
+
+#define dev_err(...) ((void)0)
+#define spin_table_hold_parked() (assert(!held), held = true, 0)
+#define spin_table_unhold_parked() (assert(held), held = false)
+#define apple_sleep_coprocs_check_all() 0
+#define pm_wakeup_pending() (++wake_checks == wake_on_check)
+#define apple_sleep_enclave_stop_all() (enclave_calls++, enclave_error)
+
+static inline void t6041_mcc_active(struct t6041_sleep *s)
+{
+	for (unsigned int i = 0; i < s->n_restore; i++) {
+		if (!test_bit(i, s->ps_auto_pending))
+			continue;
+		assert(!(ps_apcie_regs[i] & PS_AUTO_ENABLE));
+		assert((ps_apcie_regs[i] & PS_ACTUAL) == PS_ACTUAL);
+	}
+	mcc_calls++;
+}
+
 /* ACTUAL_FUNCTIONS */
 
 static void *ps_restore_arr[T6041_APCIE_PS_COUNT];
@@ -305,6 +342,12 @@ static void init_sleep(struct t6041_sleep *s)
 {
 	unsigned int i;
 
+	held = false;
+	wake_checks = 0;
+	wake_on_check = 0;
+	enclave_error = 0;
+	enclave_calls = 0;
+	mcc_calls = 0;
 	memset(s, 0, sizeof(*s));
 	memset(ps_apcie_regs, 0, sizeof(ps_apcie_regs));
 	memset(ps_apcie_writes, 0, sizeof(ps_apcie_writes));
@@ -444,7 +487,8 @@ static void test_wake_clkgated_sys_gp(void)
 	assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_GP]) == 0xf);
 	assert(!(ps_apcie_regs[T6041_APCIE_GP] & PS_AUTO_ENABLE));
 	assert(FIELD_GET(PS_ACTUAL, ps_apcie_regs[T6041_APCIE_SYS_GP]) == 0xf);
-	assert(!(ps_apcie_regs[T6041_APCIE_SYS_GP] & PS_AUTO_ENABLE));
+	assert(ps_apcie_regs[T6041_APCIE_SYS_GP] & PS_AUTO_ENABLE);
+	assert(FIELD_GET(PS_AUTO_STATE, ps_apcie_regs[T6041_APCIE_SYS_GP]) == 0xf);
 	for (int p = 0; p < 2; p++) {
 		assert(gp_port_regs[p][APCIE_PORT_APPCLK / 4] & APCIE_PORT_APPCLK_EN);
 		assert(gp_port_regs[p][APCIE_PORT_PERST / 4] == BIT(0));
@@ -528,7 +572,91 @@ static void test_wake_timeout_reported(void)
 
 	late = t6041_gp_pcie_clk(&s);
 	assert(late == 0x3);
+	assert(ps_apcie_regs[T6041_APCIE_SYS_GP] & PS_AUTO_ENABLE);
 }
+
+#ifdef TEST_MEMORY_PREPARE
+/* Reuse three model words for memory domains, including a fused-off channel. */
+static void test_memory_refusal_and_retry(void)
+{
+	static u32 planes[4 * AMCC_PLANE_STRIDE / sizeof(u32)];
+	struct t6041_sleep s;
+	unsigned int first = T6041_APCIE_ANS, second = T6041_APCIE_GP;
+	unsigned int fused = T6041_APCIE_SYS_GP;
+	u32 first_pre = PS_TARGET | PS_AUTO_ENABLE;
+	u32 second_pre = first_pre | FIELD_PREP(PS_AUTO_STATE, 4) | FIELD_PREP(PS_ACTUAL, 4);
+
+	init_sleep(&s);
+	s.ngroups = 1;
+	s.amccb[0] = planes;
+	planes[0x2800 / 4] = 7;
+	planes[0x2804 / 4] = 5;
+	s.ps_apcie[first] = NULL;
+	s.ps_apcie[second] = NULL;
+	s.ps_apcie[fused] = NULL;
+	s.gp_port[0] = NULL;
+	s.ps_memory[0] = BIT(first) | BIT(second) | BIT(fused);
+	ps_apcie_regs[first] = first_pre;
+	ps_apcie_regs[second] = second_pre;
+	ps_apcie_regs[T6041_APCIE_ST0] = first_pre;
+	ps_apcie_stuck[second] = true;
+
+	wake_on_check = 1;
+	assert(t6041_prepare_commit(&s) == -EBUSY);
+	assert(!held && !enclave_calls && !ps_apcie_writes[first]);
+
+	/* No SEP request and no AUTO re-arm while the PMP is live. */
+	wake_on_check = 0;
+	assert(t6041_prepare_commit(&s) == -ETIMEDOUT);
+	assert(!held && !enclave_calls);
+	assert(!(ps_apcie_regs[first] & PS_AUTO_ENABLE));
+	assert(!(ps_apcie_regs[second] & PS_AUTO_ENABLE));
+	assert(t6041_prepare_commit(&s) == -ETIMEDOUT);
+	assert(!held && !enclave_calls);
+
+	ps_apcie_stuck[second] = false;
+	ps_apcie_regs[second] |= PS_ACTUAL;
+	wake_on_check = wake_checks + 2;
+	assert(t6041_prepare_commit(&s) == -EBUSY);
+	assert(!held && !enclave_calls);
+
+	enclave_error = -EBUSY;
+	assert(t6041_prepare_commit(&s) == -EBUSY);
+	assert(!held && enclave_calls == 1);
+	assert(!ps_apcie_writes[fused]);
+
+	/* A successful retry must retain both AUTO_STATE values, including zero. */
+	enclave_error = 0;
+	assert(t6041_prepare_commit(&s) == 0);
+	assert(held && enclave_calls == 2);
+	t6041_save(&s);
+	assert(s.ps_pre[first] == first_pre && s.ps_pre[second] == second_pre);
+	ps_apcie_regs[first] |= PS_AUTO_STATE | PS_AUTO_ENABLE;
+	ps_apcie_regs[second] &= ~(PS_AUTO_STATE | PS_ACTUAL);
+	ps_apcie_regs[T6041_APCIE_ST0] |= PS_AUTO_STATE;
+	/* A late wake must not reach a gated plane. */
+	assert(t6041_ps_restore(&s) == 1);
+	assert(!mcc_calls && s.ps_auto_pending[0] && s.mcc_restore_pending);
+
+	/* Another suspend must not save the unrestored cache state over the original. */
+	spin_table_unhold_parked();
+	planes[0x2800 / 4] = 1;
+	planes[0x2804 / 4] = 0;
+	ps_apcie_regs[second] |= PS_ACTUAL;
+	assert(t6041_prepare_commit(&s) == 0);
+	t6041_save(&s);
+	assert(s.pre_ways[0] == 7 && s.pre_cache[0] == 5);
+	assert(t6041_ps_restore(&s) == 0);
+	assert(mcc_calls == 1 && !s.ps_auto_pending[0] && !s.mcc_restore_pending);
+	assert(ps_apcie_regs[first] & PS_AUTO_ENABLE);
+	assert(!(ps_apcie_regs[first] & PS_AUTO_STATE));
+	assert(ps_apcie_regs[second] & PS_AUTO_ENABLE);
+	assert(FIELD_GET(PS_AUTO_STATE, ps_apcie_regs[second]) == 4);
+	assert(ps_apcie_regs[T6041_APCIE_ST0] & PS_AUTO_ENABLE);
+	assert(!(ps_apcie_regs[T6041_APCIE_ST0] & PS_AUTO_STATE));
+	assert(!ps_apcie_writes[fused]);
+}
+#endif
 
 int main(void)
 {
@@ -537,6 +665,9 @@ int main(void)
 	test_off_domains_untouched();
 	test_parent_before_child_wake();
 	test_wake_timeout_reported();
-	printf("PASS: t6041-sleep APCIe auto-PM wake tests (5/5)\n");
+#ifdef TEST_MEMORY_PREPARE
+	test_memory_refusal_and_retry();
+#endif
+	printf("PASS: t6041-sleep auto-PM tests\n");
 	return 0;
 }

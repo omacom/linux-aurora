@@ -120,6 +120,26 @@ static void pmp_devices_t6031(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_pmp_devices_valid(table, len, seed, ack, true));
 }
 
+/* The AGX record is found by name: record 13 on T6031, record 4 on T6030. */
+static void pmp_record_of_name(struct kunit *test)
+{
+	const size_t len = 35 * PMP_SOC_DEVICE_SIZE;
+	u8 *table = kunit_kzalloc(test, len, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, table);
+	KUNIT_EXPECT_EQ(test, apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0"), -ENOENT);
+	memcpy(table + 13 * PMP_SOC_DEVICE_SIZE + PMP_SOC_DEVICE_NAME, "AGX", 3);
+	KUNIT_EXPECT_EQ(test, apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0"), 13);
+	/* A longer name that starts with AGX is another device. */
+	memcpy(table + 4 * PMP_SOC_DEVICE_SIZE + PMP_SOC_DEVICE_NAME, "AGXSYS", 6);
+	KUNIT_EXPECT_EQ(test, apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0"), 13);
+	/* Two records with the name: ambiguous. */
+	memcpy(table + 4 * PMP_SOC_DEVICE_SIZE + PMP_SOC_DEVICE_NAME, "AGX\0\0\0", 6);
+	KUNIT_EXPECT_EQ(test, apple_pmp_record_of_name(table, len, "AGX\0\0\0\0\0"), -ENOENT);
+	/* A partial record is not a table. */
+	KUNIT_EXPECT_EQ(test, apple_pmp_record_of_name(table, len - 1, "AGX\0\0\0\0\0"), -ENOENT);
+}
+
 static void pmp_ranges_reject_bad_records(struct kunit *test)
 {
 	u8 table[3 * PMP_PTD_RANGE_SIZE];
@@ -325,6 +345,7 @@ static struct kunit_case apple_pmp_report_cases[] = {
 	KUNIT_CASE(pmp_devices_seed_and_ack),
 	KUNIT_CASE(pmp_devices_reordered),
 	KUNIT_CASE(pmp_devices_t6031),
+	KUNIT_CASE(pmp_record_of_name),
 	KUNIT_CASE(pmp_records_t8122),
 	KUNIT_CASE(pmp_bootargs_valid_ids),
 	KUNIT_CASE(pmp_bootargs_reject_truncation),

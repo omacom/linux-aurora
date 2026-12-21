@@ -2,19 +2,215 @@
 /dts-v1/;
 
 #include "t8152.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/spmi/spmi.h>
 
 / {
 	model = "Apple iMac (J833ct)";
 	compatible = "apple,j833ct", "apple,t8152", "apple,arm-platform";
 	chassis-type = "all-in-one";
+
+	soc {
+		atc2_dpin0: displayport@381e50000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e50000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1795 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		atc2_dpin1: displayport@381e58000 {
+			compatible = "apple,t8152-dpin", "apple,dpin";
+			reg = <0x3 0x81e58000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 1796 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
 };
 
-/*
- * Stockholm NFC is present on J833ct with the same SMC pcIO enable command
- * (0x0016000000800000) as J873g and J804, but J833ct does not enable &smc
- * yet so there is no smc_pcio provider for enable-gpios. Keep aop_spmi0
- * enabled and disable only the follower until &smc is wired on J833ct.
- */
-&stockholm {
-	status = "disabled";
+&pinctrl_ap {
+	/* ADT no-restore-gpio-pins */
+	gpio-reserved-ranges = <78 2>, <208 1>;
+	status = "okay";
 };
+
+&smc {
+	apple,notifications;
+
+	hwmon {
+		compatible = "apple,smc-hwmon";
+		apple,discover-temperatures;
+	};
+
+	smc_pcio: gpio {
+		compatible = "apple,smc-pcio-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		/* Stockholm VEN is the only output used here. */
+		apple,output-commands = /bits/ 64 <0x0016000000800000>;
+	};
+};
+
+&stockholm {
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+&{/soc} {
+	pinctrl_aop: pinctrl@310824000 {
+		compatible = "apple,t8152-pinctrl", "apple,t8103-pinctrl";
+		reg = <0x3 0x10824000 0x0 0x4000>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl_aop 0 0 77>;
+		apple,npins = <77>;
+	};
+
+	/* All four USB-C ports share nub-spmi-a0 on the iMac. */
+	nub_spmi_a0: spmi@308908000 {
+		compatible = "apple,t8152-spmi", "apple,t8142-spmi";
+		reg = <0x3 0x08908000 0x0 0x4000>,
+		      <0x3 0x08904000 0x0 0x4000>,
+		      <0x3 0x08900000 0x0 0x4000>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 682 IRQ_TYPE_LEVEL_HIGH>;
+
+		hpm0: usb-pd@c {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0xc SPMI_USID>;
+			interrupts = <11 IRQ_TYPE_EDGE_RISING>,
+				     <17 IRQ_TYPE_EDGE_RISING>,
+				     <19 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec0: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-right";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec0_ss: endpoint {
+							remote-endpoint = <&atc0_phy_typec>;
+						};
+					};
+				};
+			};
+		};
+
+		hpm1: usb-pd@a {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0xa SPMI_USID>;
+			interrupts = <37 IRQ_TYPE_EDGE_RISING>,
+				     <43 IRQ_TYPE_EDGE_RISING>,
+				     <45 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec1: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-right-middle";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec1_ss: endpoint {
+							remote-endpoint = <&atc1_phy_typec>;
+						};
+					};
+				};
+			};
+		};
+
+		hpm2: usb-pd@8 {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0x8 SPMI_USID>;
+			interrupts = <63 IRQ_TYPE_EDGE_RISING>,
+				     <69 IRQ_TYPE_EDGE_RISING>,
+				     <71 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec2: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-left-middle";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec2_ss: endpoint {
+							remote-endpoint = <&atc2_phy_typec>;
+						};
+					};
+				};
+			};
+		};
+
+		hpm3: usb-pd@6 {
+			compatible = "apple,t8152-sn201202x", "apple,t8132-sn201202x",
+				     "apple,sn201202x";
+			reg = <0x6 SPMI_USID>;
+			interrupts = <89 IRQ_TYPE_EDGE_RISING>,
+				     <95 IRQ_TYPE_EDGE_RISING>,
+				     <97 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "irq", "sleep", "wake";
+
+			typec3: connector {
+				compatible = "usb-c-connector";
+				label = "USB-C Back-left";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* USB: role switch left to the loader. */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						typec3_ss: endpoint {
+							remote-endpoint = <&atc3_phy_typec>;
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+#include "t8152-j873-usb.dtsi"
+#include "t8152-j873-usb4.dtsi"
+#include "t8152-j833ct-usb4-port2.dtsi"

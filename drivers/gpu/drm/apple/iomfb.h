@@ -225,6 +225,12 @@ enum dcpep_method {
 	 * see dcp_v27_set_cm_mode(). No 27.0 ID, so it is never required.
 	 */
 	dcpep_v27_cm_mode_a007,
+	/*
+	 * Firmware 27.2 IOMFB block set/get, see
+	 * dcp_panel_clear_layer0_curve(). Never required.
+	 */
+	dcpep_v27_set_block_a119,
+	dcpep_v27_get_block_a120,
 	dcpep_num_methods
 };
 
@@ -283,6 +289,8 @@ int iomfb_wait_channels_idle(struct apple_dcp *dcp, unsigned int timeout_ms);
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on);
 bool iomfb_v27_sleep_described(struct apple_dcp *dcp);
 void iomfb_v27_wake_present(struct apple_dcp *dcp);
+void iomfb_edr_wind_down_v27(struct apple_dcp *dcp);
+void iomfb_edr_poweroff_v27(struct apple_dcp *dcp);
 int iomfb_v27_sleep_plain(struct apple_dcp *dcp, bool on);
 int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
 			 u32 in_len, u32 out_len);
@@ -525,7 +533,7 @@ struct dcp_get_mode_info_resp_v26_6 {
 	u8 opaque[0x74];
 } __packed;
 
-/* Desktop 26.6 (A469), 27.0 (A479), and 27.2 (A529) take the bare client identity. */
+/* Classic 14.7, desktop 26.6 and 27.x take the bare client identity. */
 struct iomfb_abort_swaps_dcp_req_v26_6 {
 	u64 client;
 } __packed;

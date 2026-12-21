@@ -41,9 +41,11 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use kernel::prelude::*;
 
-/// Backend-owned qualified statistics reader for G17, G16, G15 and M3 GPUs.
+/// Backend-owned qualified statistics reader for G18, G17, G16, G15 and M3 GPUs.
 pub(crate) enum QualifiedReader {
     G17(crate::g17::stats::Reader),
+    #[cfg(CONFIG_DRM_ASAHI_G18)]
+    G18(crate::g18::stats::Reader),
     #[cfg(CONFIG_DRM_ASAHI_G16)]
     G16(crate::g16::stats::Reader),
     #[cfg(CONFIG_DRM_ASAHI_G15)]
@@ -56,6 +58,8 @@ impl QualifiedReader {
     pub(crate) fn read(&self) -> crate::g17::telemetry::Readout {
         match self {
             Self::G17(reader) => reader.read(),
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            Self::G18(reader) => reader.read(),
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             Self::G16(reader) => reader.read(),
             #[cfg(CONFIG_DRM_ASAHI_G15)]
@@ -68,6 +72,8 @@ impl QualifiedReader {
     pub(crate) fn suspend(&self, suspended: bool) {
         match self {
             Self::G17(reader) => reader.suspend(suspended),
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            Self::G18(reader) => reader.suspend(suspended),
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             Self::G16(reader) => reader.suspend(suspended),
             #[cfg(CONFIG_DRM_ASAHI_G15)]
@@ -80,6 +86,8 @@ impl QualifiedReader {
     pub(crate) fn frequency(&self) -> Option<(Option<u64>, u64)> {
         match self {
             Self::G17(reader) => reader.frequency(),
+            #[cfg(CONFIG_DRM_ASAHI_G18)]
+            Self::G18(reader) => reader.frequency(),
             #[cfg(CONFIG_DRM_ASAHI_G16)]
             Self::G16(reader) => reader.frequency(),
             #[cfg(CONFIG_DRM_ASAHI_G15)]

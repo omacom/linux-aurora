@@ -663,6 +663,13 @@ struct pci_host_bridge {
 	 * core locks inline (schedule work instead).
 	 */
 	void (*pm_state_change)(struct pci_host_bridge *bridge, struct pci_dev *dev);
+	/*
+	 * True while the host owns configuration recovery for a device
+	 * unavailable during system resume. Called as early as noirq.
+	 * The host must restore it or arrange its re-enumeration.
+	 */
+	bool (*resume_config_unavailable)(struct pci_host_bridge *bridge,
+					  struct pci_dev *dev);
 	void		*release_data;
 	unsigned int	ignore_reset_delay:1;	/* For entire hierarchy */
 	unsigned int	no_ext_tags:1;		/* No Extended Tags */

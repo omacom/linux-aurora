@@ -34,6 +34,8 @@ pub(crate) const NOTIFIER: usize = 0xc00;
 pub(crate) const PREEMPT_SIZE: usize = 0x4000;
 pub(crate) const AUX_SIZE: usize = 0x4000;
 pub(crate) const CONTEXT_STORE_SIZE: usize = 0x40000;
+/// The largest context store of any layout; the client VA layout has room for it.
+pub(crate) const MAX_CONTEXT_STORE_SIZE: usize = 0x80000;
 pub(crate) const POOL_SIZE: usize = 0x2000000;
 pub(crate) const POOL_STATE_SIZE: usize = 0x20000;
 pub(crate) const PAGE_LIST_SIZE: usize = 0x4000;
@@ -87,8 +89,16 @@ pub(crate) struct Layout {
     pub(crate) has_usc_base_reg: bool,
     /// Four sub-offsets inside `context_store_gva` written at `StartCompute +0x188..+0x1a0`.
     pub(crate) context_store_offsets: [u64; 4],
+    /// Bytes of the context store [`Self::context_store_offsets`] point into.
+    pub(crate) context_store_size: usize,
     /// Pool threshold words written at compute work `+0x873` and `+0x87b`.
     pub(crate) pool_words: [u64; 2],
+    /// Packed compute UMA page-table cache (PTC) policy word (`0xa599`): min, mid and max
+    /// entries in bits 15:0, 31:16 and 63:32.
+    pub(crate) uma_ptc: u64,
+    /// Packed compute DUPM resource-control word (`0xd411`): low and high limits in bits 31:0
+    /// and 63:32.
+    pub(crate) dupm: u64,
 }
 
 pub(crate) const V25G83: Layout = Layout {
@@ -102,7 +112,10 @@ pub(crate) const V25G83: Layout = Layout {
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x1588000, 0xef8000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
 };
 
 pub(crate) const V26B123: Layout = Layout {
@@ -116,7 +129,10 @@ pub(crate) const V26B123: Layout = Layout {
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x1588000, 0xef8000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
 };
 
 pub(crate) const V26B123_G15S: Layout = Layout {
@@ -130,7 +146,28 @@ pub(crate) const V26B123_G15S: Layout = Layout {
     has_reg_12091: true,
     has_usc_base_reg: false,
     context_store_offsets: [0, 0x1e400, 0x3c800, 0x3d800],
+    context_store_size: CONTEXT_STORE_SIZE,
     pool_words: [0x31cc000, 0x2308000],
+    uma_ptc: 0x20 | (0x40 << 16) | (0x132 << 32),
+    dupm: 1 | (2 << 32),
+};
+
+/// G15C (four clusters): the G15S work with what scales with the clusters.
+/// - The saved-state pointers are at 0xd80 + 0x700 per cluster of the preemption buffer, as a
+///   J516C's compute commands have them on 14.x (`g15::hw::t6031`) and as [`V26B123`] and
+///   [`V26B123_G15S`] have them for one and two clusters.
+/// - The context store holds two banks of ten 0x1800-byte slots per cluster and 0x400 bytes,
+///   then the 0x800-byte tails: what T6041's four clusters take (g17
+///   `OperandState::FOUR_BY_TEN`), by the rule of the one- and two-cluster offsets above.
+/// - The PTC and DUPM words are the ones a J516C's compute commands program on 14.x; the
+///   T6030's are the same on 14.x and 26B123.
+pub(crate) const V26B123_G15C: Layout = Layout {
+    preempt_tail: 0xd80 + 4 * 0x700,
+    context_store_offsets: [0, 0x3c400, 0x78800, 0x7a800],
+    context_store_size: 0x80000,
+    uma_ptc: 0x20 | (0x40 << 16) | (0x60 << 32),
+    dupm: 0x140 | (0x3c0 << 32),
+    ..V26B123_G15S
 };
 
 const fn valid(l: &Layout) -> bool {
@@ -141,12 +178,14 @@ const fn valid(l: &Layout) -> bool {
         && l.cached <= SEQ_EMBEDDED
         && SEQ_EMBEDDED + SEQ_SIZE <= NOTIFIER
         && l.preempt_tail + 0x20 <= PREEMPT_SIZE as u64
-        && l.context_store_offsets[3] + 0x1000 <= CONTEXT_STORE_SIZE as u64
+        && l.context_store_size <= MAX_CONTEXT_STORE_SIZE
+        && l.context_store_offsets[3] + 0x1000 <= l.context_store_size as u64
 }
 const _: () = assert!(
     valid(&V25G83)
         && valid(&V26B123)
         && valid(&V26B123_G15S)
+        && valid(&V26B123_G15C)
         && REGS + (SEL.len() + 5) * 12 <= HEAD_ACTIVE_SIZE
         && HEAD_ACTIVE_SIZE <= BODY_ACTIVE_START
         && BODY_ACTIVE_START <= GENERATION

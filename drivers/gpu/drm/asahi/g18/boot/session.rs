@@ -6,17 +6,21 @@ use super::*;
 mod compute_session;
 #[path = "recovery.rs"]
 mod recovery;
+pub(crate) use recovery::JOB_WATCHDOG_MS;
 use recovery::{Failure, JobEnd, JobFailure, JobPath};
-use core::{ops::Range,sync::atomic::AtomicI32};
+use core::{ops::Range,ptr,sync::atomic::{AtomicI32,AtomicPtr}};
 use crate::{g18::uapi::application::{G18ApplicationRender,G18RenderJobSink,G18RenderRetirement},
     g18::drm::G18DrmRuntime,
     g18::runtime::graphics_job::application::ApplicationJob};
 
 pub(crate) struct ApplicationOwner {
     session: Arc<Mutex<Retained>>,
+    stats: Arc<crate::g18::stats::G18Stats>,
     failed: Arc<AtomicBool>,
     /// [`JobPath::bit`]s of paths a stranded job quarantined.
     quarantined: Arc<AtomicU32>,
+    sleeping: Arc<AtomicBool>,
+    sleep_commit: AtomicPtr<c_void>,
 }
 
 impl ApplicationOwner {
@@ -35,10 +39,10 @@ impl ApplicationOwner {
         where F: FnOnce(&mut G18Session)->core::result::Result<(),Failure> + Send + 'static {
         if self.failed.load(Ordering::Acquire) {return Err(Failure::Fatal(EIO));}
         let session=self.session.clone();let failed=self.failed.clone();
-        let quarantined=self.quarantined.clone();
+        let quarantined=self.quarantined.clone();let sleeping=self.sleeping.clone();
         let ticket=Arc::new(AtomicI32::new(TICKET_RUNNING),GFP_KERNEL)?;let done=ticket.clone();
         kernel::workqueue::system_long().try_spawn(GFP_KERNEL,move || {
-            done.store(Self::outcome(&session,&failed,&quarantined,task),Ordering::Release);
+            done.store(Self::outcome(&session,&failed,&quarantined,&sleeping,task),Ordering::Release);
         })?;
         let waited=Instant::<Monotonic>::now();
         loop {
@@ -61,15 +65,24 @@ impl ApplicationOwner {
         where F: FnOnce(&mut G18Session)->core::result::Result<(),Failure> {
         if self.failed.load(Ordering::Acquire) {return Err(Failure::Fatal(EIO));}
         let started=Instant::<Monotonic>::now();
-        let code=Self::outcome(&self.session,&self.failed,&self.quarantined,task);
+        let code=Self::outcome(&self.session,&self.failed,&self.quarantined,&self.sleeping,task);
         if code==0 {recovery::SUBMIT_LATENCY.record(started.elapsed().as_micros_ceil());}
         Self::decode(code)
     }
 
     /// Run `task` on the session and reduce its result to a ticket code.
-    fn outcome<F>(session:&Mutex<Retained>,failed:&AtomicBool,quarantined:&AtomicU32,task:F)->i32
+    fn outcome<F>(session:&Mutex<Retained>,failed:&AtomicBool,quarantined:&AtomicU32,sleeping:&AtomicBool,task:F)->i32
         where F: FnOnce(&mut G18Session)->core::result::Result<(),Failure> {
-        let mut owner=session.lock();
+        let mut owner = loop {
+            while sleeping.load(Ordering::Acquire) {
+                fsleep(Delta::from_millis(1));
+            }
+            let guard = session.lock();
+            if !sleeping.load(Ordering::Acquire) {
+                break guard;
+            }
+            drop(guard);
+        };
         let result=if failed.load(Ordering::Acquire) {Err(Failure::Fatal(EIO))} else {
             owner.0.as_mut().ok_or(Failure::Fatal(EIO)).and_then(|session|task(session))
         };
@@ -151,13 +164,68 @@ impl G18Runtime for ApplicationOwner {
         self.failed.store(true,Ordering::Release);
         let _=self.session.lock().stop("DRM unbind");
     }
+
+    fn sleep_prepare(&self) -> Result {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
+        self.sleeping.store(true, Ordering::Release);
+        let mut owner = self.session.lock();
+        let result = (|| {
+            if self.failed.load(Ordering::Acquire) {
+                return Err(EBUSY);
+            }
+            let session = owner.0.as_mut().ok_or(ENODEV)?;
+            if session.any_crashed() {
+                return Err(EBUSY);
+            }
+            let _ = session.drain();
+            self.stats.suspend(true);
+            let commit = session.prepare_commit_stop()?;
+            self.sleep_commit.store(commit, Ordering::Release);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.stats.suspend(false);
+            self.sleeping.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn sleep_complete(&self) {
+        let commit = self.sleep_commit.swap(ptr::null_mut(), Ordering::AcqRel);
+        if commit.is_null() {
+            return;
+        }
+        // SAFETY: `commit` came from `asahi_g18_commit_prepare` and is finished once.
+        let stopped = unsafe { asahi_g18_commit_finish(commit) };
+        // SAFETY: Reads a global PM core flag word.
+        let real = unsafe { bindings::pm_resume_via_firmware() };
+        if stopped || real {
+            let mut owner = self.session.lock();
+            let result = owner.0.as_mut().ok_or(ENODEV).and_then(|s| s.restart_after_sleep());
+            if let Err(error) = result {
+                self.failed.store(true, Ordering::Release);
+                if let Some(session) = owner.0.as_ref() {
+                    dev_err!(session.device(), "G18_SLEEP warm restart failed: {:?}\n", error);
+                }
+                let _ = owner.stop("sleep wake failure");
+            }
+        }
+        self.stats.suspend(false);
+        self.sleeping.store(false, Ordering::Release);
+    }
 }
 impl G18DrmRuntime for ApplicationOwner {
-    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand)
+    fn submit_compute(&self,vm:&mmu::Vm,command:&crate::g18::uapi::command::TranslatedComputeCommand,timeout_ms:u32)
         ->Result<G18RenderRetirement> {
         self.admit(JobPath::Compute)?;
-        Self::finish(vm,self.run(|session|session.submit_application_compute(vm,command)))?;
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application_compute(vm,command,timeout_ms)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
     /// Never waits for the session: while a job holds it, that job reports
     /// a crash itself and sets `failed`.
@@ -170,14 +238,19 @@ impl G18DrmRuntime for ApplicationOwner {
         let uat=self.session.lock().0.as_ref().ok_or(EIO)?.uat.clone();
         uat.new_vm(id,kernel_range)?.with_t8152_lifetime()
     }
+    fn stats_reader(&self)->Option<crate::g18::stats::Reader> {
+        Some(crate::g18::stats::Reader::new(self.stats.clone()))
+    }
 }
 impl G18RenderJobSink for ApplicationOwner {
     fn submit_render(&self,vm:&mmu::Vm,render:&G18ApplicationRender)->Result<G18RenderRetirement> {
         self.admit(JobPath::Render)?;
-        Self::finish(vm,self.run(|session|session.submit_application(vm,render)))?;
-        // K8 uses the adapter's architectural-counter bracket until firmware
-        // timestamp units and stage boundaries have hardware qualification.
-        Ok(G18RenderRetirement {stage_ticks:None})
+        let mut stage_ticks=None;
+        Self::finish(vm,self.run(|session| {
+            stage_ticks=session.submit_application(vm,render)?;
+            Ok(())
+        }))?;
+        Ok(G18RenderRetirement {stage_ticks})
     }
 }
 
@@ -185,9 +258,12 @@ pub(crate) fn start_drm(pdev:&platform::Device<Core<'_>>,probe:T8152Probe)
     ->Result<(Arc<dyn G18Runtime>,Arc<dyn G18DrmRuntime>)> {
     if probe.stage!=STAGE_DRM {return Err(EINVAL);}
     let retained=prepare_firmware_session(pdev,probe)?;
+    let stats=retained.0.as_ref().ok_or(EIO)?.stats.clone();
     let session=Arc::pin_init(kernel::new_mutex!(retained,"G18 application session"),GFP_KERNEL)?;
-    let owner=Arc::new(ApplicationOwner {session,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
-        quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?},GFP_KERNEL)?;
+    let owner=Arc::new(ApplicationOwner {session,stats,failed:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
+        quarantined:Arc::new(AtomicU32::new(0),GFP_KERNEL)?,
+        sleeping:Arc::new(AtomicBool::new(false),GFP_KERNEL)?,
+        sleep_commit:AtomicPtr::new(ptr::null_mut())},GFP_KERNEL)?;
     owner.work(|session| {
         session.run()?;
         session.init_application_job()?;
@@ -231,7 +307,7 @@ impl G18Session {
     }
 
     #[inline(never)]
-    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<(),Failure> {
+    fn submit_application(&mut self,vm:&mmu::Vm,render:&G18ApplicationRender)->core::result::Result<Option<[u64; 4]>,Failure> {
         self.poll_idle_faults("application prepare")?;
         let job=self.application_job.as_mut().ok_or(EIO)?;
         if let Err(error)=job.prepare(&self.dev,&self.uat,vm,render) {
@@ -315,12 +391,14 @@ impl G18Session {
                         dev_info!(self.device(),"G18_JOB_PHASES frame={} us={:?} (outer inner submitted completed linked list stamps masks)\n",
                             frame.generation,first);
                     }
+                    let raw_ticks=self.application_job.as_mut().ok_or(EIO)?.job.stage_timestamps()?;
+                    let stage_ticks=crate::g18::uapi::application::qualify_render_stage_ticks(raw_ticks);
                     self.application_job.as_mut().ok_or(EIO)?.retired();
                     if traced || frame.generation%256==0 {
                         crate::g18_kick_info!(self.device(),"G18_APP_FRAME_PASS frame={} stamp={:#x} scheduler={} outer={} inner={}\n",
                             frame.generation,frame.stamp(),frame.submitted(),outer_after,frame.inner_after());
                     }
-                    return Ok(());
+                    return Ok(stage_ticks);
                 }
                 // Retired, but a recovery followed at once: do not vouch for
                 // the frame. Its queues are retired either way.

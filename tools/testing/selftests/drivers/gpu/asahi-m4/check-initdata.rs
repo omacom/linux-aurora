@@ -14,6 +14,8 @@ fn input(variant: u64) -> initdata::Input {
             auxiliary: [0,338,618,796,836,952,1053,1152,1204,1326,0],
             voltage: [100,600,650,700,750,800,850,900,950,1000,0],
             sram: [800,800,800,800,800,800,850,900,950,1000,0],
+            tables: 1,
+            clusters: Default::default(),
         },
         va: core::array::from_fn(|i| start + shift + 0x100000 + i as u64 * 0x100000),
         channel_state: core::array::from_fn(|i| start + shift + 0x4000000 + i as u64 * 0x10000),
@@ -25,6 +27,8 @@ fn input(variant: u64) -> initdata::Input {
         ktrace_mask: [0, 0x12345678, 0xfedcba98][variant as usize],
         progress_recovery: u32::from(variant != 1),
         enabled_cores: 10,
+        aux: None,
+        memory_controllers: 0,
         // T8132 ADT power-sampling ticks; 25G83 writes power_sample_clks to +4/+8.
         power_sample_clks: 200_000,
         power_sample_us: 8333,

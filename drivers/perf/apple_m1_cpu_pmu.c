@@ -1011,15 +1011,15 @@ static void t8152_pmu_reset(void *info)
 	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
 }
 
-static int m1_pmu_set_event_filter(struct hw_perf_event *event,
-				   struct perf_event_attr *attr)
+static int m1_pmu_filter_modes(struct hw_perf_event *event,
+			       const struct perf_event_attr *attr,
+			       bool (*in_hyp)(void))
 {
 	unsigned long config_base = 0;
 
-	if (!attr->exclude_guest && !is_kernel_in_hyp_mode()) {
-		pr_debug("ARM performance counters do not support mode exclusion\n");
+	if (!attr->exclude_guest && !in_hyp())
 		return -EOPNOTSUPP;
-	}
+
 	if (!attr->exclude_kernel)
 		config_base |= M1_PMU_CFG_COUNT_KERNEL;
 	if (!attr->exclude_user)
@@ -1032,6 +1032,17 @@ static int m1_pmu_set_event_filter(struct hw_perf_event *event,
 	event->config_base = config_base;
 
 	return 0;
+}
+
+static int m1_pmu_set_event_filter(struct hw_perf_event *event,
+				   struct perf_event_attr *attr)
+{
+	int ret = m1_pmu_filter_modes(event, attr, is_kernel_in_hyp_mode);
+
+	if (ret)
+		pr_debug("ARM performance counters do not support mode exclusion\n");
+
+	return ret;
 }
 
 static int m1_pmu_init(struct arm_pmu *cpu_pmu, u32 flags)

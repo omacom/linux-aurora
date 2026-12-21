@@ -240,6 +240,8 @@ static void drm_sched_basic_cancel(struct kunit *test)
 }
 
 struct sched_concurrent_context {
+	struct drm_mock_sched_entity **entities;
+	unsigned int nr_entities;
 	struct drm_mock_scheduler *sched;
 	struct workqueue_struct *sub_wq;
 	struct kunit *test;
@@ -248,9 +250,6 @@ struct sched_concurrent_context {
 
 KUNIT_DEFINE_ACTION_WRAPPER(drm_mock_sched_fini_wrap, drm_mock_sched_fini,
 			    struct drm_mock_scheduler *);
-
-KUNIT_DEFINE_ACTION_WRAPPER(drm_mock_sched_entity_free_wrap, drm_mock_sched_entity_free,
-			    struct drm_mock_sched_entity *);
 
 static void complete_destroy_workqueue(void *context)
 {
@@ -288,6 +287,24 @@ static int drm_sched_concurrent_init(struct kunit *test)
 	test->priv = ctx;
 
 	return 0;
+}
+
+/*
+ * Waiting for a job's fence does not drain the scheduler's free_job work.
+ * Run teardown in the suite exit hook while KUnit still owns all job and
+ * worker storage. The init actions also cover failures during construction.
+ */
+static void drm_sched_concurrent_exit(struct kunit *test)
+{
+	struct sched_concurrent_context *ctx = test->priv;
+
+	if (!ctx)
+		return;
+
+	kunit_release_action(test, complete_destroy_workqueue, ctx);
+	while (ctx->nr_entities)
+		drm_mock_sched_entity_free(ctx->entities[--ctx->nr_entities]);
+	kunit_release_action(test, drm_mock_sched_fini_wrap, ctx->sched);
 }
 
 struct drm_sched_parallel_params {
@@ -352,7 +369,6 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 	struct drm_mock_sched_job *job;
 	unsigned int i, j, completed_jobs, total_jobs;
 	bool done;
-	int ret;
 
 	KUNIT_ASSERT_GT(test, params->num_workers, 0);
 	KUNIT_ASSERT_GT(test, params->num_jobs, 0);
@@ -360,6 +376,9 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 	workers = kunit_kcalloc(test, params->num_workers, sizeof(*workers),
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, workers);
+	ctx->entities = kunit_kcalloc(test, params->num_workers, sizeof(*ctx->entities),
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->entities);
 
 	/*
 	 * Init workers only after all jobs and entities have been successfully
@@ -373,6 +392,7 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 		worker->entity = drm_mock_sched_entity_new(test,
 							   DRM_SCHED_PRIORITY_NORMAL,
 							   ctx->sched);
+		ctx->entities[ctx->nr_entities++] = worker->entity;
 
 		worker->jobs = kunit_kcalloc(test, params->num_jobs,
 					     sizeof(*worker->jobs), GFP_KERNEL);
@@ -382,10 +402,6 @@ static void drm_sched_parallel_submit_test(struct kunit *test)
 			job = drm_mock_sched_job_new(test, worker->entity);
 			worker->jobs[j] = job;
 		}
-
-		ret = kunit_add_action_or_reset(test, drm_mock_sched_entity_free_wrap,
-						worker->entity);
-		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 
 	for (i = 0; i < params->num_workers; i++) {
@@ -512,7 +528,6 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 	unsigned int worker_share_us;
 	unsigned int i, j;
 	bool done;
-	int ret;
 
 	KUNIT_ASSERT_GT(test, params->num_workers, 0);
 	KUNIT_ASSERT_GT(test, params->job_base_duration_us, 0);
@@ -520,6 +535,9 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 	workers = kunit_kcalloc(test, params->num_workers, sizeof(*workers),
 				GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, workers);
+	ctx->entities = kunit_kcalloc(test, params->num_workers, sizeof(*ctx->entities),
+				      GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->entities);
 
 	/* Divide the available test time into equal shares among the workers */
 	worker_share_us = (params->test_duration_ms * USEC_PER_MSEC) /
@@ -542,6 +560,7 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 		worker->entity = drm_mock_sched_entity_new(test,
 							   DRM_SCHED_PRIORITY_NORMAL,
 							   ctx->sched);
+		ctx->entities[ctx->nr_entities++] = worker->entity;
 
 		worker->jobs = kunit_kcalloc(test, worker->job_count,
 					     sizeof(*worker->jobs), GFP_KERNEL);
@@ -553,10 +572,6 @@ static void drm_sched_interleaved_submit_test(struct kunit *test)
 
 			worker->jobs[j] = job;
 		}
-
-		ret = kunit_add_action_or_reset(test, drm_mock_sched_entity_free_wrap,
-						worker->entity);
-		KUNIT_ASSERT_EQ(test, ret, 0);
 	}
 
 	for (i = 0; i < params->num_workers; i++) {
@@ -587,6 +602,7 @@ static struct kunit_case drm_sched_concurrent_tests[] = {
 static struct kunit_suite drm_sched_concurrent = {
 	.name = "drm_sched_concurrent_tests",
 	.init = drm_sched_concurrent_init,
+	.exit = drm_sched_concurrent_exit,
 	.test_cases = drm_sched_concurrent_tests,
 	.attr = {
 		.speed = KUNIT_SPEED_SLOW,

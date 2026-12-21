@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-obj-$(CONFIG_ARCH_APPLE) += capture-privacy.o
 obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
@@ -68,10 +67,12 @@ obj-$(CONFIG_APPLE_TOUCHID_BUSY) += touchid_busy.o
 obj-$(CONFIG_APPLE_SEP) += apple-sep.o
 apple-sep-y := sep.o hwrng_shim.o store_shim.o bio_shim.o sha_shim.o \
 		crypto_shim.o sensor_shim.o p256_shim.o trusted_shim.o work_shim.o \
-		pm_shim.o diag_shim.o key_shim.o key_wait_shim.o key_context_shim.o attach_shim.o
+		pm_shim.o diag_shim.o key_shim.o key_wait_shim.o key_context_shim.o attach_shim.o \
+		handoff_shim.o
 
 obj-$(CONFIG_APPLE_PMP) += apple-pmp.o
 apple-pmp-y := pmp.o pmp-export.o pmp-display.o pmp-telemetry.o
+obj-$(CONFIG_APPLE_PMP_T8103) += pmp-t8103.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_HANDOFF) += t8132-platform-handoff.o t8132-platform-data.dtb.o
 obj-$(CONFIG_APPLE_T8132_PLATFORM_KUNIT_TEST) += t8132-platform-test.o
 

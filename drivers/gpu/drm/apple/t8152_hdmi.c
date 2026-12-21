@@ -591,6 +591,17 @@ int t8152_hdmi_port_init(struct t8152_display *disp, struct device_node *np)
  * released the link. Called from the connector's detect with the display
  * lock held.
  */
+void t8152_hdmi_port_reset(struct t8152_display *disp)
+{
+	if (disp->hdmi_port)
+		disp->hdmi_port->active = false;
+	if (disp->hdmi && disp->phy == &hdmi_port_ops && disp->phy_priv) {
+		struct t8152_hdmi *hdmi = disp->phy_priv;
+
+		hdmi->active = false;
+	}
+}
+
 void t8152_hdmi_port_poll(struct t8152_display *disp)
 {
 	struct t8152_hdmi *hdmi = disp->hdmi_port;
@@ -722,6 +733,30 @@ int t8152_hdmi_init(struct t8152_display *disp, struct device_node *np)
 		 readl(hdmi->core + 0x438) & BIT(30) ? "" : "not ");
 
 	disp->phy = &hdmi_ops;
+	if (of_property_present(np, "apple,pcon-power")) {
+		hdmi->ps = hdmi_ioremap(disp, np, "phy-ps");
+		hdmi->psd = hdmi_ioremap(disp, np, "phy-psd");
+		hdmi->pcon = of_get_property(np, "apple,pcon-power",
+					     &hdmi->pcon_len);
+		hdmi->pcon_len /= sizeof(__be32);
+		hdmi->tunable = of_get_property(np, "apple,tunable-phy",
+						&hdmi->tunable_len);
+		hdmi->tunable_len /= sizeof(__be32);
+		hdmi->smc_np = of_parse_phandle(np, "apple,smc", 0);
+		if (hdmi->ps && hdmi->psd && hdmi->pcon && hdmi->smc_np) {
+			int ret = devm_add_action_or_reset(disp->dev,
+							   hdmi_put_smc,
+							   hdmi->smc_np);
+			if (ret)
+				return ret;
+			/* Bootloader already lit the PHY; cold-start only after reset. */
+			hdmi->active = true;
+			disp->phy = &hdmi_port_ops;
+		} else {
+			of_node_put(hdmi->smc_np);
+			hdmi->smc_np = NULL;
+		}
+	}
 	disp->phy_priv = hdmi;
 	/* display crossbar DFP endpoint lpdptx */
 	disp->dcp_output = 4;
@@ -954,10 +989,50 @@ static void t8152_hdmi_lane_count_bounds_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(hdmi->core + 0x2420), 0xcU);
 }
 
+static void t8152_hdmi_inherited_reset_test(struct kunit *test)
+{
+	struct t8152_display *disp;
+	struct t8152_hdmi *hdmi;
+
+	disp = kunit_kzalloc(test, sizeof(*disp), GFP_KERNEL);
+	hdmi = kunit_kzalloc(test, sizeof(*hdmi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, disp);
+	KUNIT_ASSERT_NOT_NULL(test, hdmi);
+
+	/* Shared cold-start HDMI port: reset clears hdmi_port->active. */
+	hdmi->active = true;
+	disp->hdmi_port = hdmi;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_FALSE(test, hdmi->active);
+	disp->hdmi_port = NULL;
+
+	/* Inherited HDMI with cold-start ops: reset clears phy_priv->active. */
+	hdmi->active = true;
+	disp->hdmi = true;
+	disp->phy = &hdmi_port_ops;
+	disp->phy_priv = hdmi;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_FALSE(test, hdmi->active);
+
+	/* Inherited HDMI without cold-start properties (hdmi_ops): safe no-op. */
+	hdmi->active = true;
+	disp->phy = &hdmi_ops;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_TRUE(test, hdmi->active);
+
+	/* Unrelated USB-C display (disp->hdmi == false): phy_priv untouched. */
+	hdmi->active = true;
+	disp->hdmi = false;
+	disp->phy = &hdmi_port_ops;
+	t8152_hdmi_port_reset(disp);
+	KUNIT_EXPECT_TRUE(test, hdmi->active);
+}
+
 static struct kunit_case t8152_hdmi_test_cases[] = {
 	KUNIT_CASE(t8152_hdmi_owner_unbind_releases_port_test),
 	KUNIT_CASE(t8152_hdmi_non_owner_unbind_keeps_owner_test),
 	KUNIT_CASE(t8152_hdmi_lane_count_bounds_test),
+	KUNIT_CASE(t8152_hdmi_inherited_reset_test),
 	{}
 };
 

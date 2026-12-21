@@ -310,6 +310,36 @@ static void drm_gem_shmem_test_madvise(struct kunit *test)
 }
 
 /*
+ * Test that freeing an object returns its pages at once. Its backing file's
+ * final fput() can come much later (a user task defers it to its return to
+ * userspace); the inode is held here so pages left to that fput() would show.
+ */
+static void drm_gem_shmem_test_free_returns_pages(struct kunit *test)
+{
+	struct drm_device *drm_dev = test->priv;
+	struct drm_gem_shmem_object *shmem;
+	struct inode *inode;
+	int ret;
+
+	shmem = drm_gem_shmem_create(drm_dev, TEST_SIZE);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, shmem);
+
+	ret = drm_gem_shmem_pin(shmem);
+	if (ret)
+		drm_gem_shmem_free(shmem);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	drm_gem_shmem_unpin(shmem);
+
+	inode = file_inode(shmem->base.filp);
+	ihold(inode);
+	KUNIT_EXPECT_GT(test, inode->i_mapping->nrpages, 0);
+
+	drm_gem_shmem_free(shmem);
+	KUNIT_EXPECT_EQ(test, inode->i_mapping->nrpages, 0);
+	iput(inode);
+}
+
+/*
  * Test purging a shmem GEM object. First, assert that a newly created
  * shmem GEM object is not purgeable. Then, set madvise to a positive
  * value and call drm_gem_shmem_get_pages_sgt() to pin and dma-map the
@@ -570,6 +600,7 @@ static struct kunit_case drm_gem_shmem_test_cases[] = {
 	KUNIT_CASE(drm_gem_shmem_test_get_pages_sgt),
 	KUNIT_CASE(drm_gem_shmem_test_madvise),
 	KUNIT_CASE(drm_gem_shmem_test_purge),
+	KUNIT_CASE(drm_gem_shmem_test_free_returns_pages),
 	{}
 };
 

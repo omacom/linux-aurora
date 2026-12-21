@@ -120,9 +120,13 @@ properties:
     description: SoC chip variant (boot argument CVAR), copied by the bootloader.
 
   apple,pio-ranges:
-    $ref: /schemas/types.yaml#/definitions/uint64-array
-    minItems: 2
-    maxItems: 36
+    $ref: /schemas/types.yaml#/definitions/uint64-matrix
+    minItems: 1
+    maxItems: 18
+    items:
+      items:
+        - description: Host physical base address
+        - description: Range size in bytes
     description: Host physical address and size pairs mapped into firmware PIO space.
 
   apple,sram-keep:

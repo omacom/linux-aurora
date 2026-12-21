@@ -10,32 +10,10 @@ maintainers:
   - Ryan Murray <ryan@aurorasilicon.org>
 
 description: |
-  The display processor provides a firmware audio service. Samples arrive
-  through an SIO DMA channel, and the graph connects the audio interface to
-  the display processor's audio service. The interface has a PMGR power gate.
-
-  Existing device trees also identify a register window. The firmware audio
-  transport does not program that window directly.
-
-select:
-  properties:
-    compatible:
-      contains:
-        enum:
-          - apple,t6000-dpaudio
-          - apple,t6020-dpaudio
-          - apple,t6030-dpaudio
-          - apple,t6041-dpaudio
-          - apple,t6050-dpaudio
-          - apple,t8103-dpaudio
-          - apple,t8112-dpaudio
-          - apple,t8122-dpaudio
-          - apple,t8132-dpaudio
-          - apple,t8140-dpaudio
-          - apple,t8142-dpaudio
-          - apple,t8152-dpaudio
-  required:
-    - compatible
+  The display processor provides a firmware audio service on port 0.
+  Samples arrive through an SIO DMA channel or, on T6050, through the
+  display engine's ADMAC. The graph connects the interface to the
+  display processor that owns the service.
 
 properties:
   compatible:
@@ -44,6 +22,7 @@ properties:
           - apple,t6000-dpaudio
           - apple,t6020-dpaudio
           - apple,t6030-dpaudio
+          - apple,t6031-dpaudio
           - apple,t6041-dpaudio
           - apple,t6050-dpaudio
           - apple,t8103-dpaudio
@@ -88,6 +67,35 @@ required:
   - dmas
   - dma-names
   - ports
+
+if:
+  properties:
+    compatible:
+      contains:
+        enum:
+          - apple,t6000-dpaudio
+          - apple,t6020-dpaudio
+          - apple,t8103-dpaudio
+          - apple,t8112-dpaudio
+then:
+  description: |
+    These interfaces may describe a register window and a PMGR reset.
+    The firmware audio transport does not program the window directly.
+else:
+  properties:
+    reg: false
+    reset-domains: false
+
+  if:
+    properties:
+      compatible:
+        contains:
+          const: apple,t6050-dpaudio
+  then:
+    description: The DCP service owns the power lifecycle on T6050.
+  else:
+    required:
+      - power-domains
 
 additionalProperties: false
 

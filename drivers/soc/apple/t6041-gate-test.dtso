@@ -9,9 +9,9 @@
  * heap regions of both processors are the boot loader's disabled
  * placeholders, the text region the one it adds.
  *
- * The display subsystem is the only node that is enabled, as the internal
- * display handoff leaves it. It sits at the root, as on the J616c, so a tree
- * that has one does not get this applied.
+ * Suite setup enables the display subsystem as the internal display handoff
+ * leaves it, after claiming the fixture nodes to keep real drivers out. It
+ * sits at the root, as on the J616c, so a tree that has one skips this overlay.
  */
 
 /dts-v1/;
@@ -293,7 +293,7 @@
 			display-subsystem {
 				compatible = "apple,display-subsystem";
 				iommus = <&disp_dart 0>;
-				status = "okay";
+				status = "disabled";
 			};
 		};
 	};

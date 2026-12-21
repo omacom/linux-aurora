@@ -186,6 +186,21 @@ Module parameters::
       fit the actual workload.
 
 
+   inline_bulk_writes
+      Disabled by default. Inline encryption can improve sequential write
+      throughput at the cost of higher latency for competing reads. To opt
+      in, pass dm_crypt.inline_bulk_writes=Y on the kernel command line.
+      At runtime, write Y or N to
+      /sys/module/dm_crypt/parameters/inline_bulk_writes to enable or
+      disable the policy for subsequent I/O on all eligible mappings.
+
+      When enabled, ordinary writes of 64 KiB or more can be encrypted in the
+      submitting task when the backing queue requests it. The T8103-class
+      Apple ANS2 transport sets this hint. It applies to synchronous AES-XTS
+      with plain64 IVs and 512-byte sectors smaller than the native logical
+      block size. Small writes use the workqueue. An explicit
+      no_write_workqueue mapping retains its configured behaviour.
+
 Example scripts
 ===============
 LUKS (Linux Unified Key Setup) is now the preferred way to set up disk

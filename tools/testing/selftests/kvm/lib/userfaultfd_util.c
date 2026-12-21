@@ -203,3 +203,19 @@ void uffd_stop_demand_paging(struct uffd_desc *uffd)
 }
 
 #endif /* __NR_userfaultfd */
+
+bool uffd_is_supported(void)
+{
+#ifdef __NR_userfaultfd
+	int fd = syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+
+	if (fd >= 0) {
+		close(fd);
+		return true;
+	}
+
+	return errno != ENOSYS;
+#else
+	return false;
+#endif
+}

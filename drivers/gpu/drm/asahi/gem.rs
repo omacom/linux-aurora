@@ -235,6 +235,11 @@ impl ObjectRef {
         self.vmap.as_ref().ok_or(EINVAL)
     }
 
+    /// Return the cached `VMap` for this object, if already mapped.
+    pub(crate) fn vmap_ref(&self) -> Option<&shmem::VMapOwned<AsahiObject, 0>> {
+        self.vmap.as_ref()
+    }
+
     /// Returns the size of an object in bytes
     pub(crate) fn size(&self) -> usize {
         self.gem.size()

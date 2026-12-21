@@ -616,15 +616,7 @@ static const struct apple_epic_service_ops ibootep_ops[] = {
 	{}
 };
 
-static const struct apple_epic_service_ops external_ibootep_ops[] = {
-	{
-		.name = "dispext-service",
-		.init = disp_service_init,
-	},
-	{}
-};
-
-/* DCP_FIRMWARE_IBOOT: the main DCP's service, or an external one's. */
+/* External display processors and DCP_FIRMWARE_IBOOT may announce either service name. */
 static const struct apple_epic_service_ops iboot_variant_ops[] = {
 	{
 		.name = "disp0-service",
@@ -637,19 +629,22 @@ static const struct apple_epic_service_ops iboot_variant_ops[] = {
 	{}
 };
 
+static const struct apple_epic_service_ops *
+ibootep_select_ops(const struct apple_dcp *dcp)
+{
+	if (dcp->hw.external_processor || dcp_is_iboot(dcp))
+		return iboot_variant_ops;
+	return ibootep_ops;
+}
+
 int ibootep_init(struct apple_dcp *dcp)
 {
-	const struct apple_epic_service_ops *ops = ibootep_ops;
 	int ret;
 
 	/* The T6030 external start path may race a second start. */
 	if (dcp->ibootep && dcp->fw_compat == DCP_FIRMWARE_V_14_7)
 		return -EBUSY;
-	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL)
-		ops = external_ibootep_ops;
-	if (dcp_is_iboot(dcp))
-		ops = iboot_variant_ops;
-	dcp->ibootep = afk_init(dcp, DISP0_ENDPOINT, ops);
+	dcp->ibootep = afk_init(dcp, DISP0_ENDPOINT, ibootep_select_ops(dcp));
 	if (IS_ERR(dcp->ibootep)) {
 		ret = PTR_ERR(dcp->ibootep);
 		dcp->ibootep = NULL;
@@ -658,3 +653,64 @@ int ibootep_init(struct apple_dcp *dcp)
 
 	return afk_start(dcp->ibootep);
 }
+
+#if IS_REACHABLE(CONFIG_DRM_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/test.h>
+
+static bool ibootep_ops_has(const struct apple_epic_service_ops *ops,
+			    const char *name)
+{
+	for (; ops->name[0]; ops++)
+		if (!strcmp(ops->name, name))
+			return true;
+	return false;
+}
+
+static void ibootep_select_ops_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	const struct apple_epic_service_ops *ops;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Internal OS DCP: disp0-service only. */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	ops = ibootep_select_ops(dcp);
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "disp0-service"));
+	KUNIT_EXPECT_FALSE(test, ibootep_ops_has(ops, "dispext-service"));
+
+	/* External OS DCP on v27 (default profile): matches both names. */
+	dcp->hw.external_processor = true;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	ops = ibootep_select_ops(dcp);
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "disp0-service"));
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "dispext-service"));
+
+	/* External OS DCP on legacy H17P external profile: matches dispext-service. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	ops = ibootep_select_ops(dcp);
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "dispext-service"));
+
+	/* Internal iBoot DCP: matches either name. */
+	dcp->hw.external_processor = false;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	dcp->fw_compat = DCP_FIRMWARE_IBOOT;
+	ops = ibootep_select_ops(dcp);
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "disp0-service"));
+	KUNIT_EXPECT_TRUE(test, ibootep_ops_has(ops, "dispext-service"));
+}
+
+static struct kunit_case ibootep_test_cases[] = {
+	KUNIT_CASE(ibootep_select_ops_test),
+	{}
+};
+
+static struct kunit_suite ibootep_test_suite = {
+	.name = "apple-dcp-ibootep",
+	.test_cases = ibootep_test_cases,
+};
+
+kunit_test_suite(ibootep_test_suite);
+#endif

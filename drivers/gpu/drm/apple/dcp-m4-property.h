@@ -241,13 +241,4 @@ static inline int dcp_m4_property_callback(void *cookie, unsigned int method,
 	return 0;
 }
 
-/* Host-only property storage: never DMA buffers or live DCP session teardown. */
-static inline void dcp_m4_properties_destroy(struct dcp_m4_properties *props)
-{
-	for (unsigned int i = 0; i < DCP_M4_RAW_PROPERTIES; i++)
-		kvfree(props->raw[i].data);
-	kvfree(props->chunk);
-	memset(props, 0, sizeof(*props));
-}
-
 #endif

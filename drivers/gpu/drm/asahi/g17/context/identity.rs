@@ -51,18 +51,76 @@ impl WorkStates {
     pub(super) fn shared(claims: Arc<AtomicU64>) -> Self {
         Self { claims: Some(claims), ..Self::new() }
     }
-    pub(super) fn has_headroom(&self, min_free: usize) -> bool {
-        STATE_COUNT.saturating_sub(self.used()) > min_free
+    /// Oldest live word of this context relative to `reference` (signed 32-bit
+    /// difference). Because allocations never wrap past `oldest + 64`, every
+    /// live word sits strictly in `[reference - 64, reference - 1]`.
+    fn oldest_live_any(&self, reference: u32) -> Option<u32> {
+        self.live
+            .iter()
+            .map(|live| live.load(Ordering::Acquire))
+            .filter(|&live| live != FREE)
+            .min_by_key(|&live| live.wrapping_sub(reference) as i32)
     }
-    /// Takes a node for `engine`, or none when [`may_take`] refuses. Callers serialize
-    /// allocations of one context; releases may run concurrently.
+    /// Number of candidate words starting at `next` before wrapping past the
+    /// oldest live node (`oldest + 64`). A node that retired behind an older
+    /// live node can stay linked on firmware's work list until that older node
+    /// drains, so its slot must not be re-initialized while the older node lives.
+    fn non_wrapping_limit(&self, next: u32) -> u32 {
+        match self.oldest_live_any(next) {
+            Some(oldest) => {
+                let span = next.wrapping_sub(oldest);
+                if span >= 64 {
+                    0
+                } else {
+                    64 - span
+                }
+            }
+            None => 64,
+        }
+    }
+    /// Starting word, non-wrapping candidate bound, and usable free count
+    /// before wrapping past the oldest live node.
+    fn window(&self) -> (u32, u32, usize) {
+        let next = self.next.load(Ordering::Acquire);
+        let limit = self.non_wrapping_limit(next);
+        if limit == 0 {
+            return (next, 0, 0);
+        }
+        let claims = self
+            .claims
+            .as_ref()
+            .map_or(0u64, |claims| claims.load(Ordering::Acquire));
+        let mut free = 0usize;
+        for step in 0..limit {
+            let word = next.wrapping_add(step);
+            let index = (word & 63) as usize;
+            if index != STATE_COUNT
+                && self.live[index].load(Ordering::Acquire) == FREE
+                && claims & (1u64 << index) == 0
+            {
+                free += 1;
+            }
+        }
+        (next, limit, free)
+    }
+    /// Usable slots remaining before wrapping past the oldest live node.
+    fn window_free(&self) -> usize {
+        self.window().2
+    }
+    pub(super) fn has_headroom(&self, min_free: usize) -> bool {
+        self.window_free() > min_free
+    }
+    /// Takes a node for `engine`, or none when [`may_take`] refuses or the next
+    /// slot would wrap past the oldest live node. Callers serialize allocations
+    /// of one context; releases may run concurrently.
     pub(super) fn allocate(&self, engine: usize) -> Option<u32> {
         let held = self.held.get(engine)?;
-        if !may_take(STATE_COUNT.saturating_sub(self.used()), held.load(Ordering::Acquire)) {
+        let (next, limit, free) = self.window();
+        if !may_take(free, held.load(Ordering::Acquire)) {
             return None;
         }
-        for _ in 0..64 {
-            let word = self.next.fetch_add(1, Ordering::Relaxed);
+        for step in 0..limit {
+            let word = next.wrapping_add(step);
             let index = (word & 63) as usize;
             if index != STATE_COUNT
                 && self.live[index]
@@ -75,6 +133,7 @@ impl WorkStates {
                         continue;
                     }
                 }
+                self.next.store(word.wrapping_add(1), Ordering::Release);
                 held.fetch_add(1, Ordering::AcqRel);
                 return Some(word);
             }
@@ -369,20 +428,54 @@ mod tests {
         assert_eq!(states.used(), STATE_COUNT);
         assert!(states.allocate(0).is_none());
         assert!(states.allocate(1).is_none());
-        // A lone free node goes to the engine holding none.
+        // Releasing the newest node behind an older live render node must not
+        // wrap past the oldest live node; releasing the oldest node opens one
+        // slot, which goes only to the engine holding none.
         assert!(states.release(compute, 1));
+        assert!(states.allocate(0).is_none());
+        assert!(states.allocate(1).is_none());
+        assert!(states.release(render.remove(0).unwrap(), 0));
         assert!(states.allocate(0).is_none());
         let compute = states.allocate(1).unwrap();
         // With both engines holding nodes, a lone free node waits for one of their returns.
-        assert!(states.release(render.pop().unwrap(), 0));
+        assert!(states.release(render.remove(0).unwrap(), 0));
         assert!(states.allocate(0).is_none());
         assert!(states.allocate(1).is_none());
         // Two free nodes: render may take one again, never the last.
-        assert!(states.release(render.pop().unwrap(), 0));
+        assert!(states.release(render.remove(0).unwrap(), 0));
         assert!(states.allocate(0).is_some());
         assert!(states.allocate(0).is_none());
         assert!(states.release(compute, 1));
         assert!(states.allocate(1).is_some());
+    }
+
+    #[test]
+    fn node_allocation_does_not_wrap_past_oldest_live_node() {
+        let states = WorkStates::new();
+        // Render holds the oldest slot; compute completes and releases the next
+        // slot behind it while 61 newer slots allocate and retire.
+        let oldest = states.allocate(0).unwrap();
+        let retired_behind = states.allocate(1).unwrap();
+        assert!(states.release(retired_behind, 1));
+        for _ in 2..STATE_COUNT {
+            let word = states.allocate(1).unwrap();
+            assert!(states.release(word, 1));
+        }
+        // Only `oldest` is live, yet every remaining slot would wrap past it
+        // and risk re-initializing `retired_behind` while firmware still links it.
+        assert_eq!(states.used(), 1);
+        assert!(!states.has_headroom(0));
+        assert!(states.allocate(1).is_none());
+        assert!(states.allocate(0).is_none());
+        // Releasing `oldest` clears the head of the window and reopens all slots.
+        assert!(states.release(oldest, 0));
+        assert!(states.has_headroom(STATE_COUNT - 1));
+        let next_zero = states.allocate(1).unwrap();
+        let next_one = states.allocate(1).unwrap();
+        assert_eq!(next_zero & 63, oldest & 63);
+        assert_eq!(next_one & 63, retired_behind & 63);
+        assert_eq!(next_zero, oldest.wrapping_add(64));
+        assert_eq!(next_one, retired_behind.wrapping_add(64));
     }
 
     #[test]

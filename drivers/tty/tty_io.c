@@ -3254,6 +3254,7 @@ struct device *tty_register_device_attr(struct tty_driver *driver,
 	retval = device_register(dev);
 	if (retval)
 		goto err_put;
+	device_enable_async_suspend(dev);
 
 	if (!(driver->flags & TTY_DRIVER_DYNAMIC_ALLOC)) {
 		if (driver->flags & TTY_DRIVER_RESET_SAVED_TERMIOS) {

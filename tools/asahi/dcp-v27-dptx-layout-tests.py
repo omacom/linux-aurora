@@ -128,6 +128,7 @@ static bool apple_rtkit_has_endpoint(void *rtk, int ep) { return advertised & (1
 static bool dcp_is_ext26(struct apple_dcp *dcp) { return dcp->ext26; }
 static int info_lines;
 #define dev_info(...) (info_lines++)
+#define dev_dbg(...) (info_lines++)
 ''' + helper + '\n' + layout + r'''
 static u8 dptx_ep(struct apple_dcp *dcp)
 {

@@ -32,6 +32,7 @@ static int apple_efuses_read(void *context, unsigned int offset, void *val,
 static int apple_efuses_probe(struct platform_device *pdev)
 {
 	struct apple_efuses_priv *priv;
+	struct nvmem_device *nvmem;
 	struct resource *res;
 	struct nvmem_config config = {
 		.dev = &pdev->dev,
@@ -56,7 +57,12 @@ static int apple_efuses_probe(struct platform_device *pdev)
 	config.priv = priv;
 	config.size = resource_size(res);
 
-	return PTR_ERR_OR_ZERO(devm_nvmem_register(config.dev, &config));
+	nvmem = devm_nvmem_register(config.dev, &config);
+	if (IS_ERR(nvmem))
+		return PTR_ERR(nvmem);
+
+	device_enable_async_suspend(config.dev);
+	return 0;
 }
 
 static const struct of_device_id apple_efuses_of_match[] = {

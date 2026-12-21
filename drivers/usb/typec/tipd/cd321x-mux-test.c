@@ -20,6 +20,7 @@
 #define TEST_REG_INT_EVENT1	0x14
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
+#define TEST_REG_POWER_STATUS	0x3f
 #define TEST_REG_DATA_STATUS	0x5f
 
 /* Longer than the bursts of power elections seen so far, up to ~5.5 s */
@@ -105,6 +106,7 @@ struct cd321x_mux_test {
 	u64 latched;
 	u32 status;
 	u32 data_status;
+	u16 pwr_status;
 	struct cd321x_mux_test_phy phy;
 	/* Only on a J700's rear connector, where it does not declare anything */
 	struct cd321x_mux_test_phy display;
@@ -138,6 +140,9 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 		break;
 	case TEST_REG_STATUS:
 		memcpy(val, &t->status, min(val_size, sizeof(t->status)));
+		break;
+	case TEST_REG_POWER_STATUS:
+		memcpy(val, &t->pwr_status, min(val_size, sizeof(t->pwr_status)));
 		break;
 	case TEST_REG_DATA_STATUS:
 		memcpy(val, &t->data_status, min(val_size, sizeof(t->data_status)));
@@ -1151,6 +1156,46 @@ static void cd321x_mux_charger_drops_to_safe_test(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, t->phy.log, "sus");
 }
 
+static void cd321x_mux_plug_only_replacement_test(struct kunit *test)
+{
+	struct cd321x_mux_test *t = cd321x_mux_test_port(test, true);
+
+	cd321x_mux_test_attach(t);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+
+	/* Only plug events separate the USB dock and a power-only charger. */
+	t->status = 0;
+	t->data_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_ASSERT_NULL(test, t->cd.tps.partner);
+
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status = TPS_DATA_STATUS_DATA_CONNECTION;
+	t->pwr_status = TPS_POWER_STATUS_CONNECTION_MASK | TPS_POWER_STATUS_SOURCESINK_MASK |
+			FIELD_PREP(TPS_POWER_STATUS_TYPEC_CURRENT_MASK, TYPEC_PWR_MODE_PD);
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	KUNIT_EXPECT_NOT_NULL(test, t->cd.tps.partner);
+	KUNIT_EXPECT_TRUE(test, t->cd.state_valid);
+	KUNIT_EXPECT_EQ(test, t->cd.state.mode, TYPEC_STATE_SAFE);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.data_status, t->data_status);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.pwr_status, t->pwr_status);
+	KUNIT_EXPECT_TRUE(test, t->cd.cur_partner_is_pd);
+
+	/* The next dock can also arrive before any data-status event. */
+	t->status = 0;
+	t->pwr_status = 0;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_EXPECT_EQ(test, t->cd.update_status.pwr_status, 0);
+	t->status = TPS_STATUS_PLUG_PRESENT;
+	t->data_status |= TPS_DATA_STATUS_USB3_CONNECTION;
+	cd321x_mux_test_event(t, APPLE_CD_REG_INT_PLUG_EVENT);
+	cd321x_mux_test_settle(test, t);
+	cd321x_mux_test_expect_usb(test, t);
+}
+
 static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_boot_retries_test),
 	KUNIT_CASE(cd321x_mux_boot_ceiling_test),
@@ -1173,6 +1218,7 @@ static struct kunit_case cd321x_mux_cases[] = {
 	KUNIT_CASE(cd321x_mux_held_recovers_quietly_test),
 	KUNIT_CASE(cd321x_mux_held_gives_up_warns_once_test),
 	KUNIT_CASE(cd321x_mux_unretried_timeout_warns_test),
+	KUNIT_CASE(cd321x_mux_plug_only_replacement_test),
 	KUNIT_CASE(cd321x_mux_power_only_safe_test),
 	KUNIT_CASE(cd321x_mux_charger_drops_to_safe_test),
 	{}

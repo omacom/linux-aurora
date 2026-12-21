@@ -590,7 +590,7 @@ impl IdentityIndex {
         self.save(store)
     }
 
-    pub(crate) fn can_persist_next(&self, store: &Store) -> bool {
+    pub(crate) fn can_persist_next(&self, store: &mut Store) -> bool {
         store.can_write(&identity_key(), 8 + (self.entries.len() + 1) * (UUID_LEN + LABEL_LEN))
     }
 
@@ -1544,7 +1544,7 @@ pub(crate) struct KunitBio {
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_bio_new() -> *mut c_void {
+pub(crate) extern "C" fn sep_kunit_bio_new() -> *mut c_void {
     match KBox::new(KunitBio { session: Session::new(), index: IdentityIndex::new() }, GFP_KERNEL) {
         Ok(b) => KBox::into_raw(b).cast(),
         Err(_) => core::ptr::null_mut(),
@@ -1555,7 +1555,11 @@ pub extern "C" fn sep_kunit_bio_new() -> *mut c_void {
 /// `bio` comes from [`sep_kunit_bio_new`] and is not yet freed.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_ioctl(bio: *mut c_void, cmd: c_uint, arg: c_ulong) -> c_long {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_ioctl(
+    bio: *mut c_void,
+    cmd: c_uint,
+    arg: c_ulong,
+) -> c_long {
     // SAFETY: per the contract above.
     let bio = unsafe { &mut *bio.cast::<KunitBio>() };
     let mut ctx = Context {
@@ -1578,7 +1582,7 @@ pub unsafe extern "C" fn sep_kunit_bio_ioctl(bio: *mut c_void, cmd: c_uint, arg:
 /// As for [`sep_kunit_bio_ioctl`].
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
     // SAFETY: per the contract above.
     let bio = unsafe { &mut *bio.cast::<KunitBio>() };
     if let Some(epoch) = bio.session.worker_epoch {
@@ -1590,7 +1594,7 @@ pub unsafe extern "C" fn sep_kunit_bio_worker_stopped(bio: *mut c_void) {
 /// As for [`sep_kunit_bio_ioctl`]; `bio` is not used again.
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
+pub(crate) unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
     if !bio.is_null() {
         // SAFETY: per the contract above, `bio` came from `KBox::into_raw`.
         drop(unsafe { KBox::from_raw(bio.cast::<KunitBio>()) });
@@ -1599,7 +1603,7 @@ pub unsafe extern "C" fn sep_kunit_bio_free(bio: *mut c_void) {
 
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 #[no_mangle]
-pub extern "C" fn sep_kunit_rearm_read(arg: c_ulong) -> c_int {
+pub(crate) extern "C" fn sep_kunit_rearm_read(arg: c_ulong) -> c_int {
     match read_rearm(arg as usize) {
         Ok(_) => 0,
         Err(e) => e.to_errno(),

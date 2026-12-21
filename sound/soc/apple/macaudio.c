@@ -45,6 +45,7 @@
 #include <uapi/linux/input-event-codes.h>
 #include <uapi/linux/sched/types.h>
 
+#include "../codecs/tas2764.h"
 #include "../codecs/tas2770.h"
 
 #define DRIVER_NAME "snd-soc-macaudio"
@@ -342,19 +343,22 @@ struct macaudio_snd_data {
 	 */
 	bool spk_route_moved;
 	/*
-	 * Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND: no grant. Set
-	 * without spk_mutex (macaudio_pm_notify()), cleared under it.
+	 * Between PM_*_PREPARE and PM_POST_*: no grant. Set without
+	 * spk_mutex (macaudio_pm_notify()), cleared under it.
 	 */
 	bool pm_quiesced;
 	/*
 	 * System sleeps begun since bind ("Speaker Protection Sleeps"): bumped
-	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE, before any task
-	 * freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE, no lock.
+	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE,
+	 * before any task freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE,
+	 * no lock.
 	 */
 	unsigned int pm_sleeps;
 	/*
 	 * The card is being removed: no grant, no amp access, no volume-lock
-	 * updates. Written under spk_mutex and volume_lock_mutex, read under either.
+	 * updates, and no new timer/work queueing. Written with WRITE_ONCE
+	 * under spk_mutex and volume_lock_mutex; read under either lock or
+	 * via READ_ONCE in lockless queueing paths.
 	 */
 	bool spk_dead;
 	/*
@@ -710,7 +714,8 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
 
 	if (failed && !unlock) {
 		WRITE_ONCE(ma->speaker_lock_failed, true);
-		schedule_work(&ma->lock_fail_work);
+		if (!READ_ONCE(ma->spk_dead))
+			schedule_work(&ma->lock_fail_work);
 	}
 }
 
@@ -1686,7 +1691,8 @@ static void macaudio_spk_close_gate(struct macaudio_snd_data *ma, const char *wh
 		WRITE_ONCE(ma->spk_gate_reason, why);
 	}
 	WRITE_ONCE(ma->spk_granted, false);
-	kthread_queue_work(ma->spk_stop_worker, &ma->spk_stop_work);
+	if (!READ_ONCE(ma->spk_dead))
+		kthread_queue_work(ma->spk_stop_worker, &ma->spk_stop_work);
 }
 
 /*
@@ -1699,6 +1705,9 @@ static int macaudio_spk_grant(struct macaudio_snd_data *ma, long ms)
 	int ret, refused;
 
 	lockdep_assert_held(&ma->spk_mutex);
+
+	if (ma->spk_dead)
+		return -ENODEV;
 
 	if (READ_ONCE(ma->spk_floor_failed))
 		return -EIO;
@@ -1768,7 +1777,12 @@ static enum hrtimer_restart macaudio_spk_lease_timer(struct hrtimer *timer)
 {
 	struct macaudio_snd_data *ma = container_of(timer, struct macaudio_snd_data,
 						    spk_lease_timer);
-	ktime_t end = READ_ONCE(ma->spk_lease_end);
+	ktime_t end;
+
+	if (READ_ONCE(ma->spk_dead))
+		return HRTIMER_NORESTART;
+
+	end = READ_ONCE(ma->spk_lease_end);
 
 	/* Renewed while the timer was already firing */
 	if (ktime_before(ktime_get(), end)) {
@@ -1779,7 +1793,8 @@ static enum hrtimer_restart macaudio_spk_lease_timer(struct hrtimer *timer)
 		return HRTIMER_NORESTART;
 
 	macaudio_spk_close_gate(ma, "the lease's end");
-	kthread_queue_work(ma->spk_worker, &ma->spk_expire_work);
+	if (!READ_ONCE(ma->spk_dead))
+		kthread_queue_work(ma->spk_worker, &ma->spk_expire_work);
 	return HRTIMER_NORESTART;
 }
 
@@ -1869,12 +1884,12 @@ static int macaudio_spk_init(struct macaudio_snd_data *ma)
 }
 
 /*
- * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE (and
- * PM_HIBERNATION_PREPARE), first in the notifier chain and before any task
- * freezes, not in a device suspend callback: a sleep that stops short of
- * the devices (pm_test=freezer) withdraws it too. The gate closes and the
- * streams stop before anything can wait; the safe level follows under
- * spk_mutex. The lease timer is never stopped without that floor, so a
+ * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, and PM_RESTORE_PREPARE, first in the notifier chain
+ * and before any task freezes, not in a device suspend callback: a sleep that
+ * stops short of the devices (pm_test=freezer) withdraws it too. The gate
+ * closes and the streams stop before anything can wait; the safe level follows
+ * under spk_mutex. The lease timer is never stopped without that floor, so a
  * lease still ends at its deadline while the floor waits.
  *
  * The owner was frozen with the rest of userspace, so the state of its
@@ -1890,13 +1905,14 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 	ktime_t t0;
 	s64 waited;
 
-	/* A card without speakers (the J616s jack) has nothing to floor */
-	if (!ma->has_speakers)
+	/* A card without speakers (the J616s jack) or tearing down has nothing to floor */
+	if (!ma->has_speakers || READ_ONCE(ma->spk_dead))
 		return NOTIFY_DONE;
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		/*
 		 * Counted first: the owner reads the count after the thaw and
 		 * must see this sleep whatever else the chain does (see
@@ -2905,8 +2921,6 @@ static bool macaudio_speakers_allowed(const struct macaudio_platform_cfg *cfg)
 #define MACAUDIO_AMP_ROW_LEN	4
 #define MACAUDIO_AMP_ROW_LEVEL	1
 #define SN012776_LEVEL_MASK	0x1f
-/* The highest level the amp's "Amp Gain Volume" takes */
-#define SN012776_LEVEL_MAX	0x14
 
 static int macaudio_amp_level_byte(struct device_node *amp)
 {
@@ -2927,7 +2941,7 @@ static int macaudio_sn012776_level(struct device_node *amp)
 		return level;
 
 	level &= SN012776_LEVEL_MASK;
-	return level <= SN012776_LEVEL_MAX ? level : -ERANGE;
+	return level <= TAS2764_AMP_GAIN_MAX ? level : -ERANGE;
 }
 
 static int macaudio_tas5770_level(struct device_node *amp)
@@ -3833,7 +3847,8 @@ static int macaudio_be_trigger(struct snd_pcm_substream *substream, int cmd)
 	}
 
 	/* The volume lock's lease runs only while the speakers play */
-	schedule_work(&ma->lock_update_work);
+	if (!READ_ONCE(ma->spk_dead))
+		schedule_work(&ma->lock_update_work);
 	return 0;
 }
 
@@ -3868,8 +3883,9 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 	nslots = __fls(mask) + 1;
 
 	if (rtd->dai_link->num_codecs == 1) {
-		ret = snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_codec(rtd, 0), mask,
-					       0, nslots, MACAUDIO_SLOTWIDTH);
+		dai = snd_soc_rtd_to_codec(rtd, 0);
+		ret = snd_soc_dai_set_tdm_slot(dai, mask, 0, nslots,
+					       MACAUDIO_SLOTWIDTH);
 
 		/*
 		 * Headphones get a pass on -ENOTSUPP (see the comment
@@ -3880,7 +3896,17 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		    (props->is_headphones || ma->cfg->amp == AMP_MAX98360A))
 			return 0;
 
-		return ret;
+		if (ret)
+			return ret;
+
+		if (props->codecs[0].idle_mode) {
+			ret = snd_soc_dai_set_tdm_idle(dai, props->codecs[0].idle_mask,
+						       0, props->codecs[0].idle_mode, 0);
+			if (ret < 0)
+				return ret;
+		}
+
+		return 0;
 	}
 
 	for_each_rtd_codec_dais(rtd, i, dai) {
@@ -3895,6 +3921,8 @@ static int macaudio_be_assign_tdm(struct snd_soc_pcm_runtime *rtd)
 		if (props->codecs[i].idle_mode) {
 			ret = snd_soc_dai_set_tdm_idle(dai, props->codecs[i].idle_mask,
 						       0, props->codecs[i].idle_mode, 0);
+			if (ret < 0)
+				return ret;
 		}
 	}
 
@@ -3921,6 +3949,41 @@ static int macaudio_be_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+static void macaudio_quiesce(struct macaudio_snd_data *ma)
+{
+	unregister_pm_notifier(&ma->pm_nb);
+	/*
+	 * A control file closed from here on still unlocks "Speaker Protection"
+	 * or "Speaker Volume Unlock", while the links, codecs, and runtimes are
+	 * going: nothing may touch them or queue new playback-stop work any more.
+	 */
+	mutex_lock(&ma->spk_mutex);
+	mutex_lock(&ma->volume_lock_mutex);
+	WRITE_ONCE(ma->spk_dead, true);
+	WRITE_ONCE(ma->spk_granted, false);
+	mutex_unlock(&ma->volume_lock_mutex);
+	mutex_unlock(&ma->spk_mutex);
+	/*
+	 * Nothing queues a withdrawal's work any more but a lease timer that
+	 * is firing: stop it first. The works walk the card's runtimes and
+	 * controls: finish them before ASoC removes DAIs and frees runtimes.
+	 */
+	hrtimer_cancel(&ma->spk_lease_timer);
+	kthread_cancel_work_sync(&ma->spk_expire_work);
+	cancel_delayed_work_sync(&ma->spk_unowned_work);
+	kthread_cancel_work_sync(&ma->spk_stop_work);
+	/*
+	 * No back-end can trigger any more, but a lock update it queued takes
+	 * the card's controls_rwsem: finish it, and any playback-stop work
+	 * queued before spk_dead took effect, while runtimes and snd_card
+	 * still exist.
+	 */
+	cancel_work_sync(&ma->lock_update_work);
+	cancel_delayed_work_sync(&ma->lock_timeout_work);
+	cancel_work_sync(&ma->sw_gain_stop_work);
+	cancel_work_sync(&ma->lock_fail_work);
+}
+
 static void macaudio_be_exit(struct snd_soc_pcm_runtime *rtd)
 {
 	struct snd_soc_card *card = rtd->card;
@@ -3929,10 +3992,19 @@ static void macaudio_be_exit(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_dai *dai;
 	int i;
 
+	macaudio_quiesce(ma);
+
 	if (props->is_headphones) {
 		for_each_rtd_codec_dais(rtd, i, dai)
 			snd_soc_component_set_jack(dai->component, NULL, NULL);
 	}
+}
+
+static void macaudio_fe_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(rtd->card);
+
+	macaudio_quiesce(ma);
 }
 
 static int macaudio_fe_init(struct snd_soc_pcm_runtime *rtd)
@@ -4155,7 +4227,7 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 		/* Reset per-bind protection state so ASoC component rebind starts clean. */
 		mutex_lock(&ma->spk_mutex);
 		mutex_lock(&ma->volume_lock_mutex);
-		ma->spk_dead = false;
+		WRITE_ONCE(ma->spk_dead, false);
 		ma->spk_owner = NULL;
 		ma->spk_active = false;
 		ma->spk_lapsed = false;
@@ -4240,6 +4312,12 @@ static int macaudio_late_probe(struct snd_soc_card *card)
 		debugfs_create_atomic_t("speaker_starts_refused", 0444, card->debugfs_card_root,
 					&ma->spk_refused);
 #endif
+	} else {
+		mutex_lock(&ma->spk_mutex);
+		mutex_lock(&ma->volume_lock_mutex);
+		WRITE_ONCE(ma->spk_dead, false);
+		mutex_unlock(&ma->volume_lock_mutex);
+		mutex_unlock(&ma->spk_mutex);
 	}
 
 	/* Append identity metadata without renumbering the existing controls. */
@@ -4267,36 +4345,11 @@ static int macaudio_card_remove(struct snd_soc_card *card)
 {
 	struct macaudio_snd_data *ma = snd_soc_card_get_drvdata(card);
 
-	unregister_pm_notifier(&ma->pm_nb);
 	/*
-	 * A control file closed from here on still unlocks "Speaker Protection"
-	 * or "Speaker Volume Unlock", while the codecs are going: nothing may
-	 * touch them or queue new playback-stop work any more.
+	 * Link exit callbacks already quiesce before ASoC removes DAIs and
+	 * frees runtimes; keep this idempotent backstop for partial probes.
 	 */
-	mutex_lock(&ma->spk_mutex);
-	mutex_lock(&ma->volume_lock_mutex);
-	ma->spk_dead = true;
-	WRITE_ONCE(ma->spk_granted, false);
-	mutex_unlock(&ma->volume_lock_mutex);
-	mutex_unlock(&ma->spk_mutex);
-	/*
-	 * Nothing queues a withdrawal's work any more but a lease timer that
-	 * is firing: stop it first. The works walk the card's runtimes and
-	 * controls: finish them while those still exist.
-	 */
-	hrtimer_cancel(&ma->spk_lease_timer);
-	kthread_cancel_work_sync(&ma->spk_expire_work);
-	cancel_delayed_work_sync(&ma->spk_unowned_work);
-	kthread_cancel_work_sync(&ma->spk_stop_work);
-	/*
-	 * No back-end can trigger any more, but a lock update it queued takes
-	 * the card's controls_rwsem: finish it, and any playback-stop work
-	 * queued before spk_dead took effect, while the snd_card still exists.
-	 */
-	cancel_work_sync(&ma->lock_update_work);
-	cancel_delayed_work_sync(&ma->lock_timeout_work);
-	cancel_work_sync(&ma->sw_gain_stop_work);
-	cancel_work_sync(&ma->lock_fail_work);
+	macaudio_quiesce(ma);
 
 	/* Clear per-bind state and control references before any subsequent ASoC rebind. */
 	mutex_lock(&ma->spk_mutex);
@@ -5104,28 +5157,6 @@ static struct macaudio_platform_cfg macaudio_j716_cfg = {
 	.spk_v2_only = true,
 };
 
-/*
- * J815 (T8142, MacBook Air M5 15"): J813's AOP-fed card with six SN012776,
- * two woofers and a tweeter per side, in ADT speaker-config order (left
- * woofer 1, right woofer 1, left tweeter, right tweeter, left woofer 2,
- * right woofer 2: left in even slots, right in odd), and twelve V/I sense
- * words on the same stream. Locked to the safe level until speakersafetyd
- * holds the volume, as on J813. Each amp's level is its apple,speaker-config
- * from the boot loader (15 on all six in the J815 ADT).
- */
-static struct macaudio_platform_cfg macaudio_j815_cfg = {
-	.enable_speakers = true,
-	.amp = AMP_SN012776,
-	.speakers = SPKR_2W1T,
-	.stereo = true,
-	.safe_vol = -20,
-	.fe_dai_names = { "j873-pcm-0", "j873-pcm-1", "j873-pcm-2" },
-	.dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_IB_NF,
-	.spk_dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
-		       SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
-	.spk_secondary_only = true,
-};
-
 static struct macaudio_platform_cfg macaudio_j314_cfg = {
 	true,	AMP_SN012776,	SPKR_2W1T,	true,	-20,
 };
@@ -5182,29 +5213,6 @@ static struct macaudio_platform_cfg macaudio_j616_cfg = {
 	/* No headphone codec on this card: the jack is a card of its own. */
 	.route_only_fes = BIT(0),
 	/* Granted, the tweeters restore their DT corner */
-	.tweeter_hpf_granted = true,
-};
-
-/*
- * J614s: the same amps and frame as the J616s. Its speakers are bound like
- * the J616s's; playback still waits for a protection lease (see
- * macaudio_spk_admitted()), which speakerguardd v2 takes only once it has
- * compiled and self-checked this Mac's own tuning (AID34). The legacy
- * protection has no J614 profile, so without v2 the amps stay at the floor.
- */
-static struct macaudio_platform_cfg macaudio_j614_cfg = {
-	.enable_speakers = true,
-	.amp = AMP_SN012776,
-	.speakers = SPKR_2W1T,
-	.stereo = true,
-	.safe_vol = -20,
-	.fe_dai_names = { "j616-pcm-0", "j616-pcm-1", "j616-pcm-2" },
-	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBC_CFC |
-		   SND_SOC_DAIFMT_GATED | SND_SOC_DAIFMT_NB_IF,
-	.secondary_bclk_ratio = 250,
-	.fe_cpu_is_platform = true,
-	.route_only_fes = BIT(0),
-	/* Granted, the tweeters restore their DT corner, as on the J616s */
 	.tweeter_hpf_granted = true,
 };
 
@@ -5426,7 +5434,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j604    -       cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j604-macaudio-jack", .data = &macaudio_j616_jack_cfg },
 	/* j614    AID34   sn012776    15      2x 2W+1T (AOP-fed; speakers off until bring-up) */
-	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j614_cfg },
+	{ .compatible = "apple,j614-macaudio", .data = &macaudio_j616_cfg },
 	/* j614    AID34   cs42l84     -       the jack, a card of its own (AOP-fed) */
 	{ .compatible = "apple,j614-macaudio-jack", .data = &macaudio_j616_jack_cfg },
 	/* j616    AID35   sn012776    15      2x 2W+1T (AOP-fed, one serializer) */
@@ -5445,8 +5453,8 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	{ .compatible = "apple,j716-macaudio", .data = &macaudio_j716_cfg },
 	/* k116    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 16" PROLED chassis, J714's amps and frame) */
 	{ .compatible = "apple,k116-macaudio", .data = &macaudio_j714_cfg },
-	/* k114    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 14" PROLED chassis, J714's amps and frame) */
-	{ .compatible = "apple,k114-macaudio", .data = &macaudio_j714_cfg },
+	/* k114    -       sn012776    15      2x 2W+1T (AOP-fed, V/I sense; the 14" PROLED chassis, v2-only protection) */
+	{ .compatible = "apple,k114-macaudio", .data = &macaudio_j716_cfg },
 	/* j713    -       sn012776    15      2x 1W+1T (AOP-fed, one serializer) */
 	{ .compatible = "apple,j713-macaudio", .data = &macaudio_j713_cfg },
 	/* The J713 jack runs on the AOP like the J616s one. */
@@ -5471,7 +5479,7 @@ static const struct of_device_id macaudio_snd_device_id[]  = {
 	/* j813    AID?    sn012776    15      2x 1W+1T (AOP-fed, V/I sense) */
 	{ .compatible = "apple,j813-macaudio", .data = &macaudio_j813_cfg },
 	/* j815    AID43   sn012776    15      2x 2W+1T (AOP-fed, V/I sense) */
-	{ .compatible = "apple,j815-macaudio", .data = &macaudio_j815_cfg },
+	{ .compatible = "apple,j815-macaudio", .data = &macaudio_j704_cfg },
 	/* Fallback, jack only */
 	{ .compatible = "apple,macaudio"},
 	{ }
@@ -5568,6 +5576,7 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 		} else {
 			link->ops = &macaudio_fe_ops;
 			link->init = macaudio_fe_init;
+			link->exit = macaudio_fe_exit;
 		}
 	}
 
@@ -5588,7 +5597,10 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return snd_soc_register_card(card);
+	ret = snd_soc_register_card(card);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void macaudio_snd_platform_remove(struct platform_device *pdev)

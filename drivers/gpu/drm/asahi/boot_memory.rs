@@ -2,67 +2,38 @@
 
 //! The GPU firmware's reserved memory as the boot loader handed it over.
 //!
-//! The firmware's memory regions (the device's `memory-region` list: its data segment and the
-//! tables it and the boot loader build) are set up by the boot loader once per boot. A firmware
-//! that ran and was stopped, by an unbind or for a hibernation, leaves its data segment and its
-//! tables behind, and booting it again from them faults. The first probe of a device in a boot
-//! keeps a copy of every region the firmware may write, before anything touches them, and every
-//! later probe of that device puts the copy back first, so each boot of the firmware starts
-//! from memory as it was handed over.
+//! The boot loader sets up the firmware's data segment and translation tables once per boot.
+//! Firmware stopped at unbind or for hibernation leaves its data segment and its
+//! tables behind, and booting it again from them faults. Each probe keeps a copy of every region
+//! the firmware may write. Unbind restores it once the firmware can no longer access memory,
+//! before module removal can discard the copy.
 //!
 //! The text segment (`fw-text`) is not kept: the boot loader keeps it from being written, so it
 //! never changes.
 
-use core::ptr;
+use crate::pgtable::{clean_invalidate_poc, clean_poc, poc_barrier};
+use core::{mem::MaybeUninit, ptr};
 
 use kernel::{
     device,
-    io::mem::{Mem, MemFlag},
+    io::{
+        mem::{Mem, MemFlag},
+        resource::Resource,
+    },
     prelude::*,
-    str::CStr, //
+    str::CStr,
 };
 
-kernel::sync::global_lock! {
-    // SAFETY: Module initialization initializes this lock before registering adapters.
-    unsafe(uninit) static HANDED_OVER: Mutex<KVec<(usize, Carried)>> = KVec::new();
+unsafe extern "C" {
+    fn asahi_g17_boot_l2(res: *mut Resource) -> core::ffi::c_int;
 }
 
-/// # Safety
-///
-/// Called exactly once per module instance, before any device probes.
-pub(crate) unsafe fn init() {
-    // SAFETY: The module initializer establishes the single-call ordering above.
-    unsafe { HANDED_OVER.init() };
-}
-
-/// Called by a probe before anything writes the firmware's memory: keeps it as handed over on
-/// the device's first probe, and puts it back on every later one.
-pub(crate) fn prepare(dev: &device::Device) -> Result {
-    let key = dev.as_raw() as usize;
-    let mut handed_over = HANDED_OVER.lock();
-    if let Some((_, carried)) = handed_over.iter_mut().find(|(k, _)| *k == key) {
-        // A restored image finds the memory a later boot handed over.
-        carried.save();
-        return Ok(());
-    }
+/// Save the current handoff before the probe writes the firmware's memory.
+pub(crate) fn prepare(dev: &device::Device) -> Result<Carried> {
     let mut carried = Carried::new(dev)?;
     carried.save();
-    handed_over.push((key, carried), GFP_KERNEL)?;
-    Ok(())
+    Ok(carried)
 }
-
-/// After the firmware stopped and its processors were reset: the memory goes back to how the
-/// boot loader handed it over, so the next start boots the firmware afresh.
-pub(crate) fn put_back(dev: &device::Device) {
-    let key = dev.as_raw() as usize;
-    let handed_over = HANDED_OVER.lock();
-    if let Some((_, carried)) = handed_over.iter().find(|(k, _)| *k == key) {
-        let pages = carried.put_back();
-        dev_dbg!(dev, "GPU firmware memory as handed over: {} pages put back\n", pages);
-    }
-}
-
-use crate::pgtable::{clean_invalidate_poc, clean_poc, poc_barrier};
 
 /// The granule pages are compared and written back in.
 const PAGE: usize = 1 << 14;
@@ -76,16 +47,23 @@ struct Region {
     copy: KVVec<u8>,
 }
 
+impl Region {
+    fn new(res: Resource) -> Result<Self> {
+        // SAFETY: These are CPU copies of reserved memory. No DMA is initiated here.
+        let mem = unsafe { Mem::try_new(res, MemFlag::WB.into())? };
+        let copy = KVVec::from_elem(0u8, mem.size(), GFP_KERNEL)?;
+        Ok(Self { mem, copy })
+    }
+}
+
 /// Every writable reserved region of a GPU, with its copy.
-struct Carried {
+pub(crate) struct Carried {
     regions: KVec<Region>,
 }
 
-// SAFETY: The mappings are plain write-back memory owned by this object, and every access is
-// made under `HANDED_OVER`'s lock, with the firmware stopped.
+// SAFETY: The mappings are plain write-back memory owned by this object. Access is
+// exclusive, with the firmware stopped.
 unsafe impl Send for Carried {}
-// SAFETY: As above.
-unsafe impl Sync for Carried {}
 
 /// Writes the `PAGE`-sized chunks of `saved` that differ from `live` into `live`, and returns
 /// how many did.
@@ -101,11 +79,21 @@ fn put_back_pages(saved: &[u8], live: &mut [u8]) -> usize {
 }
 
 impl Carried {
-    /// Maps every region named in `dev`'s `memory-region-names` but the text, and allocates its
-    /// copy. Nothing is copied yet.
+    /// Map the writable named regions and any separately reserved shared table.
+    /// Allocate their copies before reading any of them.
     fn new(dev: &device::Device) -> Result<Self> {
         let node = dev.of_node().ok_or(ENODEV)?;
         let names: KVec<u8> = node.get_property(c"memory-region-names")?;
+        let mut resource = MaybeUninit::uninit();
+        // SAFETY: The helper initializes the entire resource on return of 1.
+        let extra = unsafe { asahi_g17_boot_l2(resource.as_mut_ptr()) };
+        kernel::error::to_result(extra)?;
+        let mut l2 = if extra == 1 {
+            // SAFETY: The helper resolved and validated the shared table.
+            Some(unsafe { resource.assume_init() })
+        } else {
+            None
+        };
         let mut regions = KVec::new();
         for name in names.split_inclusive(|byte| *byte == 0) {
             let name = CStr::from_bytes_with_nul(name).map_err(|_| EINVAL)?;
@@ -113,11 +101,20 @@ impl Carried {
                 continue;
             }
             let res = node.reserved_mem_region_to_resource_byname(name)?;
-            // SAFETY: A region the boot loader reserved (no-map) for the GPU firmware; it stays
-            // reserved until reboot. The mapping is only used for CPU copies, never for DMA.
-            let mem = unsafe { Mem::try_new(res, MemFlag::WB.into())? };
-            let copy = KVVec::from_elem(0u8, mem.size(), GFP_KERNEL)?;
-            regions.push(Region { mem, copy }, GFP_KERNEL)?;
+            // A named mapping may already cover the shared table under any name.
+            if let Some(table) = &l2 {
+                let end = res.start().checked_add(res.size()).ok_or(EINVAL)?;
+                let table_end = table.start().checked_add(table.size()).ok_or(EINVAL)?;
+                if res.start() <= table.start() && table_end <= end {
+                    l2 = None;
+                } else if res.start() < table_end && table.start() < end {
+                    return Err(EINVAL);
+                }
+            }
+            regions.push(Region::new(res)?, GFP_KERNEL)?;
+        }
+        if let Some(res) = l2 {
+            regions.push(Region::new(res)?, GFP_KERNEL)?;
         }
         if regions.is_empty() {
             return Err(ENOENT);
@@ -139,7 +136,7 @@ impl Carried {
 
     /// Writes every region back as it was handed over, with the firmware stopped, and cleans it
     /// to the point of coherency for the firmware. Returns how many pages differed.
-    fn put_back(&self) -> usize {
+    pub(crate) fn put_back(self) -> usize {
         let mut written = 0;
         for region in self.regions.iter() {
             let size = region.mem.size();

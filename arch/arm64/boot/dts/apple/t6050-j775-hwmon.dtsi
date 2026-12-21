@@ -28,11 +28,11 @@
  * apple,fan-manual-control: userspace still only reads them.
  */
 &smc_hwmon {
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 	};
 };

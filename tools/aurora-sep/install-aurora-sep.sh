@@ -25,6 +25,8 @@
 #   ... | bash -s -- --esp-history          Read-only EFI history inventory
 #   ... | bash -s -- --desktop-fixes  Optional matched stable desktop fixes; unsupported versions are preserved.
 #   ... | bash -s -- --no-m3-mesa     M3 Pro: leave out the M3 Pro's Mesa (installed by default)
+#   ... | bash -s -- --yes            agree to the SEP writes on the command line, where
+#                                     there is no terminal to ask on (an install only)
 #
 # Kernel: iconidentify/aurora-linux custom/sep (dbbfb92908ba), aurora-silicon/linux aurora-wip plus the
 # Secure Enclave (Touch ID) driver, Thunderbolt (#8), the Apple video
@@ -307,6 +309,8 @@ MODPROBE_CONF=/etc/modprobe.d/aurora-sep.conf
 # What --read-only wrote there: this first line, comments and the options line.
 READ_ONLY_CONF_HEADER="# aurora-sep --read-only:"
 READ_ONLY_CONF_OPTIONS="options apple_sep xart_writes=0 provision_keybag=0"
+# --yes with an install: the owner agrees to the SEP writes on the command line.
+SEP_WRITES_YES=0
 DESKTOP_FIXES=0
 DESKTOP_FIXES_DATA=""
 DESKTOP_FIXES_PACKAGES=""
@@ -3741,11 +3745,22 @@ sep_policy() {
 }
 
 sep_write_notice() {
+  local answer=""
   [[ -n $(sep_block_line) ]] && return 0
   warn "on the first boot of a Mac with a Touch ID profile, the SEP driver creates
     an identity keybag and writes to the enclave's anti-replay store (xART).
     SEP writes are always on. Use a Mac you can DFU-restore; if you cannot,
-    press Ctrl-C now."
+    do not go on."
+  if ((SEP_WRITES_YES || M3MAX_KIT_YES)); then
+    say "--yes: going on"
+    return 0
+  fi
+  # Piped from curl, stdin is the script; ask on the terminal, if there is one.
+  { : </dev/tty; } 2>/dev/null ||
+    die "no terminal to confirm the SEP writes on. Nothing was installed. Run the command in a terminal, or add --yes (bash -s -- --yes) to agree on the command line."
+  printf 'Type yes to go on (anything else stops, with nothing installed): ' >/dev/tty
+  read -r answer </dev/tty || answer=""
+  [[ $answer == yes ]] || die "stopped: nothing was installed."
   return 0
 }
 
@@ -5995,6 +6010,7 @@ M3_SURVEY_PIDS=()
 M3_SURVEY_P=()
 M3_SURVEY_E=()
 M3_SURVEY_SAMPLER=""
+M3_SURVEY_ROOT_WORK=""
 M3_SURVEY_BL=""
 M3_SURVEY_BL_START=""
 M3_SURVEY_SEEN=0
@@ -6091,37 +6107,111 @@ m3_survey_stop_load() {
   M3_SURVEY_PIDS=()
 }
 
-# The thermal zones to sample, as "path tz:<type>" lines.
-m3_survey_zones() {
-  local z
-  for z in "$M3_SYSFS"/class/thermal/thermal_zone*; do
-    [[ -r $z/temp ]] && echo "$z tz:$(m3_attr "$z/type" | tr -c 'A-Za-z0-9_.\n-' _)"
-  done
-  return 0
+# Root-owned 0700 staging directory for the privileged sampler's control files and raw output,
+# separate from the user's M3_WORK so root never reads or opens paths in a user-owned directory.
+m3_survey_root_setup() {
+  m3_survey_root_cleanup
+  # shellcheck disable=SC2016 # expanded by that sh
+  if ! M3_SURVEY_ROOT_WORK=$($sudo sh -c 'umask 077 && d=$(mktemp -d) && chmod 700 "$d" && printf "%s\n" "$d"'); then
+    M3_SURVEY_ROOT_WORK=""
+    return 1
+  fi
+  # shellcheck disable=SC2016 # expanded by that sh
+  $sudo sh -c 'umask 077 && : >"$1/samples.txt" && : >"$1/sampler.err"' _ "$M3_SURVEY_ROOT_WORK"
 }
 
-# The sampler, as root: while $M3_WORK/run exists it reads the SMC key list (KEYS, when there is
-# one) and every thermal zone, back to back, and labels each read with the phase in
-# $M3_WORK/phase. samples.txt gets "time phase key value" lines; a thermal zone's key is
-# tz:<type>.
+m3_survey_root_cleanup() {
+  if [[ -n $M3_SURVEY_ROOT_WORK ]]; then
+    $sudo rm -rf -- "${M3_SURVEY_ROOT_WORK:?M3_SURVEY_ROOT_WORK empty}" || true
+  fi
+  M3_SURVEY_ROOT_WORK=""
+}
+
+# Write the current phase label into root's staging directory (never read from M3_WORK).
+m3_survey_set_phase() { # NAME
+  local name=$1
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || name=unknown
+  [[ -n $M3_SURVEY_ROOT_WORK ]] || return 0
+  # shellcheck disable=SC2016 # expanded by that sh
+  $sudo sh -c 'umask 077 && printf "%s\n" "$2" >"$1.new" && mv -f "$1.new" "$1"' _ \
+    "$M3_SURVEY_ROOT_WORK/phase" "$name"
+}
+
+# Discover thermal zones as root into M3_SURVEY_ROOT_WORK/zones (each temp attribute anchored
+# under realpath(M3_SYSFS) and opened without following symlinks) and print only the sanitized
+# "tz:<type>" names on stdout for the unprivileged summary and watch checks.
+m3_survey_root_zones() {
+  [[ -n $M3_SURVEY_ROOT_WORK ]] || return 0
+  # shellcheck disable=SC2016 # expanded by that bash
+  $sudo bash -c '
+    sys_real=$(realpath -e -- "$1" 2>/dev/null) || exit 0
+    umask 077
+    : >"$2"
+    for z in "$1"/class/thermal/thermal_zone[0-9]*; do
+      [ -d "$z" ] || continue
+      case ${z##*/} in thermal_zone[0-9]*) ;; *) continue ;; esac
+      [ -e "$z/temp" ] && [ ! -L "$z/temp" ] && [ -f "$z/temp" ] || continue
+      t_real=$(realpath -e -- "$z/temp" 2>/dev/null) || continue
+      case $t_real in "$sys_real"/*) ;; *) continue ;; esac
+      z_real=${t_real%/temp}
+      [ -e "$z_real/type" ] && [ ! -L "$z_real/type" ] && [ -f "$z_real/type" ] || continue
+      ty=$(dd if="$z_real/type" iflag=nofollow bs=128 count=1 status=none 2>/dev/null | head -n 1 | tr -c "A-Za-z0-9_.\n-" "_" | tr -d "\r\n")
+      [ -n "$ty" ] || ty=unknown
+      printf "%s tz:%s\n" "$z_real" "$ty" >>"$2"
+      printf "tz:%s\n" "$ty"
+    done
+  ' _ "$M3_SYSFS" "$M3_SURVEY_ROOT_WORK/zones"
+}
+
+# Copy only strictly validated sample lines from root's staging directory into M3_WORK/out.
+m3_survey_copy_samples() {
+  [[ -n $M3_SURVEY_ROOT_WORK ]] || return 0
+  $sudo awk 'NF == 4 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ && $2 ~ /^[A-Za-z0-9._-]+$/ && ((($3 ~ /^[TP][A-Za-z0-9_.-]*$/ || $3 ~ /^tz:[A-Za-z0-9_.-]+$/) && $4 ~ /^-?[0-9]+$/) || ($3 == "ERR" && $4 == "smc-key-list"))' \
+    "$M3_SURVEY_ROOT_WORK/samples.txt" >"$M3_WORK/out/samples.txt" 2>/dev/null || true
+  # shellcheck disable=SC2016 # expanded by that sh
+  if $sudo sh -c '[ -s "$1" ]' _ "$M3_SURVEY_ROOT_WORK/sampler.err" 2>/dev/null; then
+    $sudo cat -- "$M3_SURVEY_ROOT_WORK/sampler.err" >"$M3_WORK/out/sampler-errors.txt" 2>/dev/null || true
+  fi
+}
+
+# The sampler, as root: while $M3_SURVEY_ROOT_WORK/run exists it reads the SMC key list (KEYS,
+# when there is one) and every validated thermal zone in $M3_SURVEY_ROOT_WORK/zones, back to
+# back, and labels each read with the phase in $M3_SURVEY_ROOT_WORK/phase. Raw output stays in
+# the root-owned 0700 directory until sanitized results are copied back.
 m3_survey_sampler_start() { # KEYS SECONDS
-  : >"$M3_WORK/run"
-  echo start >"$M3_WORK/phase"
+  [[ -n $M3_SURVEY_ROOT_WORK ]] || m3_survey_root_setup
+  # shellcheck disable=SC2016 # expanded by that sh
+  $sudo sh -c 'umask 077 && : >"$1/run" && printf "start\n" >"$1/phase"' _ "$M3_SURVEY_ROOT_WORK"
   # shellcheck disable=SC2016 # expanded by that bash
   $sudo timeout "$2" bash -c '
-    while [ -e "$2" ]; do
+    keys=$1; run=$2; phase=$3; zones=$4; gap=$5; sysfs=$6; out=$7; err=$8
+    sys_real=$(realpath -e -- "$sysfs" 2>/dev/null) || sys_real=""
+    exec >>"$out" 2>>"$err"
+    while [ -e "$run" ]; do
       ts=$(date +%s.%N)
-      read -r ph <"$3" || ph=unknown
-      if [ -n "$1" ]; then
-        awk -v ts="$ts" -v ph="$ph" '\''$2 ~ /^[TP]/ && NF == 6 && $6 ~ /^-?[0-9]+$/ { print ts, ph, $2, $6 }'\'' "$1" ||
+      read -r ph <"$phase" 2>/dev/null || ph=unknown
+      [[ $ph =~ ^[A-Za-z0-9._-]+$ ]] || ph=unknown
+      if [ -n "$keys" ]; then
+        if [ ! -L "$keys" ]; then
+          awk -v ts="$ts" -v ph="$ph" '\''$2 ~ /^[TP]/ && NF == 6 && $6 ~ /^-?[0-9]+$/ { print ts, ph, $2, $6 }'\'' "$keys" ||
+            echo "$ts $ph ERR smc-key-list"
+        else
           echo "$ts $ph ERR smc-key-list"
+        fi
       fi
-      while read -r z k; do
-        read -r v <"$z/temp" 2>/dev/null && echo "$ts $ph $k $v"
-      done <"$4"
-      sleep "$5"
-    done' _ "$1" "$M3_WORK/run" "$M3_WORK/phase" "$M3_WORK/zones" "$M3_SURVEY_GAP" >>"$M3_WORK/out/samples.txt" \
-    2>>"$M3_WORK/sampler.err" &
+      if [ -n "$sys_real" ] && [ -r "$zones" ]; then
+        while read -r z k; do
+          case $z in "$sys_real"/*) ;; *) continue ;; esac
+          case ${z##*/} in thermal_zone[0-9]*) ;; *) continue ;; esac
+          [ ! -L "$z/temp" ] || continue
+          v=$(dd if="$z/temp" iflag=nofollow bs=64 count=1 status=none 2>/dev/null | head -n 1 | tr -d "\r") || continue
+          [[ $v =~ ^-?[0-9]+$ ]] && echo "$ts $ph $k $v"
+        done <"$zones"
+      fi
+      sleep "$gap"
+    done' _ "$1" "$M3_SURVEY_ROOT_WORK/run" "$M3_SURVEY_ROOT_WORK/phase" \
+    "$M3_SURVEY_ROOT_WORK/zones" "$M3_SURVEY_GAP" "$M3_SYSFS" \
+    "$M3_SURVEY_ROOT_WORK/samples.txt" "$M3_SURVEY_ROOT_WORK/sampler.err" &
   M3_SURVEY_SAMPLER=$!
   M3_SURVEY_STARTED=$(date +%s.%N)
 }
@@ -6130,20 +6220,23 @@ m3_survey_sampler_start() { # KEYS SECONDS
 # file's path). Returns 1 when some still does.
 M3_SURVEY_SAMPLER_LEFT=""
 m3_survey_sampler_stop() {
-  local left
-  [[ -n $M3_WORK ]] || return 0
-  rm -f "$M3_WORK/run"
+  local left=""
+  if [[ -n $M3_SURVEY_ROOT_WORK ]]; then
+    $sudo rm -f -- "$M3_SURVEY_ROOT_WORK/run" 2>/dev/null || true
+  fi
   if [[ -n $M3_SURVEY_SAMPLER ]]; then
     kill "$M3_SURVEY_SAMPLER" 2>/dev/null || true
     wait "$M3_SURVEY_SAMPLER" 2>/dev/null || true
   fi
   M3_SURVEY_SAMPLER=""
-  left=$(pgrep -f -- "$M3_WORK/run" 2>/dev/null | paste -sd' ') || left=""
-  if [[ -n $left ]]; then
-    # shellcheck disable=SC2086 # a list of pids
-    $sudo kill -KILL $left 2>/dev/null || true
-    sleep 0.2
-    left=$(pgrep -f -- "$M3_WORK/run" 2>/dev/null | paste -sd' ') || left=""
+  if [[ -n $M3_SURVEY_ROOT_WORK ]]; then
+    left=$(pgrep -f -- "$M3_SURVEY_ROOT_WORK/run" 2>/dev/null | paste -sd' ') || left=""
+    if [[ -n $left ]]; then
+      # shellcheck disable=SC2086 # a list of pids
+      $sudo kill -KILL $left 2>/dev/null || true
+      sleep 0.2
+      left=$(pgrep -f -- "$M3_SURVEY_ROOT_WORK/run" 2>/dev/null | paste -sd' ') || left=""
+    fi
   fi
   M3_SURVEY_SAMPLER_LEFT=$left
   [[ -z $left ]]
@@ -6188,8 +6281,9 @@ m3_survey_report_cleanup() {
 m3_survey_cleanup() { # [report]
   m3_survey_restore || true
   if [[ ${1:-} == report ]]; then m3_survey_report_cleanup; fi
+  m3_survey_root_cleanup
   if [[ -n $M3_PARTIAL ]]; then rm -f "$M3_PARTIAL"; fi
-  if [[ -n $M3_WORK ]]; then rm -rf "$M3_WORK"; fi
+  if [[ -n $M3_WORK ]]; then rm -rf "${M3_WORK:?M3_WORK empty}"; fi
   M3_WORK=""
 }
 
@@ -6212,19 +6306,24 @@ m3_survey_interrupted() {
 # watched sample from the last M3_SURVEY_STALE_S seconds; with "current" (before a load), there
 # must be such a sample, however short the run so far.
 m3_survey_check() { # [current]
-  local raw=$M3_WORK/out/samples.txt n now hot last err ref
-  n=$(wc -l <"$raw")
+  local n=0 now hot="" last="" err="" ref
   now=$(date +%s.%N)
-  # "|" separates the three fields: a tab would merge empty ones.
-  IFS='|' read -r hot last err < <(awk -v from="$M3_SURVEY_SEEN" -v to="$n" -v re="$M3_SURVEY_DIE_KEYS" \
-    -v watch="$M3_SURVEY_WATCH_RE" -v lim="$M3_SURVEY_LIMIT_MC" -v lo="$M3_SURVEY_MIN_MC" -v hi="$M3_SURVEY_MAX_MC" '
-    NR > to { exit }
-    NR <= from { next }
-    $3 == "ERR" { err = $4; next }
-    $4 !~ /^-?[0-9]+$/ || $4 + 0 < lo || $4 + 0 > hi { next }
-    hot == "" && ($3 ~ re || $3 ~ /^tz:/) && $4 + 0 >= lim { hot = sprintf("%s read %.1f C", $3, $4 / 1000) }
-    watch != "" && $3 ~ watch && $1 + 0 > last { last = $1 + 0 }
-    END { printf "%s|%s|%s\n", hot, (last ? sprintf("%.3f", last) : ""), err }' "$raw")
+  if [[ -n $M3_SURVEY_ROOT_WORK ]]; then
+    # "|" separates the fields: a tab would merge empty ones.
+    # shellcheck disable=SC2016 # expanded by that sh
+    IFS='|' read -r n hot last err < <($sudo sh -c '
+      n=$(wc -l <"$1" 2>/dev/null) || n=0
+      awk -v from="$2" -v to="$n" -v re="$3" -v watch="$4" -v lim="$5" -v lo="$6" -v hi="$7" '\''
+        NR > to { exit }
+        NR <= from { next }
+        $3 == "ERR" { err = $4; next }
+        $4 !~ /^-?[0-9]+$/ || $4 + 0 < lo || $4 + 0 > hi { next }
+        hot == "" && ($3 ~ re || $3 ~ /^tz:/) && $4 + 0 >= lim { hot = sprintf("%s read %.1f C", $3, $4 / 1000) }
+        watch != "" && $3 ~ watch && $1 + 0 > last { last = $1 + 0 }
+        END { printf "%d|%s|%s|%s\n", to, hot, (last ? sprintf("%.3f", last) : ""), err }'\'' "$1"
+    ' _ "$M3_SURVEY_ROOT_WORK/samples.txt" "$M3_SURVEY_SEEN" "$M3_SURVEY_DIE_KEYS" \
+      "$M3_SURVEY_WATCH_RE" "$M3_SURVEY_LIMIT_MC" "$M3_SURVEY_MIN_MC" "$M3_SURVEY_MAX_MC")
+  fi
   M3_SURVEY_SEEN=$n
   M3_SURVEY_HOT=$hot
   if [[ -n $last ]]; then M3_SURVEY_LAST=$last; fi
@@ -6249,8 +6348,8 @@ m3_survey_check() { # [current]
 # hot (M3_SURVEY_STOP says so) or the temperatures are no longer watched (M3_SURVEY_FAIL): the
 # load is stopped at once.
 m3_survey_sample() { # NAME SECONDS
-  local i tmp=$M3_WORK/phase.new
-  echo "$1" >"$tmp" && mv -f "$tmp" "$M3_WORK/phase"
+  local i
+  m3_survey_set_phase "$1"
   echo "$1 $(date +%s.%N) start" >>"$M3_WORK/out/phases.txt"
   for ((i = 0; i < $2; i++)); do
     sleep "$M3_SURVEY_TICK"
@@ -6357,8 +6456,9 @@ m3_power_survey() {
   mkdir "$M3_WORK/out"
   trap 'm3_survey_cleanup report' EXIT
   trap 'm3_survey_interrupted' INT TERM HUP
+  m3_survey_root_setup || die "could not create the survey's root staging directory. Nothing was run."
   keys=$(m3_smc_keys_file)
-  if [[ -n $keys ]]; then
+  if [[ -n $keys && ! -L $keys ]]; then
     # shellcheck disable=SC2016 # awk's fields
     $sudo awk 'NR == 1 || $2 ~ /^[TP]/' "$keys" >"$M3_WORK/out/smc-keys.txt" 2>/dev/null || true
   else
@@ -6366,13 +6466,13 @@ m3_power_survey() {
     echo "$smc_note" >"$M3_WORK/out/smc-keys.txt"
     warn "$smc_note. The survey records the CPU topology and the thermal zones only."
   fi
-  m3_survey_zones >"$M3_WORK/zones"
+  m3_survey_root_zones >"$M3_WORK/zone-names"
   # A load runs only while a die temperature is watched: an SMC die key, or a thermal zone of the
   # SoC or the CPUs.
   M3_SURVEY_WATCH_RE=""
   n=$(awk -v re="$M3_SURVEY_DIE_KEYS" '$2 ~ re && NF == 6 && $6 ~ /^-?[0-9]+$/' "$M3_WORK/out/smc-keys.txt" | wc -l)
   if ((n)); then watch="$n SMC die keys (Tp*, Te*, Tf*, Tg*)" M3_SURVEY_WATCH_RE=$M3_SURVEY_DIE_KEYS; fi
-  n=$(awk '$2 ~ /^tz:.*(die|cpu|soc|hotspot)/' "$M3_WORK/zones" | wc -l)
+  n=$(awk '$1 ~ /^tz:.*(die|cpu|soc|hotspot)/' "$M3_WORK/zone-names" | wc -l)
   if ((n)); then
     watch+="${watch:+ and }$n SoC thermal zones"
     M3_SURVEY_WATCH_RE+="${M3_SURVEY_WATCH_RE:+|}^tz:.*(die|cpu|soc|hotspot)"
@@ -6434,7 +6534,7 @@ m3_power_survey() {
     for n in "$M3_SYSFS"/devices/system/cpu/cpufreq/policy*; do
       [[ -d $n ]] && echo "${n##*/}: cpus $(m3_attr "$n/related_cpus"), $(m3_attr "$n/cpuinfo_min_freq")-$(m3_attr "$n/cpuinfo_max_freq") kHz, $(m3_attr "$n/scaling_driver")"
     done
-    echo "thermal zones: $(awk '{ print $2 }' "$M3_WORK/zones" | paste -sd' ')"
+    echo "thermal zones: $(paste -sd' ' "$M3_WORK/zone-names")"
     if [[ -n $bl_name ]]; then
       echo "backlight: $bl_name, max_brightness $(m3_attr "$M3_SURVEY_BL/max_brightness")"
     elif [[ -n $watch ]]; then
@@ -6455,12 +6555,12 @@ m3_power_survey() {
     esac || break
   done
   m3_survey_restore || true
+  m3_survey_copy_samples
   {
     m3_survey_summary "${phases[@]}"
     if [[ -n $smc_note ]]; then echo "smc: $smc_note"; fi
     if [[ -z $watch ]]; then echo "loads: none (no CPU or SoC die temperature to watch on this kernel)"; fi
   } >"$M3_WORK/out/summary.txt"
-  cp "$M3_WORK/sampler.err" "$M3_WORK/out/sampler-errors.txt" 2>/dev/null || true
   m3_privacy_pack "$M3_WORK/out" "$out" "$M3_WORK/secrets" ||
     die "the survey's file was not kept (see above). Please tell us at
     https://github.com/omacom/linux-aurora/issues what this printed, without any file."
@@ -6592,6 +6692,10 @@ fingerprint.
    handed, so you get the current one automatically:
 
      curl -fsSL https://github.com/omacom/linux-aurora/releases/latest/download/install-aurora-sep.sh | bash
+
+   The install asks for a "yes" to the SEP writes on the terminal. Where you
+   have no terminal, add --yes (| bash -s -- --yes), and only once the owner
+   has agreed to them in writing.
 
    State the tag you installed in your report. If you were given a specific
    older tag on purpose, say so and say why.
@@ -11152,9 +11256,19 @@ for a in "$@"; do
     --m3-profile=j615-25g83) M3_GPU_EXPLICIT_PROFILE=1; M3_GPU_PROFILE=j613-25g83; M3_GPU_PERSISTENT=1; M3_TRY=1; M3_25_J615=1 ;;
     --no-m3-mesa) M3_PRO_MESA=0 ;;
     --desktop-fixes) DESKTOP_FIXES=1 ;;
+    --yes) SEP_WRITES_YES=1 ;;
     *) args+=("$a") ;;
   esac
 done
+# --yes anywhere on the line: with --reset-touchid or --m3max-kit it is that
+# command's own, and with an install it agrees to the SEP writes.
+if ((SEP_WRITES_YES)); then
+  case ${args[0]:-} in
+    --reset-touchid | --m3max-kit) args+=(--yes); SEP_WRITES_YES=0 ;;
+    "") ;;
+    *) die "--yes goes with an install, --reset-touchid or --m3max-kit; not with ${args[0]}" ;;
+  esac
+fi
 set -- "${args[@]}"
 if ((ESP_ARCHIVE_HISTORY)) && [[ -n ${1:-} ]]; then
   die "--archive-esp-history goes with an install; use --esp-history for a read-only inventory"
@@ -11197,5 +11311,5 @@ case ${1:-} in
   --m3max-kit-stop) m3max_kit_from_release --stop ;;
   --m3max-kit-restore) m3max_kit_from_release --restore ;;
   --agent-prompt) release_source >&2; prompt_notice; agent_prompt ;;
-  *) die "unknown option $1 (--uninstall, --reset-touchid, --agent-prompt, --m3-report, --m3-power-survey, --neo-gpu, --m3-handoff, --m3-gpu, --m3-gpu-check, --m3-gpu-experiment, --m3-gpu-persistent, --m3-profile=j613-25g83, --m3-profile=j615-25g83, --no-m3-mesa, --archive-esp-history, --esp-history, --desktop-fixes, --m3max-kit or --m3max-kit-status, -stop, -restore)" ;;
+  *) die "unknown option $1 (--uninstall, --reset-touchid, --agent-prompt, --m3-report, --m3-power-survey, --neo-gpu, --m3-handoff, --m3-gpu, --m3-gpu-check, --m3-gpu-experiment, --m3-gpu-persistent, --m3-profile=j613-25g83, --m3-profile=j615-25g83, --no-m3-mesa, --archive-esp-history, --esp-history, --desktop-fixes, --yes, --m3max-kit or --m3max-kit-status, -stop, -restore)" ;;
 esac

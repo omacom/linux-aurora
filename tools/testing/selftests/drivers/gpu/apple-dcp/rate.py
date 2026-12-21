@@ -719,7 +719,7 @@ struct apple_dcp {
     unsigned int nr_notch_twins; u32 notch_rows, notch_panel_rows; u8 notch_policy; bool notch_owned, notch_free_offered;
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
-    bool ext_backlight, has_panel, iomfb_template_pq;
+    bool ext_backlight, has_panel, iomfb_template_pq, fw27_vrr_live;
     u32 ext_bl_min, ext_bl_max;
     /* External pipes carry no internal panel identity. */
     void *panel_identity;
@@ -1078,6 +1078,10 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
         'static bool dcp_is_typec_output(struct apple_dcp *d);\n'
         'static bool dcpavserv_admission_current(', 1)
     mode_helpers = iomfb[iomfb.index('static struct dcp_display_mode *dcp_modes_snapshot('):iomfb.index('int dcp_get_modes(')]
+    # These publication fixtures model clocked pipes. The real clock check
+    # lives outside the extracted mode helpers and needs the device tree.
+    if 'dcp_ext_unclocked(' in mode_helpers:
+        mode_helpers += '\nstatic bool dcp_ext_unclocked(struct apple_dcp *dcp) { return false; }\n'
     # The link line of a processor whose hardware description asks for it
     # (hw.link_report, T6050's external ones): no processor here does.
     if 'void dcp_link_report(' in mode_helpers:
@@ -1655,8 +1659,10 @@ def check_metadata(output):
 
 def retry(root):
     source = (root / 'drivers/gpu/drm/apple/dcp-180hz.c').read_text()
+    iomfb = (root / 'drivers/gpu/drm/apple/iomfb.c').read_text()
     production = '\n'.join(block(source, marker) for marker in (
         'static void dcp_180hz_retry_work(', 'void dcp_180hz_retry(', 'static void dcp_180hz_cancel('))
+    production += '\n' + block(iomfb, 'static bool dcp_publish_mode(')
     production = '\n'.join(line for line in source.splitlines()
                            if line.startswith('#define DCP_180HZ_PROBE_')) + '\n' + production
     prefix = r"""
@@ -1677,11 +1683,14 @@ typedef uint64_t u64;
 #define msecs_to_jiffies(x) (x)
 struct work_struct { unsigned scheduled; bool pending; };
 struct delayed_work { struct work_struct work; unsigned delay; bool pending; };
-struct apple_connector { void *dcp; struct work_struct hotplug_wq; };
+struct drm_connector { void *dev; unsigned published; };
+struct drm_display_mode { bool destroyed; };
+struct dcp_display_mode { bool automatic_rgb8_quirk, current; };
+struct apple_connector { void *dcp; struct work_struct hotplug_wq; struct drm_connector base; };
 struct apple_dcp {
     bool hpd_mutex, typec_cable_connected, quiescing, rate_retry_initialized;
     struct { bool lock; } metadata;
-    struct { u64 retry_generation; unsigned retries; struct { bool valid; } rate, lanes; } rate_proof;
+    struct { u64 retry_generation; unsigned retries; bool retry_needed; struct { bool valid; } rate, lanes; } rate_proof;
     u64 typec_generation;
     struct apple_connector *connector;
     void *dev;
@@ -1693,6 +1702,12 @@ static void dev_dbg(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; }
 static void dev_warn(void *dev, const char *fmt, ...) { (void)dev; (void)fmt; warnings++; }
 static bool dcp_180hz_fact_current(struct apple_dcp *d, const void *f)
 { (void)d; return ((const bool *)f)[0]; }
+static bool dcp_exception_mode_current_locked(struct apple_dcp *d, const struct dcp_display_mode *m)
+{ assert(d->metadata.lock); return m->current; }
+static void drm_mode_probed_add(struct drm_connector *c, struct drm_display_mode *m)
+{ assert(!m->destroyed); c->published++; }
+static void drm_mode_destroy(void *dev, struct drm_display_mode *m)
+{ (void)dev; m->destroyed=true; }
 static struct apple_dcp *locked_dcp;
 static bool schedule_work(struct work_struct *w)
 { if (locked_dcp) assert(locked_dcp->metadata.lock); if (w->pending) return false; w->pending=true; w->scheduled++; return true; }
@@ -1703,6 +1718,34 @@ static void cancel_delayed_work_sync(struct delayed_work *w)
 """
     controls = r"""
 static void hotplug_ran(struct apple_connector *c) { c->hotplug_wq.pending=false; }
+static void publication_races_timer(void)
+{
+    struct apple_dcp d={.typec_cable_connected=true,.typec_generation=7,.rate_retry_initialized=true};
+    struct apple_connector c={.dcp=&d};
+    struct dcp_display_mode mode={.automatic_rgb8_quirk=true,.current=true};
+    struct drm_display_mode copy[3]={};
+    d.connector=&c; d.dev=&d; locked_dcp=&d;
+
+    /* An event supplied the missing proof before the timer got the HPD lock. */
+    dcp_180hz_retry(&d);
+    assert(d.rate_retry_wq.pending);
+    d.rate_retry_wq.pending=false;
+    assert(dcp_publish_mode(&d,&c.base,&mode,&copy[0]));
+    dcp_180hz_retry_work(&d.rate_retry_wq.work);
+    assert(!c.hotplug_wq.scheduled && !d.rate_proof.retries);
+
+    /* An ordinary mode and a rejected exception leave the next retry intact. */
+    dcp_180hz_retry(&d);
+    assert(d.rate_retry_wq.pending);
+    mode.automatic_rgb8_quirk=false;
+    assert(dcp_publish_mode(&d,&c.base,&mode,&copy[1]));
+    mode.automatic_rgb8_quirk=true; mode.current=false;
+    assert(!dcp_publish_mode(&d,&c.base,&mode,&copy[2]) && copy[2].destroyed);
+    assert(c.base.published==2);
+    dcp_180hz_retry_work(&d.rate_retry_wq.work);
+    assert(c.hotplug_wq.scheduled==1 && d.rate_proof.retries==1);
+    locked_dcp=NULL;
+}
 int main(void)
 {
     struct apple_dcp d={.typec_cable_connected=true,.typec_generation=7};
@@ -1747,7 +1790,8 @@ int main(void)
     dcp_180hz_cancel(&d); assert(!d.rate_retry_initialized && !d.rate_retry_wq.pending && cancellations==1);
     dcp_180hz_retry(&d); assert(submissions==109);
     assert(warnings==1);
-    puts("PASS: budget counts re-probes the timer queued (none for requests before it fires, none while hotplug is pending, none for an old generation, none once spent), one warning when it runs out, 300ms delay, disconnect/quiesce/ownership gates and cancellation");
+    publication_races_timer();
+    puts("PASS: bounded retries stop on publication, remain available after rejected proof and charge only queued hotplugs");
 }
 """
     return prefix + production + controls

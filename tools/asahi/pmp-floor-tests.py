@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HDR = ROOT / 'drivers/pmdomain/apple/pmp-floor-gov.h'
 SRC = ROOT / 'drivers/pmdomain/apple/pmp-report.c'
+FLOOR_SRC = ROOT / 'drivers/pmdomain/apple/pmp-floor.c'
 
 MUTANTS = {
     # Accept a floor whose levels are all 0 (a request for nothing) from the DT.
@@ -372,6 +373,13 @@ static int admission(void)
 	put32(rng + PMP_FLOOR_RANGE_SIZE * 4 + 4, 0xfffffff0); REFUSED("ptd-range base out of range");
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), rng, sizeof(rng) - 1, &lay), "ptd-range table size"));
 	CHECK(!strcmp(pmp_floor_tables_check(dev, sizeof(dev), NULL, 0, &lay), "ptd-range table size"));
+	memcpy(dev + 9 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, "PACC1", 5);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(8) | BIT_ULL(9)) ==
+	      (BIT_ULL(6) | BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), BIT_ULL(7) | BIT_ULL(9)) == (BIT_ULL(7) | BIT_ULL(9)));
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev), 0) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(NULL, 0, BIT_ULL(7)) == 0);
+	CHECK(pmp_floor_cpu_ps_mask(dev, sizeof(dev) - 1, BIT_ULL(7)) == 0);
 	return 0;
 }
 
@@ -505,10 +513,9 @@ def block(text, start):
 
 
 def static_checks():
-    src = SRC.read_text()
-    begin = src.index(' * Demand-driven CPU memory floor.')
-    end = src.index('static int apple_pmp_report_probe(struct platform_device *pdev)')
-    floor = src[begin:end]
+    rep_src = SRC.read_text()
+    floor = FLOOR_SRC.read_text()
+    src = floor + '\n' + rep_src
     req_reads = re.findall(r'readq\([^;]*pmp_floor_req_read\(', src)
     assert len(req_reads) == 1, f'request-word reads: {len(req_reads)}'
     assert not re.search(r'readq\([^;]*0x111[0-9a-f]', src), 'literal request-alias read'
@@ -531,7 +538,7 @@ def static_checks():
                        ('static int apple_pmp_report_suspend(', 'pmp_floor_release('),
                        ('static void pmp_floor_fault(', 'pmp_floor_release('),
                        ('static ssize_t enable_store(', 'pmp_floor_release(')]:
-        assert needle in block(floor, fn), fn
+        assert needle in block(src, fn), fn
     rel = block(floor, 'static void pmp_floor_release(')
     assert 'pmp_floor_write(f, PMP_FLOOR_VALID);' in rel
     assert '.shutdown = apple_pmp_report_shutdown' in src
@@ -556,7 +563,7 @@ def sampling_checks():
     # Failure modes: absent/removed policy, leaked reference, mask use after
     # put, hotplug during iteration, stale utilization after CPU re-online,
     # CPUFreq-disabled builds, lost iowait or changed counter/wall ordering.
-    src = block(SRC.read_text(), 'static void pmp_floor_sample_cpus(')
+    src = block(FLOOR_SRC.read_text(), 'static void pmp_floor_sample_cpus(')
     # Exact CPUFreq io_busy=0 accounting is the reference, not a new formula.
     reference = block((ROOT / 'drivers/cpufreq/cpufreq.c').read_text(),
                       'u64 get_cpu_idle_time(')
@@ -729,7 +736,7 @@ def hotplug_checks():
     # never gets a sampler (only it busy => the floor never rises), an
     # outgoing CPU's sampler survives (its timer migrates), a callback takes
     # the CPU hotplug lock it already runs under, callbacks after stop.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static void pmp_floor_queue(',
                                           'static void pmp_floor_run(',
@@ -871,7 +878,7 @@ struct delayed_work { struct work_struct work; bool pending; };
 struct device { int unused; };
 struct device_node { int unused; };
 struct resource { u64 size; };
-struct apple_pmp_report_offsets { unsigned int status; bool devices_ordered, floor_ordered_slots; };
+struct apple_pmp_report_offsets { unsigned int status, actual, tgt_read; bool devices_ordered, floor_ordered_slots; };
 struct apple_pmp_report { void __iomem *base; const struct apple_pmp_report_offsets *offsets; };
 struct pmp_floor {
 	struct apple_pmp_report *rep;
@@ -887,9 +894,37 @@ struct pmp_floor {
 	bool all, admitted, enabled, stopped, suspended;
 	const char *why;
 	unsigned int start_polls;
-	u64 initial, word, resp[4];
+	u64 initial, word, resp[4], ps_mask, ps_claimed;
 };
 static int warns, infos, queued, primes;
+static bool fw_valid = true;
+static bool invalidate_on_claim;
+static u64 group;
+static unsigned int fail_id;
+static bool apple_pmp_report_fw_valid(const struct apple_pmp_report *r)
+{
+	(void)r;
+	return fw_valid;
+}
+static u64 get_unaligned_le64(const u8 *p)
+{
+	return pmp_floor_le32(p) | ((u64)pmp_floor_le32(p + 4) << 32);
+}
+static int apple_pmp_report_set_state(struct apple_pmp_report *r, unsigned int id,
+				      bool enable, bool no_ack)
+{
+	u64 *req = r->base + r->offsets->tgt_read;
+
+	assert(no_ack != enable);
+	if (enable) {
+		*req |= BIT_ULL(id);
+		if (invalidate_on_claim)
+			fw_valid = false;
+	} else {
+		*req &= ~BIT_ULL(id);
+	}
+	return enable && id == fail_id ? -EIO : 0;
+}
 static u64 regs[0x30000 / 8];
 static unsigned char sdev[14 * PMP_FLOOR_REC_SIZE], srng[2 * PMP_FLOOR_RANGE_SIZE];
 static struct resource res = { 0x30000 };
@@ -908,6 +943,10 @@ static u64 resource_size(const struct resource *r) { return r->size; }
 static const void *of_get_property(const struct device_node *np, const char *name, int *len)
 {
 	assert(np == &fpmp);
+	if (!strcmp(name, "apple,tunable-soc-device-ps-group")) {
+		*len = sizeof(group);
+		return group ? &group : NULL;
+	}
 	if (!strcmp(name, "apple,tunable-soc-device")) { *len = sizeof(sdev); return sdev; }
 	assert(!strcmp(name, "apple,tunable-ptd-range"));
 	*len = sizeof(srng);
@@ -920,10 +959,15 @@ static void put32(unsigned char *p, unsigned int v) { for (int i = 0; i < 4; i++
 
 START_MAIN = r"""
 static const struct apple_pmp_report_offsets offs = {
-	.status = 0x10, .devices_ordered = true, .floor_ordered_slots = true,
+	.status = 0x10, .actual = 0x2080, .tgt_read = 0x2000,
+	.devices_ordered = true, .floor_ordered_slots = true,
 };
 /* T6030: ID-ordered records, but the legacy floor admission. */
 static const struct apple_pmp_report_offsets offs_t6030 = { .status = 0x10, .devices_ordered = true };
+/* T602x: the T6031 apertures and ordered slots, without the record-ID order. */
+static const struct apple_pmp_report_offsets offs_t602x = {
+	.status = 0x10, .actual = 0x2080, .tgt_read = 0x2000, .floor_ordered_slots = true,
+};
 static struct apple_pmp_report rep = { regs, &offs };
 static struct pmp_floor f;
 
@@ -955,6 +999,9 @@ static void reset(void)
 	f.dev = &fdev;
 	f.pmp = &fpmp;
 	f.all = true;
+	group = fail_id = 0;
+	fw_valid = true;
+	invalidate_on_claim = false;
 	warns = infos = queued = primes = 0;
 }
 
@@ -984,6 +1031,27 @@ int main(void)
 	assert((char *)f.update == (char *)regs + 0x11088);
 	assert((char *)f.other[0] == (char *)regs + 0x11080 && (char *)f.other[1] == (char *)regs + 0x11090);
 
+	/* Keep pending and acknowledged requests owned by other clients. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	regs[offs.actual / 8] = BIT_ULL(10);
+	regs[offs.tgt_read / 8] = BIT_ULL(11);
+	poll();
+	assert(f.admitted && f.ps_mask == 0x1c00 && f.ps_claimed == BIT_ULL(12));
+	pmp_floor_unclaim_ps(&f);
+	assert(!f.ps_claimed && regs[offs.tgt_read / 8] == BIT_ULL(11));
+
+	/* The last request takes effect but its ACK times out. Roll back all three. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	fail_id = 12;
+	poll();
+	assert(!f.admitted && warns == 1 && !f.ps_claimed && !regs[offs.tgt_read / 8]);
+
 	/* READY but DVFS-STATE[0] never valid: refused only once the polls run out. */
 	reset();
 	regs[0x10 / 8] = PMP_REPORT_READY;
@@ -1000,6 +1068,25 @@ int main(void)
 	for (unsigned int i = 0; i < PMP_FLOOR_START_POLLS; i++)
 		poll();
 	assert(!f.admitted && f.why && !strcmp(f.why, "PMP never reported READY") && warns == 1);
+
+	/* Stale SRAM READY with invalid firmware must not admit. */
+	reset();
+	fw_valid = false;
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	for (unsigned int i = 0; i < PMP_FLOOR_START_POLLS; i++)
+		poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "PMP never reported READY") && warns == 1);
+
+	/* Firmware invalidation mid-PS-claim unwinds claims and never admits. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	invalidate_on_claim = true;
+	poll();
+	assert(!f.admitted && !f.enabled && !f.ps_claimed && !regs[offs.tgt_read / 8]);
+	assert(f.start_work.pending && f.start_polls == 1);
 
 	/* A table error is terminal at once, even with DVFS-STATE not yet valid. */
 	reset();
@@ -1025,6 +1112,35 @@ int main(void)
 	poll();
 	assert(f.admitted && !f.why && f.layout.clients == 3);
 
+	/*
+	 * J414c (T6021): seven records without a DVFS slot, then EACC0, PACC0,
+	 * PACC1 and AGX. Its PS group holds both P clusters but not EACC0: the
+	 * word goes to all three entries, and only the P clusters are claimed.
+	 */
+	reset();
+	memset(sdev, 0, sizeof(sdev));
+	{
+		static const char *names[] = { "DCS", "AMCC", "IOA0", "IOA1", "IOA2", "IOA3", "IOA6",
+					       "EACC0", "PACC0", "PACC1", "AGX", "ANE0", "ISP0", "DISP0" };
+
+		for (int i = 0; i < 14; i++) {
+			put32(sdev + i * PMP_FLOOR_REC_SIZE, i + 1);
+			memcpy(sdev + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, names[i], strlen(names[i]));
+			if (i >= 7)
+				put32(sdev + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, i == 12 ? 1 : 2);
+		}
+	}
+	rep.offsets = &offs_t602x;
+	group = 0x07fffe01e3ffff00ULL;
+	regs[offs_t602x.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	poll();
+	assert(f.admitted && !f.why && f.layout.clients == 3 && f.others == 2 && !warns);
+	assert((char *)f.update == (char *)regs + 0x11088);
+	assert((char *)f.other[0] == (char *)regs + 0x11080 && (char *)f.other[1] == (char *)regs + 0x11090);
+	assert(f.ps_mask == (BIT_ULL(8) | BIT_ULL(9)) && f.ps_claimed == f.ps_mask);
+	assert(regs[offs_t602x.tgt_read / 8] == f.ps_mask);
+
 	printf("pmp-floor: start worker transient DVFS-STATE retry passed\n");
 	return 0;
 }
@@ -1035,10 +1151,12 @@ def start_checks():
     # Failure modes: READY with DVFS-STATE[0] still 0 ends admission for the
     # boot (no retry, f->why blocks resume), the retry is unbounded, or a
     # table error becomes retryable.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     polls = re.search(r'#define PMP_FLOOR_START_POLLS\s+(\d+)', src).group(1)
     fns = ''.join(block(src, f) for f in ('static void pmp_floor_read_state(',
                                           'static int pmp_floor_admit(',
+                                          'static void pmp_floor_unclaim_ps(struct pmp_floor *f)\n{',
+                                          'static int pmp_floor_claim_ps(struct pmp_floor *f)\n{',
                                           'static void pmp_floor_start_work('))
     mutants = {
         'transient-terminal': ('\t\tif (!f->resp[0])\n\t\t\treturn -EAGAIN;',
@@ -1122,11 +1240,155 @@ static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work 
 """
 
 
+SLEEP_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define BIT_ULL(x) (1ULL << (x))
+#define u64 unsigned long long
+#define __iomem
+#define NSEC_PER_MSEC 1000000ULL
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define lockdep_assert_held(l) assert(*(l))
+#define div_u64(a, b) ((a) / (b))
+#define dev_dbg(d, ...) ((void)(d))
+#define dev_warn(d, ...) (warns++, (void)(d))
+#define __ratelimit(r) (!(r))
+#include "gov.h"
+struct device { void *drvdata; };
+struct delayed_work { bool pending; };
+struct workqueue_struct { int unused; } wq_, *system_freezable_power_efficient_wq = &wq_;
+struct apple_pmp_report_offsets { unsigned int tgt_read; };
+struct apple_pmp_report { char *base; const struct apple_pmp_report_offsets *offsets; struct pmp_floor *floor; };
+struct pmp_floor {
+	struct apple_pmp_report *rep;
+	struct device *dev;
+	void __iomem *update, *other[PMP_FLOOR_CLIENTS_MAX - 1];
+	unsigned int others;
+	int lock, rs;
+	struct delayed_work start_work;
+	struct pmp_floor_gov gov;
+	u64 word, writes, superseded, confirm_since, drops, raised_at, held_ns, ps_claimed, ps_reclaimed;
+	bool confirm, confirm_raise, confirm_drop, admitted, stopped, suspended, sleep_raised;
+	const char *why;
+};
+static int warns, primes, queues, claims, cancels;
+static u64 clock_ns, regs[0x12000 / 8];
+static u64 ktime_get_ns(void) { return clock_ns += 1000000; }
+static bool apple_sleep_pmp_sram_ok(void) { return true; }
+static bool apple_pmp_report_fw_valid(const struct apple_pmp_report *r) { (void)r; return true; }
+static u64 readq(const void __iomem *a) { return *(const u64 *)a; }
+static void writeq(u64 v, void __iomem *a) { *(u64 *)a = v; }
+static void mutex_lock(int *l) { assert(!*l); *l = 1; }
+static void mutex_unlock(int *l) { assert(*l); *l = 0; }
+static void pmp_floor_fw_enable(struct pmp_floor *f, bool on) { (void)f; (void)on; }
+static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long d)
+{ (void)wq; (void)d; w->pending = true; return true; }
+static void pmp_floor_prime(struct pmp_floor *f) { (void)f; primes++; }
+static void pmp_floor_queue(struct pmp_floor *f) { assert(!f->suspended); queues++; }
+static void pmp_floor_cancel(struct pmp_floor *f) { (void)f; cancels++; }
+static void *dev_get_drvdata(struct device *d) { return d->drvdata; }
+static int apple_pmp_report_set_state(struct apple_pmp_report *r, unsigned int id, bool en, bool no_ack)
+{ assert(en && !no_ack); *(u64 *)(r->base + r->offsets->tgt_read) |= BIT_ULL(id); claims++; return 0; }
+"""
+
+SLEEP_MAIN = r"""
+#define ON 0x2003000300000000ULL
+#define PSREQ regs[0x2000 / 8]
+#define CLIENT(i) regs[(0x11080 + 8 * (i)) / 8]
+static const struct apple_pmp_report_offsets offs = { .tgt_read = 0x2000 };
+static struct apple_pmp_report rep = { (char *)regs, &offs, NULL };
+static struct device dev = { &rep };
+static struct pmp_floor f;
+static bool all_are(u64 w) { return CLIENT(0) == w && CLIENT(1) == w && CLIENT(2) == w; }
+
+int main(void)
+{
+	/* J414c-shaped: three CPU clients raised by demand, PS bits 8 and 9 claimed. */
+	f.rep = &rep; f.dev = &dev; rep.floor = &f;
+	f.update = &CLIENT(1); f.other[0] = &CLIENT(0); f.other[1] = &CLIENT(2); f.others = 2;
+	f.admitted = true; f.ps_claimed = 0x300; PSREQ = 0x60003300;
+	CLIENT(0) = CLIENT(1) = CLIENT(2) = f.word = ON; f.writes = 1; f.gov.raised = true;
+
+	/* Suspend publishes the valid level 0 to every client and stops the governor. */
+	assert(!apple_pmp_report_suspend(&dev));
+	assert(f.suspended && !f.gov.raised && all_are(PMP_FLOOR_VALID) && f.drops == 1 && cancels == 1);
+	/* Deep: the commit cleared SOC-DEV-PS-REQ and the replay did not restore it: claim both again. */
+	PSREQ = 0x60003000;
+	assert(!apple_pmp_report_resume(&dev));
+	assert(!f.suspended && PSREQ == 0x60003300 && f.ps_reclaimed == 2 && claims == 2 && !warns);
+	assert(primes == 1 && queues == 1 && all_are(PMP_FLOOR_VALID));
+	/* s2idle, or a deep wake whose replay restored them: nothing claimed. */
+	assert(!apple_pmp_report_suspend(&dev) && !apple_pmp_report_resume(&dev));
+	assert(f.ps_reclaimed == 2 && claims == 2 && primes == 2 && queues == 2);
+	/* One lost bit: only that one. */
+	assert(!apple_pmp_report_suspend(&dev));
+	PSREQ &= ~BIT_ULL(9);
+	assert(!apple_pmp_report_resume(&dev));
+	assert(f.ps_reclaimed == 3 && claims == 3 && PSREQ == 0x60003300);
+	/* A floor that was never admitted claims nothing; a stopped one neither. */
+	f.admitted = false;
+	assert(!apple_pmp_report_suspend(&dev));
+	PSREQ = 0;
+	assert(!apple_pmp_report_resume(&dev) && claims == 3 && f.start_work.pending);
+	f.admitted = true; f.stopped = true;
+	assert(!apple_pmp_report_suspend(&dev) && !apple_pmp_report_resume(&dev) && claims == 3);
+	printf("pmp-floor: sleep release and PS re-claim passed\n");
+	return 0;
+}
+"""
+
+
+def sleep_checks():
+    # Failure modes: suspend leaves the floor up, resume never re-asserts a PS
+    # request a deep sleep's commit cleared (the P clusters then ignore the
+    # floor), resume re-claims bits the PMP still has, or claims for a floor
+    # that is not admitted or already stopped.
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
+    fns = ''.join(block(src, f) for f in ('static void pmp_floor_write(',
+                                          'static void pmp_floor_expect(',
+                                          'static void pmp_floor_release(',
+                                          'static void pmp_floor_reclaim_ps(',
+                                          'static int apple_pmp_report_suspend(',
+                                          'static int apple_pmp_report_resume('))
+    mutants = {
+        'no-reclaim': ('\t\tpmp_floor_reclaim_ps(f);\n', '\t\t(void)f;\n'),
+        'reclaim-all': ('lost = f->ps_claimed & ~readq(', 'lost = f->ps_claimed | 0 * readq('),
+        'reclaim-unadmitted': ('if (f->admitted && !f->stopped)\n\t\tpmp_floor_reclaim_ps(f);',
+                               'if (!f->stopped)\n\t\tpmp_floor_reclaim_ps(f);'),
+        'suspend-keeps-floor': ('\t\tpmp_floor_release(f, ktime_get_ns(), "suspend");\n',
+                                '\t\t(void)0;\n'),
+    }
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        (d / 'gov.h').write_text(HDR.read_text())
+        for name, (old, new) in [('production', ('', ''))] + list(mutants.items()):
+            body = fns
+            if old:
+                assert body.count(old) == 1, name
+                body = body.replace(old, new)
+            (d / 's.c').write_text(SLEEP_HARNESS + body + SLEEP_MAIN)
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                            '-Wno-unused-function', '-Wno-unused-parameter',
+                            '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                            str(d / 's.c'), '-o', str(d / 's')], check=True)
+            r = subprocess.run([str(d / 's')], capture_output=True, text=True)
+            if name == 'production':
+                assert r.returncode == 0, r.stdout + r.stderr
+                print(r.stdout.strip())
+            else:
+                assert r.returncode != 0, f'sleep mutant {name} survived'
+                print(f'pmp-floor: sleep mutant {name} killed')
+
+
 def fw_account_checks():
     # Failure modes: duplicate endpoint or invalid/older report clears live GPU
     # demand, power-transition reset fails to clear live demand, invalid/duplicate
     # report credits busy_ns, or natural expiry is broken.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static bool pmp_floor_fw_demand(',
                                           'void apple_pmp_floor_gpu_account(',
@@ -1273,6 +1535,7 @@ def main():
         sampling_checks()
         hotplug_checks()
         start_checks()
+        sleep_checks()
         fw_account_checks()
     with tempfile.TemporaryDirectory(dir=a.out) as d:
         d = Path(d)

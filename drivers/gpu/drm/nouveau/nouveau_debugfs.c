@@ -104,19 +104,20 @@ nouveau_debugfs_pstate_get(struct seq_file *m, void *data)
 			seq_printf(m, "%s:", info.pwrsrc == 0 ? "DC" :
 					     info.pwrsrc == 1 ? "AC" : "--");
 
-		attr.index = 0;
-		do {
+		for (;;) {
+			seq_printf(m, " %s %d", attr.name, attr.min);
+			if (attr.min != attr.max)
+				seq_printf(m, "-%d", attr.max);
+			seq_printf(m, " %s", attr.unit);
+			if (!attr.index)
+				break;
+
 			attr.state = state;
 			ret = nvif_mthd(ctrl, NVIF_CONTROL_PSTATE_ATTR,
 					&attr, sizeof(attr));
 			if (ret)
 				return ret;
-
-			seq_printf(m, " %s %d", attr.name, attr.min);
-			if (attr.min != attr.max)
-				seq_printf(m, "-%d", attr.max);
-			seq_printf(m, " %s", attr.unit);
-		} while (attr.index);
+		}
 
 		if (state >= 0) {
 			if (info.ustate_ac == state)

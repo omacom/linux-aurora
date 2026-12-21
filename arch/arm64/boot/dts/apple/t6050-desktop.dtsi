@@ -9,6 +9,7 @@
  * ports and HPMs follow these) and defines first:
  *   T6050_DESKTOP_HPM1_LABEL	the label of rear port 2's connector (HPM1, ATC1)
  *   T6050_DESKTOP_HPM2_LABEL	the label of rear port 3's connector (HPM2, ATC2)
+ * The board includes t6050-desktop-usb4.dtsi after the peripheral inventory.
  * The board sets &pcie0's registers, interrupts, iommu-map and bus-range, and the
  * ethernet0 alias through which the boot loader fills the MAC address.
  *
@@ -102,7 +103,6 @@
 	hpm2: usb-pd@8 {
 		compatible = "apple,sn201202x";
 		reg = <0x8 SPMI_USID>;
-		status = "disabled";
 
 		connector {
 			compatible = "usb-c-connector";
@@ -134,6 +134,13 @@
 						remote-endpoint = <&dcpext0_typec>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+					hpm2_usb4: endpoint {
+						remote-endpoint = <&acio2_tbt>;
+					};
+				};
 			};
 		};
 	};
@@ -157,12 +164,12 @@
 };
 
 /*
- * Rear USB-C port 3 (HPM2): DisplayPort out from dcpext0 through ATC2, and USB beside it
- * (usb-drd2, dart-usb2). The chain stays disabled: Aura's T6050 display handoff enables what
- * dcpext0 references (phys, mux-controls, the PHY's mailbox and power domains, the typec
- * route's HPM and its SPMI bus).
+ * Rear USB-C port 3 (HPM2) carries USB and USB4 independently of the
+ * display. Aura hands off dcpext0 with its existing DisplayPort route.
  */
 &atc2_phy {
+	status = "okay";
+
 	port {
 		atc2_phy_ep: endpoint {
 			remote-endpoint = <&hpm2_ss>;
@@ -171,9 +178,25 @@
 };
 
 &usb_drd2 {
+	status = "okay";
+
 	port {
 		usb_drd2_hs: endpoint {
 			remote-endpoint = <&hpm2_hs>;
+		};
+	};
+};
+
+&acio2 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+			acio2_tbt: endpoint {
+				remote-endpoint = <&hpm2_usb4>;
+			};
 		};
 	};
 };

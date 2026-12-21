@@ -40,14 +40,14 @@ struct Graph;
 impl Graph {fn set_owner(&mut self,_:&Context)->Result{Ok(())}}
 struct ReaderHint; impl ReaderHint {fn has_readers(&self,count:&AtomicU32)->bool{count.load(Ordering::Acquire)!=0}}
 struct Queue {
- owner:Option<u64>,channel_index:u8,binding_noted:bool,installed:bool,growing:bool,channel_error:bool,growth:Option<ComputeCapacity>,free_list_generation:u64,configuration:Option<()>,retained_owner:Option<FirmwarePages>,
+ owner:Option<u64>,channel_index:u8,binding_noted:bool,installed:bool,growing:bool,channel_error:bool,growth:Option<ComputeCapacity>,free_list_generation:u64,config_cache:Option<()>,configuration:Option<()>,retained_owner:Option<FirmwarePages>,
  pool_phase:PoolPhase,release_sent_ns:Option<u64>,pool:Pool,binding:Option<Binding>,previous:Option<Previous>,graph:Graph,
  active:Fifo,replays:Fifo,quarantined:bool,released:bool,retirement_ready:bool,
  retired_by_teardown:bool,released_at:u64,exit:Option<()>,needs_fresh_backing:bool,
  source_hint:ReaderHint,source_readers:AtomicU32,backing_owner:Option<u64>,newest_kick:Option<u64>,newest_work:Option<Arc<WorkStateLease>>,
 }
 fn idle(live:&Arc<AtomicUsize>)->Queue{Queue{owner:Some(1),channel_index:0,binding_noted:false,installed:true,growing:false,channel_error:false,growth:None,
- free_list_generation:0,configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
+ free_list_generation:1,config_cache:Some(()),configuration:None,retained_owner:None,pool_phase:PoolPhase::Populated,release_sent_ns:None,pool:Pool{pages:Some(Pages(10,21)),fail:false},
  binding:Some(Binding{context:Context::new(live),pool_alias:Some(1),descriptors:Some(2)}),previous:None,graph:Graph,
  active:Fifo{len:0},replays:Fifo{len:0},quarantined:false,released:false,retirement_ready:true,
  retired_by_teardown:false,released_at:0,exit:None,needs_fresh_backing:false,source_hint:ReaderHint,source_readers:AtomicU32::new(0),backing_owner:Some(1),newest_kick:None,newest_work:None}}
@@ -90,14 +90,15 @@ use g17::initdata;
 struct Pool {pages:Option<Pages>,fail:bool}
 impl Pool {
  fn id(&self)->u16{1}
- fn release_record(&self,_:u64)->u64{0}
+ fn release_record(&self,generation:u64)->u64{generation}
  fn take_pages(&mut self)->Option<Pages>{self.pages.take()}
  fn write_pages(&mut self,_:&Pages)->Result{if self.fail{Err(EIO)}else{Ok(())}}
 ''' + replace + r'''
 }
 enum ControlRecord {FreeListRelease(u64)}
+static LAST_RELEASE_GEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 struct Rings;
-impl Rings {fn publish_control(_:&initdata::InitData,_:&ControlRecord)->Result<u32>{Ok(3)}}
+impl Rings {fn publish_control(_:&initdata::InitData,record:&ControlRecord)->Result<u32>{let ControlRecord::FreeListRelease(gen)=*record;LAST_RELEASE_GEN.store(gen,Ordering::SeqCst);Ok(3)}}
 struct Vacated {_alias:Option<u64>,pages:Option<Pages>,_descriptors:Option<u64>,ring:Option<u64>,park:Option<ParkedRing>,_kit:Option<()>,owner:Option<u64>,returns:Option<()>}
 // The owners' spare backing: what a queue gives back stays its owner's while it has commands.
 fn keep_backing(_:&(),_:&mut Vacated){}
@@ -190,6 +191,9 @@ fn main(){
   q.abort_growth(token).unwrap();assert!(q.observe_vacancy(3,3,false,true).unwrap().is_some());
  }
  let mut q=idle(&live);q.retirement_ready=true;q.begin_growth(&init,ComputeCapacity::Blocks(40)).unwrap();
+ assert_eq!(LAST_RELEASE_GEN.load(Ordering::SeqCst),1,"release carries the previously registered generation");
+ assert_eq!(q.free_list_generation,2,"growth release advances the free-list generation");
+ assert!(q.config_cache.is_none(),"growth release invalidates the cached QueueConfig");
  let token=q.growth_token().unwrap();let mut pages=Some(Pages(20,39));let mut alias=Some(30);
  // The fresh backing must hold what the growth began for.
  assert_eq!(q.finish_growth(&init,&mut pages,&mut alias).err(),Some(EAGAIN),"undersized backing must not commit");

@@ -607,6 +607,9 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     /// Pre-Linux keys the enclave has read since probe (bounded by `existed`).
     read_keys: KVec<Key>,
     refused: usize,
+    /// Whether refusals reach the device's diagnostics. Only the guard of the
+    /// live store reports; the tests' guards must not move its counters.
+    report: bool,
     /// The one-time allowance for a boot policy change, until it is used.
     allowance: Option<Allowance>,
     /// This boot's window rewrite is used.
@@ -636,6 +639,7 @@ impl Guard {
             StoreFile::open_host(OWNED_PATH).map(|_| HostListFile),
         );
         guard.allowance = take_allowance();
+        guard.report = true;
         guard
     }
 }
@@ -652,6 +656,7 @@ impl<F: ListFile> Guard<F> {
             existed: existing,
             read_keys: KVec::new(),
             refused: 0,
+            report: false,
             allowance: None,
             window_used: false,
             setup_rewrites: 0,
@@ -803,7 +808,7 @@ impl<F: ListFile> Guard<F> {
             Verdict::Allow => Ok(()),
             Verdict::Adopt if !write => Ok(()),
             Verdict::Adopt => self.adopt(key).inspect_err(|e| {
-                crate::diag::xart_guard_refused();
+                self.report_refusal();
                 pr_warn_ratelimited!(
                     "xART guard: could not list a new kind-{} record as Linux's ({:?}); refusing to write it\n",
                     key.kind,
@@ -821,8 +826,14 @@ impl<F: ListFile> Guard<F> {
         }
     }
 
+    fn report_refusal(&self) {
+        if self.report {
+            crate::diag::xart_guard_refused();
+        }
+    }
+
     fn refuse(&mut self, key: &Key, write: bool) -> Error {
-        crate::diag::xart_guard_refused();
+        self.report_refusal();
         self.refused += 1;
         if self.refused <= LOGGED_REFUSALS {
             let action = if write { "rewrite" } else { "delete" };
@@ -884,7 +895,7 @@ impl<F: ListFile> Guard<F> {
     /// The previous value could not be saved: the rewrite is refused after
     /// all.
     pub(crate) fn refuse_unsaved(&mut self, key: &Key, why: Rewrite, e: Error) {
-        crate::diag::xart_guard_refused();
+        self.report_refusal();
         self.refused += 1;
         pr_warn_ratelimited!(
             "xART guard: could not save kind-{} record {} before rewriting it {} ({:?}); refusing it\n",
@@ -1245,6 +1256,24 @@ mod tests {
         // The same slot takes the record once the write lands.
         assert_eq!(guard.check(&created, true), Ok(()));
         assert_eq!(listed(&bytes).as_slice(), &[Some(created)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_test_guard_leaves_the_device_refusal_count_alone() -> Result<()> {
+        let bytes = RefCell::new(KVec::new());
+        let faults = Faults::default();
+        let foreign = session(1);
+        let created = session(3);
+        let before = crate::diag::xart_guard_refusals_for_test();
+        let mut guard = Guard::with_file(1, keys(&[foreign])?, Ok(faulty(&bytes, &faults)));
+        // A refused record and a record that could not be listed.
+        assert_eq!(guard.check(&foreign, true), Err(EPERM));
+        faults.write.set(true);
+        assert_eq!(guard.check(&created, true), Err(EIO));
+        // Only the live store's guard reports to the device's diagnostics;
+        // otherwise userspace would see these as real refusals.
+        assert_eq!(crate::diag::xart_guard_refusals_for_test(), before);
         Ok(())
     }
 

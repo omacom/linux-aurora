@@ -67,6 +67,8 @@ const _: () = {
     assert!(offset_of!(uapi::drm_asahi_cmd_compute, cdm_auxiliary_allocation) == 0x98);
     assert!(g17_uapi::RENDER_G18_RESOURCES
         == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_G18_RESOURCES as u32);
+    assert!(g17_uapi::RENDER_FRAGMENT_BARRIERS
+        == uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FRAGMENT_BARRIERS as u32);
     assert!(g17_uapi::COMPUTE_G18_RESOURCES
         == uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_G18_RESOURCES as u32);
 };
@@ -142,9 +144,17 @@ pub(crate) trait G18DrmRuntime: G18RenderJobSink {
     /// checked `kernel_range` against the M5/Mesa compact contract.
     fn new_user_vm(&self, id: u64, kernel_range: Range<u64>) -> Result<mmu::Vm>;
     /// Compute (K1). Only called when the adapter admits compute.
-    fn submit_compute(&self, _vm: &mmu::Vm, _command: &g17_uapi::TranslatedComputeCommand)
-        -> Result<G18RenderRetirement> {
+    fn submit_compute(
+        &self,
+        _vm: &mmu::Vm,
+        _command: &g17_uapi::TranslatedComputeCommand,
+        _timeout_ms: u32,
+    ) -> Result<G18RenderRetirement> {
         Err(ENOTSUPP)
+    }
+    /// Qualified statistics reader for `agx_stats` and DRM fdinfo.
+    fn stats_reader(&self) -> Option<crate::g18::stats::Reader> {
+        None
     }
 }
 
@@ -175,6 +185,46 @@ pub(crate) const fn compute_resources_feature(admit_compute: bool) -> u64 {
     } else {
         0
     }
+}
+
+/// Feature bit for per-queue compute watchdog allowance
+/// (`drm_asahi_queue_create::compute_timeout_ms`). Advertised when the G18
+/// DRM adapter admits compute commands, and omitted when compute is disabled.
+pub(crate) const fn compute_timeout_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT
+    } else {
+        0
+    }
+}
+
+/// Effective host compute watchdog allowance for a G18 queue asking for
+/// `requested_ms`, capped by `maximum_ms` (`compute_timeout_max_ms`) and
+/// never below the G18 default (`JOB_WATCHDOG_MS`, 10 s).
+pub(crate) const fn compute_timeout_allowance_ms(requested_ms: u32, maximum_ms: u32) -> u32 {
+    let floor = crate::g18::boot::JOB_WATCHDOG_MS;
+    let clamped = if requested_ms < maximum_ms { requested_ms } else { maximum_ms };
+    if clamped > floor { clamped } else { floor }
+}
+
+/// Feature bit for compute commands carrying `DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS`.
+/// Advertised when the G18 DRM adapter admits compute commands, and omitted when
+/// compute is disabled. G18 executes every command strictly in submission order
+/// and publishes all host timestamps before starting any later command.
+pub(crate) const fn compute_no_query_access_feature(admit_compute: bool) -> u64 {
+    if admit_compute {
+        uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS as u64
+    } else {
+        0
+    }
+}
+
+/// Compute command flags admitted by the G18 DRM adapter before forwarding
+/// the stripped payload to the shared translator.
+pub(crate) const fn g18_compute_admitted_flags() -> u32 {
+    G18_COMPUTE_TEXTURE_STATE
+        | g17_uapi::COMPUTE_G18_RESOURCES
+        | file::DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS
 }
 
 /// Feature bit for custom packed sample locations in `multisample_control`
@@ -208,6 +258,7 @@ pub(crate) struct G18DrmGpu {
     revision: u32,
     topology: G18Topology,
     ids: gpu::SequenceIDs,
+    stats: Option<Arc<stats::StatsSnapshot>>,
 }
 
 impl G18DrmGpu {
@@ -232,7 +283,19 @@ impl G18DrmGpu {
         };
         let submit_lock = Arc::pin_init(new_mutex!(()), GFP_KERNEL)?;
         let jobs = JobQueue::new()?;
-        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default() })
+        let stats = runtime
+            .stats_reader()
+            .map(|reader| {
+                Arc::new(
+                    stats::StatsSnapshot {
+                        qualified_reader: Some(stats::QualifiedReader::G18(reader)),
+                        ..Default::default()
+                    },
+                    GFP_KERNEL,
+                )
+            })
+            .transpose()?;
+        Ok(Self { runtime, submit_lock, jobs, config, revision, topology, ids: Default::default(), stats })
     }
 }
 
@@ -250,7 +313,7 @@ impl Drop for G18DrmGpu {
 // file layer adds VM_STATUS and VM_STATUS_MIRROR (supports_vm_status) and
 // SOFT_FAULTS when fault_control is 0xb; there are no queue limits.
 impl gpu::Gpu for G18DrmGpu {
-    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { None }
+    fn stats_snapshot(&self) -> Option<Arc<stats::StatsSnapshot>> { self.stats.clone() }
     fn raw_stats_snapshot(&self) -> Option<Arc<SpinLock<stats_raw::RawStatsSnapshot>>> { None }
     fn as_any(&self) -> &dyn core::any::Any { self }
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send> { self }
@@ -279,16 +342,49 @@ impl gpu::Gpu for G18DrmGpu {
             params.features |= uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH as u64;
         }
         params.features |= compute_resources_feature(self.config.admit_compute);
+        params.features |= compute_timeout_feature(self.config.admit_compute);
+        params.features |= compute_no_query_access_feature(self.config.admit_compute);
         params.features |= sample_locations_feature(self.config.admit_msaa4);
         params.features |= layered_msaa_48b_feature(self.config.admit_msaa4);
+        params.features |= uapi::DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE as u64;
         params.features |= uapi::DRM_ASAHI_FEATURE_G18_NATIVE_TILE_SAMPLES as u64;
-        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_ASYNC_SUBMIT as u64
+            | crate::file::DRM_ASAHI_FEATURE_SPARSE_TILES;
+        params.features |= uapi::DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED as u64;
+        params.features |= uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64;
+        // Every submission waits on all foreign inputs before admission and
+        // checks all own-adapter input fences for errors before running its
+        // first command, so PER_COMMAND_INPUT_SYNCS holds a fortiori.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS);
+        params.features |= crate::g17::sync_output::FEATURE_CUMULATIVE_SIGNALS;
+        // Every hardware command runs sequentially to retirement on the
+        // serialized job queue before any command of a later submission starts,
+        // and admit() validates prior_vdm/prior_cdm against this queue's
+        // accepted counts at ioctl entry. Because every render's fragment work
+        // (including partial renders) starts strictly after all earlier
+        // renders have completed, the ordered fragment barrier guarantees also
+        // hold unconditionally.
+        params.features |=
+            u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)
+            | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS as u64;
         Ok(())
     }
     fn supports_vm_status(&self) -> bool { true }
+    // get_params() reports DRM_ASAHI_FEATURE_SPARSE_TILES on G18.
+    fn sparse_tiles(&self) -> bool { true }
     /// VM_BIND validates every op before committing any, and SUBMIT copies
     /// the command buffer before it resolves the syncs (module 1134 did both).
     fn tracked_submission(&self) -> bool { true }
+    /// Give the blocking syncobj waits of a client that submits back to back
+    /// an expiring capacity hint (see `crate::wait_hint`), matching the legacy
+    /// backend so synchronous submitters keep their CPU clock up between
+    /// submissions without moving clusters. Paced clients never arm the hint.
+    fn client_wait_hint(&self, client: &crate::wait_hint::WaitHint) -> Option<(u32, u32)> {
+        client.after_submit()
+    }
     /// `DRM_IOCTL_ASAHI_GET_TIME` scales CNTPCT_EL0 by this rate; report the
     /// counter's own frequency, as G17P does. J873 runs it at 24 MHz.
     fn base_clock_hz(&self) -> u32 { counter_frequency() as u32 }
@@ -310,7 +406,7 @@ impl gpu::Gpu for G18DrmGpu {
         _ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         _ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         priority: u32, usc_exec_base: u64,
-        _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
+        usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
         if priority > 3 { return Err(EINVAL); }
         let window = g17_uapi::QueueUscWindow {
             base: usc_exec_base, user_start: m5_vm::DRIVER_BASE, user_end: USER_END,
@@ -318,10 +414,11 @@ impl gpu::Gpu for G18DrmGpu {
         window.validate().map_err(|_| EINVAL)?;
         let queue = G18Queue {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            config: self.config, vm, window,
+            config: self.config, vm, window, usage,
             fences: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             jobs: self.jobs.clone(), failed: Arc::new(AtomicI32::new(0), GFP_KERNEL)?,
-            asynchronous: false, recent: [0; QUEUE_DEPTH], next: 0, last: 0,
+            asynchronous: false, compute_timeout_ms: crate::g18::boot::JOB_WATCHDOG_MS,
+            recent: [0; QUEUE_DEPTH], next: 0, last: 0, submitted: [0, 0],
         };
         Ok(KBox::new(queue, GFP_KERNEL)?)
     }
@@ -336,6 +433,10 @@ impl gpu::Gpu for G18DrmGpu {
         timestamp::Buffer::cpu(bo, range)
     }
 }
+
+/// Firmware command timestamps count the system time base at its own 24 MHz,
+/// not at the CPU counter's rate (`CNTFRQ_EL0` is 1 GHz on T8152).
+const COMMAND_TIMESTAMP_HZ: u64 = 24_000_000;
 
 /// CNTFRQ_EL0, or Apple's 24 MHz if boot firmware left it unprogrammed:
 /// GET_TIME divides by this rate (`file.rs:1225-1229`) and must never see 0.
@@ -368,13 +469,56 @@ struct OutputPublication {
     fence: Option<UserFence<G18SubmissionFence>>,
     syncs: KVVec<file::SyncItem>,
     input_count: usize,
+    cumulative: Option<crate::g17::sync_output::SignalBundle>,
     result: Result,
 }
 
 impl OutputPublication {
+    fn new(
+        fence: UserFence<G18SubmissionFence>,
+        mut syncs: KVVec<file::SyncItem>,
+        input_count: usize,
+    ) -> Self {
+        let cumulative = syncs[input_count..]
+            .iter_mut()
+            .find_map(|sync| sync.cumulative.take());
+        Self {
+            fence: Some(fence),
+            syncs,
+            input_count,
+            cumulative,
+            result: Err(ECANCELED),
+        }
+    }
+
+    fn prepare_cumulative(&mut self, compute_only: bool) -> Result {
+        let (Some(fence), Some(bundle)) = (&self.fence, &mut self.cumulative) else {
+            return Ok(());
+        };
+        bundle.prepare(&Fence::from_fence(fence), compute_only)
+    }
+
     fn install(&mut self) {
         let Some(fence) = &self.fence else { return };
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.commit();
+            return;
+        }
         let fence = Fence::from_fence(fence);
+        for mut sync in self.syncs.drain(self.input_count..) {
+            if let Some(chain) = sync.chain_fence.take() {
+                sync.syncobj.add_point(chain, &fence, sync.timeline_value);
+            } else { sync.syncobj.replace_fence(Some(&fence)); }
+        }
+    }
+
+    fn install_failure(&mut self) {
+        let Some(fence) = &self.fence else { return };
+        let fence = Fence::from_fence(fence);
+        if let Some(bundle) = &mut self.cumulative {
+            bundle.fail(&fence);
+            return;
+        }
         for mut sync in self.syncs.drain(self.input_count..) {
             if let Some(chain) = sync.chain_fence.take() {
                 sync.syncobj.add_point(chain, &fence, sync.timeline_value);
@@ -401,6 +545,23 @@ impl OutputPublication {
     }
 }
 
+/// Whether a submission's outputs stay untouched: nothing of it was published,
+/// and it was refused for memory (ENOMEM) or GPU capacity (ENOSPC)
+/// (`DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED`).
+pub(crate) fn untouched_refusal(published: bool, result: &Result) -> bool {
+    !published && matches!(result, Err(error) if *error == ENOMEM || *error == ENOSPC)
+}
+
+/// The result a submission returns. ENOMEM and ENOSPC promise that nothing
+/// changed, so the same failures after its outputs were published are returned
+/// as EIO: the outputs carry the failure.
+pub(crate) fn submit_result<T>(published: bool, result: Result<T>) -> Result<T> {
+    match result {
+        Err(error) if published && (error == ENOMEM || error == ENOSPC) => Err(EIO),
+        result => result,
+    }
+}
+
 impl Drop for OutputPublication {
     fn drop(&mut self) {
         let Some(fence) = &self.fence else { return };
@@ -408,7 +569,9 @@ impl Drop for OutputPublication {
         // Signalled before it is installed: a submission that finds one of
         // this adapter's fences in a syncobj does not wait for it.
         fence.signal();
-        self.install();
+        if !untouched_refusal(false, &self.result) {
+            self.install_failure();
+        }
     }
 }
 
@@ -462,6 +625,7 @@ struct G18Job {
     /// VM and mapping guard, released asynchronously on `aurora-ts-cleanup` so
     /// the job worker never takes VM reservations or runs GEM teardown inline.
     mapping: Option<crate::cleanup::Deferred<JobMappingGuard>>,
+    usage: Arc<crate::usage::Client>,
     commands: KVec<Admitted>,
     /// Set for a submission without outputs: its ioctl waits for the job
     /// and returns this (0 or a negative errno).
@@ -472,6 +636,8 @@ struct G18Job {
     queue_failed: Arc<AtomicI32>,
     /// The submit ioctl that accepted the job, for its failure report.
     submission: u64,
+    /// Host watchdog allowance (ms) for compute commands in this job.
+    compute_timeout_ms: u32,
     pid: i32,
     comm: [u8; 16],
 }
@@ -496,7 +662,8 @@ impl G18Job {
                     pr_warn!("G18 job failed: submission {} pid {} ({}): {:?}\n", job.submission,
                         job.pid, kernel::str::BStr::from_bytes(&job.comm[..len]), error);
                 }
-                let _ = job.queue_failed.compare_exchange(0, error.to_errno(),
+                let reported = submit_result::<()>(true, Err(error)).err().unwrap_or(EIO);
+                let _ = job.queue_failed.compare_exchange(0, reported.to_errno(),
                     Ordering::AcqRel, Ordering::Acquire);
             }
             (None, Ok(())) => {}
@@ -532,20 +699,32 @@ impl G18Job {
             if vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
             if self.runtime.is_crashed() { return Err(ENODEV); }
             // Without job stage ticks, the CPU bracket `[t0, t1]` around the
-            // job bounds every stage: starts get t0, ends get t1.
-            let t0 = counter_ticks();
+            // job bounds every stage: starts get t0, ends get t1, clamped >= 1
+            // so retired render stamps are always nonzero.
+            let t0 = counter_ticks().max(1);
             match command {
                 Admitted::Render(render, slots) => {
                     let retired = self.runtime.submit_render(vm, &render)?;
-                    let t1 = counter_ticks();
-                    slots.publish(retired.stage_ticks.unwrap_or([t0, t1, t0, t1]),
-                        counter_frequency());
+                    let t1 = counter_ticks().max(t0);
+                    if let Some([ta_start, ta_end, frag_start, frag_end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Vertex, ta_start, ta_end, hz);
+                        self.usage.add(crate::usage::Engine::Fragment, frag_start, frag_end, hz);
+                        slots.publish([ta_start, ta_end, frag_start, frag_end], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, t0, t1], counter_frequency());
+                    }
                 }
                 Admitted::Compute(command, slots) => {
-                    let retired = self.runtime.submit_compute(vm, &command)?;
-                    let t1 = counter_ticks();
-                    let [start, _, _, end] = retired.stage_ticks.unwrap_or([t0, t1, t0, t1]);
-                    slots.publish([start, end, 0, 0], counter_frequency());
+                    let retired = self.runtime.submit_compute(vm, &command, self.compute_timeout_ms)?;
+                    let t1 = counter_ticks().max(t0);
+                    if let Some([start, _, _, end]) = retired.stage_ticks {
+                        let hz = COMMAND_TIMESTAMP_HZ as u32;
+                        self.usage.add(crate::usage::Engine::Compute, start, end, hz);
+                        slots.publish([start, end, 0, 0], COMMAND_TIMESTAMP_HZ);
+                    } else {
+                        slots.publish([t0, t1, 0, 0], counter_frequency());
+                    }
                 }
             }
         }
@@ -760,12 +939,37 @@ fn uapi_timestamps(timestamps: g17_uapi::UapiTimestamps) -> uapi::drm_asahi_time
     }
 }
 
+/// Validate a hardware command's historical prefix ordinals against the queue's
+/// accepted `[render, compute]` counts at ioctl entry, and return the updated
+/// per-submission `[render, compute]` counts. Earlier commands in the same
+/// ioctl are not historical (`prior[i] > accepted[i]` is rejected with
+/// `EINVAL`). Because G18 executes every accepted command sequentially to
+/// retirement before any command of a later submission begins, any validated
+/// historical prefix is satisfied by submission order.
+pub(crate) fn check_exact_prior(
+    accepted: [u64; 2],
+    batch: [u64; 2],
+    prior: [u64; 2],
+    is_render: bool,
+) -> Result<[u64; 2]> {
+    if prior[0] > accepted[0] || prior[1] > accepted[1] {
+        return Err(EINVAL);
+    }
+    let engine = usize::from(!is_render);
+    let next = batch[engine].checked_add(1).ok_or(EOVERFLOW)?;
+    accepted[engine].checked_add(next).ok_or(EOVERFLOW)?;
+    let mut updated = batch;
+    updated[engine] = next;
+    Ok(updated)
+}
+
 struct G18Queue {
     runtime: Arc<dyn G18DrmRuntime>,
     submit_lock: Arc<Mutex<()>>,
     config: G18DrmConfig,
     vm: mmu::Vm,
     window: g17_uapi::QueueUscWindow,
+    usage: Arc<crate::usage::Client>,
     fences: FenceContexts,
     jobs: Arc<JobQueue>,
     /// The error of a job of this queue that failed after its submit
@@ -775,14 +979,31 @@ struct G18Queue {
     failed: Arc<AtomicI32>,
     /// Created with DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT.
     asynchronous: bool,
+    /// Host watchdog allowance (ms) for compute commands on this queue.
+    compute_timeout_ms: u32,
     /// Sequence numbers of this queue's last [`QUEUE_DEPTH`] jobs, oldest at
     /// `next`, and of its last job.
     recent: [u64; QUEUE_DEPTH],
     next: usize,
     last: u64,
+    /// Hardware `[render, compute]` commands accepted on this queue since
+    /// creation, advanced only once `jobs.push()` accepts a submission.
+    submitted: [u64; 2],
 }
 
 impl queue::Queue for G18Queue {
+    fn set_compute_timeout(&mut self, requested_ms: u32) -> Result<u32> {
+        if !self.config.admit_compute {
+            return Err(EINVAL);
+        }
+        if self.last != 0 {
+            return Err(EBUSY);
+        }
+        let maximum = crate::module_parameters::compute_timeout_max_ms.value();
+        self.compute_timeout_ms = compute_timeout_allowance_ms(requested_ms, maximum);
+        Ok(self.compute_timeout_ms)
+    }
+
     /// Userspace that reads GPU results right after a submit returns (Mesa's
     /// G18G indirect dispatch sizes, before its fix) opts out by not setting
     /// the flag; its submissions keep returning once they have retired.
@@ -811,9 +1032,7 @@ impl queue::Queue for G18Queue {
         // another driver's fence holds no slot meanwhile.
         let room = self.jobs.wait_room()?;
         let synchronous = !self.asynchronous || syncs.len() == in_sync_count;
-        let mut publication = OutputPublication {
-            fence: Some(fence), syncs, input_count: in_sync_count, result: Err(ECANCELED),
-        };
+        let mut publication = OutputPublication::new(fence, syncs, in_sync_count);
         let accepted = (|| {
             let slot = KBox::<G18Job>::new_uninit(GFP_KERNEL)?;
             let result = if synchronous {
@@ -822,22 +1041,26 @@ impl queue::Queue for G18Queue {
                 None
             };
             let inputs = publication.input_fences()?;
-            let (vm_job, commands) = self.prepare(cmdbuf_raw, objects)?;
+            let (vm_job, commands, batch) = self.prepare(cmdbuf_raw, objects)?;
+            let compute_only = !commands.is_empty()
+                && commands.iter().all(|c| matches!(c, Admitted::Compute(..)));
+            publication.prepare_cumulative(compute_only)?;
             let mapping = crate::cleanup::Deferred::new(JobMappingGuard {
                 _vm_job: vm_job,
                 vm: self.vm.clone(),
             })?;
-            Ok((slot, result, inputs, mapping, commands))
+            Ok((slot, result, inputs, mapping, commands, batch))
         })();
-        let (slot, result, inputs, mapping, commands) = match accepted {
+        let (slot, result, inputs, mapping, commands, batch) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 drop(room);
-                // The runtime records and quarantines a failed published VM
-                // before this output fence is installed/signalled by the
-                // publication guard, after the queue's earlier fences.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // Wait for earlier jobs before installing the error fence
+                    // on drop so outputs signal in submission order.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
@@ -847,19 +1070,25 @@ impl queue::Queue for G18Queue {
         let comm = unsafe { (*task.as_ptr()).comm }.map(|c| c as u8);
         let job = |fence| slot.write(G18Job {
             runtime: self.runtime.clone(), submit_lock: self.submit_lock.clone(),
-            mapping: Some(mapping), commands, result: result.clone(), inputs,
+            mapping: Some(mapping), usage: self.usage.clone(), commands,
+            result: result.clone(), inputs,
             fence, queue_failed: self.failed.clone(),
-            submission: submission_id, pid: task.pid(), comm,
+            submission: submission_id, compute_timeout_ms: self.compute_timeout_ms,
+            pid: task.pid(), comm,
         });
         let seq = match self.jobs.push(room, publication, job) {
             Ok(seq) => seq,
             Err((mut publication, error)) => {
-                // As above: the fence signals after the queue's earlier ones.
                 publication.result = Err(error);
-                self.jobs.wait(self.last, false)?;
+                if !untouched_refusal(false, &publication.result) {
+                    // As above: the fence signals after the queue's earlier ones.
+                    self.jobs.wait(self.last, false)?;
+                }
                 return Err(error);
             }
         };
+        self.submitted[0] += batch[0];
+        self.submitted[1] += batch[1];
         self.recent[self.next] = seq;
         self.next = (self.next + 1) % QUEUE_DEPTH;
         self.last = seq;
@@ -867,7 +1096,7 @@ impl queue::Queue for G18Queue {
         self.jobs.wait(seq, false)?;
         match result.load(Ordering::Acquire) {
             0 => Ok(()),
-            errno => Err(Error::from_errno(errno)),
+            errno => submit_result(true, Err(Error::from_errno(errno))),
         }
     }
 
@@ -905,17 +1134,17 @@ impl G18Queue {
     /// Check and admit a submission. An empty command buffer is a
     /// synchronization-only submission and holds no VM job.
     fn prepare(&self, cmdbuf_raw: &[u8], objects: Pin<&xarray::XArray<KBox<file::Object>>>)
-        -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>)> {
+        -> Result<(Option<mmu::VmJobGuard>, KVec<Admitted>, [u64; 2])> {
         match self.failed.swap(0, Ordering::AcqRel) {
             0 => {}
-            errno => return Err(Error::from_errno(errno)),
+            errno => return submit_result(true, Err(Error::from_errno(errno))),
         }
         if self.vm.status().map_or(0, |s| s.get()) != 0 { return Err(EIO); }
         if self.runtime.is_crashed() { return Err(ENODEV); }
-        if cmdbuf_raw.is_empty() { return Ok((None, KVec::new())); }
+        if cmdbuf_raw.is_empty() { return Ok((None, KVec::new(), [0, 0])); }
         let vm_job = self.vm.retain_t8140_job()?;
-        let admitted = self.admit(cmdbuf_raw, objects)?;
-        Ok((Some(vm_job), admitted))
+        let (admitted, batch) = self.admit(cmdbuf_raw, objects)?;
+        Ok((Some(vm_job), admitted, batch))
     }
 
     /// Parse every hardware command of a submission, apply the G18 admission
@@ -925,25 +1154,41 @@ impl G18Queue {
     /// feedback, geometry and tessellation draws) arrive as one submission.
     #[inline(never)]
     fn admit(&self, cmdbuf_raw: &[u8], objects: Pin<&xarray::XArray<KBox<file::Object>>>)
-        -> Result<KVec<Admitted>> {
+        -> Result<(KVec<Admitted>, [u64; 2])> {
         let malformed = |error: g17_uapi::UapiTranslateError| {
             pr_err!("G18 submit admission rejected: {:?}\n", error);
             EINVAL
         };
         let mut parser = g17_uapi::UapiCommandParser::new(cmdbuf_raw);
         let mut admitted = KVec::new();
+        let mut batch = [0u64; 2];
         while let Some(command) = parser.next_hardware().map_err(malformed)? {
             let command = match command {
                 g17_uapi::ParsedHardwareCommand::Render {
                     payload, vertex_attachments, fragment_attachments, ..
-                } => self.admit_render(&payload, vertex_attachments, fragment_attachments, objects)?,
-                g17_uapi::ParsedHardwareCommand::Compute { payload, attachments, .. } =>
-                    self.admit_compute(&payload, attachments, objects)?,
+                } => {
+                    batch = check_exact_prior(
+                        self.submitted,
+                        batch,
+                        [payload.prior_vdm, payload.prior_cdm],
+                        true,
+                    )?;
+                    self.admit_render(&payload, vertex_attachments, fragment_attachments, objects)?
+                }
+                g17_uapi::ParsedHardwareCommand::Compute { payload, attachments, .. } => {
+                    batch = check_exact_prior(
+                        self.submitted,
+                        batch,
+                        [payload.prior_vdm, payload.prior_cdm],
+                        false,
+                    )?;
+                    self.admit_compute(&payload, attachments, objects)?
+                }
             };
             admitted.push(command, GFP_KERNEL)?;
         }
         parser.finish().map_err(malformed)?;
-        Ok(admitted)
+        Ok((admitted, batch))
     }
 
     #[inline(never)]
@@ -1030,7 +1275,7 @@ impl G18Queue {
             return Err(ENOTSUPP);
         }
         let stream_bytes = payload.control_stream_end.saturating_sub(payload.control_stream_base);
-        let g18_flags = G18_COMPUTE_TEXTURE_STATE | g17_uapi::COMPUTE_G18_RESOURCES;
+        let g18_flags = g18_compute_admitted_flags();
         // ADD3 and every flag outside the G18 contract remain refused.
         if payload.flags & !g18_flags != 0 || payload.sampler_heap != 0
             || payload.sampler_count != 0 || stream_bytes > G18_COMPUTE_STREAM_BYTES {
@@ -1155,5 +1400,47 @@ mod tests {
         let top = J873_GPU_PERF_STATES[J873_GPU_NUM_PERF_STATES as usize].0 * 1000;
         assert_eq!(j873_max_frequency_khz(), 1_735_000);
         assert_eq!(j873_max_frequency_khz(), top);
+    }
+
+    #[test]
+    fn compute_timeout_feature_and_clamping() {
+        use super::{compute_timeout_allowance_ms, compute_timeout_feature};
+        use crate::g18::boot::JOB_WATCHDOG_MS;
+        assert_eq!(compute_timeout_feature(true), crate::file::DRM_ASAHI_FEATURE_COMPUTE_TIMEOUT);
+        assert_eq!(compute_timeout_feature(false), 0);
+        assert_eq!(compute_timeout_allowance_ms(1_000, 30_000), JOB_WATCHDOG_MS);
+        assert_eq!(compute_timeout_allowance_ms(JOB_WATCHDOG_MS, 30_000), JOB_WATCHDOG_MS);
+        assert_eq!(compute_timeout_allowance_ms(20_000, 30_000), 20_000);
+        assert_eq!(compute_timeout_allowance_ms(60_000, 30_000), 30_000);
+        assert_eq!(compute_timeout_allowance_ms(20_000, 5_000), JOB_WATCHDOG_MS);
+    }
+
+    #[test]
+    fn exact_prior_checks_historical_ordinals_and_overflow() {
+        use super::check_exact_prior;
+        use kernel::error::code::{EINVAL, EOVERFLOW};
+
+        // At queue creation, only zero priors are valid.
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 0], true), Ok([1, 0]));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 0], false), Ok([0, 1]));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [1, 0], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([0, 0], [0, 0], [0, 1], false), Err(EINVAL));
+
+        // Earlier commands in the same ioctl are not historical.
+        let batch = check_exact_prior([3, 5], [0, 0], [3, 5], false).unwrap();
+        assert_eq!(batch, [0, 1]);
+        assert_eq!(check_exact_prior([3, 5], batch, [3, 6], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([3, 5], batch, [4, 5], true), Err(EINVAL));
+        assert_eq!(check_exact_prior([3, 5], batch, [2, 5], true), Ok([1, 1]));
+
+        // Counter saturation is rejected with EOVERFLOW.
+        assert_eq!(
+            check_exact_prior([u64::MAX, 0], [0, 0], [0, 0], true),
+            Err(EOVERFLOW)
+        );
+        assert_eq!(
+            check_exact_prior([0, u64::MAX - 1], [0, 1], [0, 0], false),
+            Err(EOVERFLOW)
+        );
     }
 }

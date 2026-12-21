@@ -80,6 +80,34 @@ properties:
       apple,fast-die-effort lets the OS enforce it. The T6050 driver
       registers DVFS only when this is present.
 
+  apple,all-core-frequency-max-mhz:
+    maxItems: 1
+    description:
+      CPU frequency ceiling in MHz applied to this cluster by apple-clpc
+      outside the low-power platform profile (both balanced and performance
+      profiles, on AC and battery) when all online CPUs of this cluster are
+      busy across the 100 ms CLPC power window. Must match an OPP in this
+      cluster's operating-points-v2 table.
+
+  apple,slow-cluster-busy-max-mhz:
+    maxItems: 1
+    description:
+      CPU frequency ceiling in MHz applied to this cluster by apple-clpc
+      outside the low-power platform profile (both balanced and performance
+      profiles, on AC and battery) only while this cluster is near saturation
+      (at least 80% of its online CPUs busy) and a faster cluster is busy
+      across the 100 ms CLPC power window. A cluster with only this ceiling
+      remains uncapped under slow-cluster-only or partial slow-cluster
+      workloads. Must match an OPP in this cluster's operating-points-v2
+      table.
+
+  apple,sustained-frequency-min-mhz:
+    maxItems: 1
+    description:
+      Minimum CPU frequency floor in MHz for this cluster under apple-clpc
+      sustained all-core CPU power regulation (apple,sustained-power-mw).
+      Must match an OPP in this cluster's operating-points-v2 table.
+
   '#performance-domain-cells':
     const: 0
 

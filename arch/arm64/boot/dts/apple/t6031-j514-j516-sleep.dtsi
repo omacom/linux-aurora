@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Sleep behaviour of the M3 Max MacBook Pros, as on the J516c: SMC wake
+ * reasons, the codec, the amplifiers, the port controllers and the trackpad
+ * actuator. Their ADTs have the same nodes for all of it.
+ *
+ * target-type: J514c, J514m, J516m
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+&wifi0 {
+	wakeup-source;
+};
+
+&smc {
+	apple,sleep-wake-type;
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "trackpadkeyboard", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo", "rtc";
+	apple,dark-wake-reasons = "USB-C_plug", "wifibt";
+};
+
+&jack_codec {
+	cirrus,sleep-quiesce;
+};
+
+&speaker_left_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_left_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_tweet {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof1 {
+	ti,sleep-keep-sdz;
+};
+
+&speaker_right_woof2 {
+	ti,sleep-keep-sdz;
+};
+
+&hpm0 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm1 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm2 {
+	apple,cable-change-ssps;
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&hpm5 {
+	apple,irq-status-update;
+	apple,sleep-ssps;
+	apple,sleep-ssps-rules;
+};
+
+&mtp_hid {
+	actuator {
+		apple,sleep-report = /bits/ 8 <0x21 0x00>;
+	};
+};

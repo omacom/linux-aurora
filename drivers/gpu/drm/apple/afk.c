@@ -279,11 +279,18 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 {
 	unsigned long flags;
 
-	afk_send(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN));
 	int ret;
 
-	ret = wait_for_completion_timeout(&afkep->stopped,
-					  msecs_to_jiffies(afk_timeout_ms(afkep)));
+	/*
+	 * A request that never reached the firmware (it is down: crashed, or
+	 * lost in a deep sleep) is never acknowledged; don't wait it out.
+	 */
+	if (READ_ONCE(afkep->dcp->crashed) ||
+	    afk_send_ret(afkep, FIELD_PREP(RBEP_TYPE, RBEP_SHUTDOWN)))
+		ret = 1;
+	else
+		ret = wait_for_completion_timeout(&afkep->stopped,
+						  msecs_to_jiffies(afk_timeout_ms(afkep)));
 	if (ret <= 0) {
 		dev_err(afkep->dcp->dev, "Timed out shutting down AFK endpoint %02x\n",
 			afkep->endpoint);
@@ -2208,9 +2215,18 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (!ops)
 		ops = ep->unmatched_ops;
 	if (!ops) {
-		dev_err(ep->dcp->dev,
-			"AFK[ep:%02x]: unable to match service %s on channel %d\n",
-			ep->endpoint, service_name, channel);
+		if (!strcmp(service_name, "test-service") ||
+		    !strcmp(service_name, "aop-test") ||
+		    !strcmp(service_name, "dcpexpert-service") ||
+		    !strcmp(service_name, "md-manager") ||
+		    !strcmp(service_name, "AppleDCPDPTXController"))
+			dev_dbg(ep->dcp->dev,
+				"AFK[ep:%02x]: ignoring unmatched service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
+		else
+			dev_err(ep->dcp->dev,
+				"AFK[ep:%02x]: unable to match service %s on channel %d\n",
+				ep->endpoint, service_name, channel);
 		goto free;
 	}
 
@@ -2320,7 +2336,7 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 	if (ops->init)
 		ops->init(service, epic_name, epic_class, epic_unit);
 	wake_up_all(&ep->service_wq);
-	dev_info(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
+	dev_dbg(ep->dcp->dev, "AFK[ep:%02x]: new service %s on channel %d\n",
 		 ep->endpoint, service_name, channel);
 
 	afk_populate_service_debugfs(service);

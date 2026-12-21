@@ -207,7 +207,7 @@ static int sep_acquire_smc_power(struct spi_device *spi)
 	}
 	sep_smc_nrails = n;
 	sep_power_source = SEP_POWER_SMC_RAILS;
-	dev_info(&spi->dev, "sep sensor: power from SMC key %s (%d rails)\n", key, n);
+	dev_dbg(&spi->dev, "sep sensor: power from SMC key %s (%d rails)\n", key, n);
 	rc = sep_smc_set_power(0);
 	if (rc) {
 		sep_power_source = SEP_POWER_NONE;
@@ -255,7 +255,7 @@ static int sep_acquire_power(struct spi_device *spi)
 	}
 	if (!IS_ERR(sep_power)) {
 		sep_power_source = SEP_POWER_NODE_PROPERTY;
-		dev_info(&spi->dev,
+		dev_dbg(&spi->dev,
 			 "sep sensor: power line from the device node, driven low\n");
 		return 0;
 	}
@@ -385,7 +385,7 @@ static int sep_apply_cs_timing(struct spi_device *spi)
 
 	switch (sep_cs_timing_mode) {
 	case SEP_CS_TIMING_HARDWARE:
-		dev_info(&spi->dev,
+		dev_dbg(&spi->dev,
 			 "sep sensor: CS timing %u ns programmed in hardware\n",
 			 SEP_SENSOR_CS_NS);
 		break;
@@ -416,7 +416,7 @@ static int sep_sensor_probe_locked(struct spi_device *spi)
 	sep_spi = spi;
 	/* Read the mode back: a mode that did not take must not be logged as
 	 * the one requested. */
-	dev_info(&spi->dev,
+	dev_dbg(&spi->dev,
 		 "sep sensor: bound, %u Hz, mode %u (CPOL=%d CPHA=%d)\n",
 		 spi->max_speed_hz,
 		 (unsigned int)(spi->mode & (SPI_CPOL | SPI_CPHA)),
@@ -442,6 +442,7 @@ static int sep_sensor_probe(struct spi_device *spi)
 			spi_set_drvdata(spi, sensor);
 			sep_active_sensor = sensor;
 			sep_diag_set_sensor_bound(true);
+			device_enable_async_suspend(&spi->dev);
 		}
 	}
 	mutex_unlock(&sep_sensor_registry_lock);
@@ -665,7 +666,7 @@ static int sep_sensor_irq_setup_locked(void)
 	if (rc)
 		return rc;
 	sep_drdy_irq = irq;
-	dev_info(&sep_spi->dev,
+	dev_dbg(&sep_spi->dev,
 		 "sep sensor: data-ready IRQ %d configured for interrupt capture\n",
 		 irq);
 	return 0;

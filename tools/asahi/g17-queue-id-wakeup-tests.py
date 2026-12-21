@@ -163,8 +163,8 @@ def apply_mutation(sources, mutation):
         )
     elif mutation == "no-render-id-wire":
         out["mod.rs"] = out["mod.rs"].replace(
-            "render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?,",
-            "render_ids: freelist::RenderIds::new()?,",
+            "render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))",
+            "render_ids: freelist::RenderIds::new()",
             1,
         )
     else:
@@ -183,7 +183,7 @@ def check_wiring_and_order(sources):
         raise AssertionError("Registry::with_waiters must pass queues into QosIds::with_waiters")
 
     # 2. Both Firmware initializers in mod.rs wire shared.queues into RenderIds.
-    expected_wire = "render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))?"
+    expected_wire = "render_ids: freelist::RenderIds::with_waiters(Some(shared.queues.clone()))"
     if mod_src.count(expected_wire) != 2:
         raise AssertionError(
             f"mod.rs must wire shared.queues into both RenderIds initializers (found {mod_src.count(expected_wire)})"

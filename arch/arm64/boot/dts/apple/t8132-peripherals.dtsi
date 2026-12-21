@@ -187,11 +187,7 @@
 		reg = <0x5 0x01810000 0x0 0x4000>;
 	};
 
-	/*
-	 * Keep disabled while dart_apcie0 places its DMA window above 1 TiB:
-	 * the four-word request packet carries 36-bit addresses even though
-	 * ADT piodma-num-address-bits is 42 (#3345).
-	 */
+	/* DART stream 17 is separate from the radio's two managed streams. */
 	apcie0_piodma: dma@490030000 {
 		compatible = "apple,t8132-pcie-piodma", "apple,pcie-piodma";
 		reg = <0x4 0x90030000 0x0 0x4000>,
@@ -202,7 +198,7 @@
 		iommus = <&dart_apcie0 17>;
 		apple,pcie-host = <&pcie0>;
 		apple,address-bits = <42>;
-		status = "disabled";
+		status = "okay";
 	};
 
 	atc0_dpin0: displayport@401e50000 {

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple T8152 "M6" SoC
+ *
+ * The loader fills the memory range and CPU release addresses and
+ * removes any cores it did not start. Boards supply the OPP tables
+ * and the CPU frequency controllers.
+ */
+
+#include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	#address-cells = <2>;
+	interrupt-parent = <&aic>;
+	#size-cells = <2>;
+
+	/* The 24 MHz timebase (ADT timebase-frequency), as on T8103. */
+	clkref: clock-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "clkref";
+	};
+
+	cpus {
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		/*
+		 * The P and M clusters share a frequency domain. The
+		 * capacity-dmips-mhz values describe single-thread work
+		 * per MHz relative to a P core, from integer, compression and
+		 * sort loops at each cluster's top P-state.
+		 */
+		cpu-map {
+			cluster0 {
+				core0 {
+					cpu = <&cpu0>;
+				};
+
+				core1 {
+					cpu = <&cpu1>;
+				};
+
+				core2 {
+					cpu = <&cpu2>;
+				};
+
+				core3 {
+					cpu = <&cpu3>;
+				};
+
+				core4 {
+					cpu = <&cpu4>;
+				};
+
+				core5 {
+					cpu = <&cpu5>;
+				};
+			};
+
+			cluster1 {
+				core0 {
+					cpu = <&cpu6>;
+				};
+
+				core1 {
+					cpu = <&cpu7>;
+				};
+			};
+
+			cluster2 {
+				core0 {
+					cpu = <&cpu8>;
+				};
+
+				core1 {
+					cpu = <&cpu9>;
+				};
+
+				core2 {
+					cpu = <&cpu10>;
+				};
+
+				core3 {
+					cpu = <&cpu11>;
+				};
+			};
+		};
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x0>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x1>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu2: cpu@2 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x2>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu3: cpu@3 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x3>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu4: cpu@4 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x4>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu5: cpu@5 {
+			device_type = "cpu";
+			compatible = "apple,t8152-e";
+			reg = <0 0x5>;
+			capacity-dmips-mhz = <800>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_e_opp>;
+			performance-domains = <&m6_e_cpufreq>;
+		};
+
+		cpu6: cpu@10100 {
+			device_type = "cpu";
+			compatible = "apple,t8152-p";
+			reg = <0 0x10100>;
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		cpu7: cpu@10101 {
+			device_type = "cpu";
+			compatible = "apple,t8152-p";
+			reg = <0 0x10101>;
+			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		cpu8: cpu@40102 {
+			device_type = "cpu";
+			compatible = "apple,t8152-m";
+			reg = <0 0x40102>;
+			capacity-dmips-mhz = <819>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		cpu9: cpu@40103 {
+			device_type = "cpu";
+			compatible = "apple,t8152-m";
+			reg = <0 0x40103>;
+			capacity-dmips-mhz = <819>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		cpu10: cpu@40104 {
+			device_type = "cpu";
+			compatible = "apple,t8152-m";
+			reg = <0 0x40104>;
+			capacity-dmips-mhz = <819>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+
+		cpu11: cpu@40105 {
+			device_type = "cpu";
+			compatible = "apple,t8152-m";
+			reg = <0 0x40105>;
+			capacity-dmips-mhz = <819>;
+			#cooling-cells = <2>;
+			cpu-release-addr = <0 0>; /* Filled by the loader. */
+			enable-method = "spin-table";
+			operating-points-v2 = <&m6_pm_opp>;
+			performance-domains = <&m6_pm_cpufreq>;
+		};
+	};
+
+	memory@10000000000 {
+		device_type = "memory";
+		reg = <0x100 0 0 0>; /* Filled by the loader. */
+	};
+
+	soc {
+		compatible = "simple-bus";
+		ranges;
+		#address-cells = <2>;
+		nonposted-mmio;
+		#size-cells = <2>;
+
+		aic: interrupt-controller@301000000 {
+			compatible = "apple,t8152-aic3", "apple,t8122-aic3";
+			reg = <3 0x01000000 0 0x1cc000>,
+			      <3 0x01040000 0 0x4000>;
+			reg-names = "core", "event";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+	};
+};

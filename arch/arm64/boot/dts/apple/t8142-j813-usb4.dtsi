@@ -4,8 +4,6 @@
  * PCIe-C tunnels.
  */
 
-#include "t8142-usb4.dtsi"
-
 &{/soc} {
 	pinctrl_aop: pinctrl@390824000 {
 		compatible = "apple,t8142-pinctrl", "apple,t8140-pinctrl", "apple,t8103-pinctrl";
@@ -25,75 +23,10 @@
 			     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>;
 		apple,irq-group-base = <3>;
-
-		acio0_lstx_pins: acio0-lstx-pins {
-			pinmux = <0x10013>;
-		};
-
-		acio1_lstx_pins: acio1-lstx-pins {
-			pinmux = <0x10015>;
-		};
 	};
 };
 
-&acio0 {
-	pinctrl-0 = <&acio0_lstx_pins>;
-	pinctrl-names = "lstx";
-	lstx-gpios = <&pinctrl_aop 19 GPIO_ACTIVE_HIGH>;
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@1 {
-			reg = <1>;
-			acio0_tbt: endpoint {
-				remote-endpoint = <&typec0_usb4>;
-			};
-		};
-	};
-};
-
-&acio1 {
-	pinctrl-0 = <&acio1_lstx_pins>;
-	pinctrl-names = "lstx";
-	lstx-gpios = <&pinctrl_aop 21 GPIO_ACTIVE_HIGH>;
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@1 {
-			reg = <1>;
-			acio1_tbt: endpoint {
-				remote-endpoint = <&typec1_usb4>;
-			};
-		};
-	};
-};
-
-/* Port 3 of each connector is the board's DisplayPort alternate-mode route. */
-&typec0 {
-	ports {
-		port@4 {
-			reg = <4>;
-			typec0_usb4: endpoint {
-				remote-endpoint = <&acio0_tbt>;
-			};
-		};
-	};
-};
-
-&typec1 {
-	ports {
-		port@4 {
-			reg = <4>;
-			typec1_usb4: endpoint {
-				remote-endpoint = <&acio1_tbt>;
-			};
-		};
-	};
-};
+#include "t8142-usb4.dtsi"
 
 /*
  * SoC-invariant ATC3 USB PMGR chain and DART wiring for dwc3_3_dart,

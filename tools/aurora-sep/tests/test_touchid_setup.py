@@ -567,6 +567,7 @@ class SetupTests(unittest.TestCase):
         self.firmware = self.root / 'firmware'
         self.target = self.firmware / 'apple' / 'mesacal-j713.bin'
         self.root_key = self.firmware / 'apple' / 'msrk-j700.bin'
+        self.device = self.root / 'device'
         self.carved = self.root / 'carved.bin'
         self.extractor = self.root / 'extract'
         self.extractor.write_text('#!/bin/sh\n[ -f "$CARVED" ] || { echo "error: nothing" >&2; exit 1; }\n'
@@ -580,9 +581,10 @@ class SetupTests(unittest.TestCase):
     def setup(self, **options):
         options.setdefault('sep_bio', self.root / 'no-sep-bio')
         options.setdefault('devices', self.root / 'no-devices')
-        with contextlib.redirect_stderr(io.StringIO()) as out:
-            result = helper.setup(reader(self.image), self.root / 'device', self.extractor,
-                                  self.tree, self.firmware, self.state, self.run, **options)
+        self.device.write_bytes(self.image)
+        with self.device.open('rb') as source, contextlib.redirect_stderr(io.StringIO()) as out:
+            result = helper.setup(source.fileno(), self.extractor, self.tree,
+                                  self.firmware, self.state, self.run, **options)
         self.output = out.getvalue()
         return result
 
@@ -699,6 +701,16 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual(self.actions(result), {'calibration': 'install'})
                 self.assertEqual(self.target.read_bytes(), fscl)
                 self.assertEqual(result['files'][0]['source'], 'carved from the iBoot System Container')
+
+    def test_fscl_extractor_reads_the_verified_container_after_path_replacement(self):
+        self.image, decoy = FSCL_RECORDS
+        self.carved.write_bytes(decoy)
+        self.extractor.write_text('#!/bin/sh\n'
+                                  'mv "$CARVED" "$DEVICE" && cp "$1" "$3" && chmod 600 "$3"\n')
+        with patch.dict(os.environ, DEVICE=str(self.device)):
+            self.assertEqual(self.setup()['status'], 'changed')
+        self.assertEqual(self.device.read_bytes(), decoy)
+        self.assertEqual(self.target.read_bytes(), self.image)
 
     def test_no_carvable_record_fails_without_writing(self):
         self.image = apfs({'HmCA-0': b'unrelated'})
@@ -1013,6 +1025,14 @@ class InternalIscDiscoveryTests(unittest.TestCase):
             device, rdev = helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
             self.assertEqual(device, ans)
             self.assertEqual(rdev, (259, 1))
+
+    def test_find_internal_isc_requires_device_number(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self._part(root, 'nvme0n1p1', 'platform/nvme/disk/part', 'platform/nvme',
+                       'nvme-apple', minor='invalid')
+            with self.assertRaisesRegex(ValueError, 'device number'):
+                helper.find_internal_isc(root / 'sys/class/block', root / 'dev')
 
     def test_find_internal_isc_refuses_decoy_only_and_rdev_swap(self):
         with tempfile.TemporaryDirectory() as d:

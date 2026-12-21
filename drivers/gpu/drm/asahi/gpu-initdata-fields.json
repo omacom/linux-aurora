@@ -1,7 +1,23 @@
 {
  "kind": "gpu-initdata-fields",
- "comment": "Init-data fields the macOS GPU driver writes when it builds the firmware init data, per build, GPU and object: [offset, size] in bytes, offsets and sizes only (no values). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest); a field is listed when the builder stores to it directly. Fields written through computed addresses (per-channel table entries, rings filled at run time) are not listed. Checked by tools/aurora-fwabi/gpu-struct-check.py.",
+ "comment": "The builds list records init-data fields the macOS GPU driver writes when it builds the firmware init data, per build, GPU and object: [offset, size] in bytes, offsets and sizes only (no values). Computed from the GPU kernel extension in the restore image's kernelcache by tools/aurora-fwabi (private ingest); a field is listed when the builder stores to it directly. Fields written through computed addresses (per-channel table entries, rings filled at run time) are not listed. Checked by tools/aurora-fwabi/gpu-struct-check.py.",
  "comment_hw_objects": "hw_objects: objects outside the roots and main configuration (hardware data, region C, primary status B, G18G policy and status config). 'fields' are direct stores; 'arrays' are register-indexed stores (array start, element size; the count is not recorded); 'refs' are object offsets the builder passes as an argument to a callee that fills them (bzero, copy or fill helpers); 'access' (status B and status config, which the firmware and the macOS driver share at run time) lists every direct load and store the driver's firmware classes make: [offset, size, 'l' load / 's' store]. Offsets and sizes only.",
+ "g16x_startup": {
+  "comment": "26B123 G16X hardware configuration IDs and offsets of the 32-bit power-state words initialized by the driver. The variant fields differ between G16S and G16C. The target group starts with enable and the power limit in mW. Checked by tools/aurora-fwabi/gpu-struct-layout-check.py.",
+  "build": "26B123",
+  "gpu": "G16X",
+  "config_offset": "0x10d4",
+  "config_ids": {"g16c": 20, "g16s": 19},
+  "power_fields": {
+   "zone": ["0x10", "0x14", "0x18", "0x1c", "0x20"],
+   "fast_die": ["0xc8", "0xcc", "0xd8", "0xdc"],
+   "limits": ["0xf0", "0xf4"],
+   "turbo": ["0x108", "0x10c", "0x110"],
+   "target": ["0x128", "0x12c", "0x130", "0x134"],
+   "limiter": ["0x624", "0x628", "0x62c", "0x630", "0x640"]
+  },
+  "variant_fields": ["0x14", "0x18", "0xd8", "0xdc", "0x130", "0x134"]
+ },
  "builds": [
   {
    "build": "25G83",

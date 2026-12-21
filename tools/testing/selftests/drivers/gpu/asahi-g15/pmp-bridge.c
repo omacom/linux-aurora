@@ -4,8 +4,11 @@
 #include <stdbool.h>
 #include <errno.h>
 #include <stdio.h>
+#define EPROBE_DEFER 517
 
+struct device_node { int dummy; };
 struct device { void *of_node; };
+static struct device_node display_node;
 static bool compatible = true;
 static int links, votes, link_result, vote_result;
 static int display_calls, display_result;
@@ -16,9 +19,24 @@ static bool of_device_is_compatible(void *node, const char *name)
 	(void)name;
 	return compatible;
 }
-static int apple_drm_t6030_link_device(struct device *dev)
+static struct device_node *of_find_compatible_node(struct device_node *from,
+						   const char *type,
+						   const char *compat)
+{
+	(void)from;
+	(void)type;
+	(void)compat;
+	return &display_node;
+}
+static void of_node_put(struct device_node *np)
+{
+	assert(np == &display_node);
+}
+static int apple_drm_link_device(struct device *dev,
+				 const struct device_node *np)
 {
 	assert(dev->of_node);
+	assert(np == &display_node);
 	display_calls++;
 	display_admitted = display_result == 0;
 	return display_result;

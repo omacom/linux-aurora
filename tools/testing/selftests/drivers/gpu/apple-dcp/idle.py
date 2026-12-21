@@ -86,6 +86,20 @@ static u64 div_u64(u64 a,u64 b){return a/b;}
 static u64 mul_u32_u32(unsigned a,unsigned b){return (u64)a*b;}
 static const char *machine;
 static bool of_machine_compatible_match(const char *const *c){for(;machine&&*c;c++)if(!strcmp(*c,machine))return true;return false;}
+static bool of_machine_is_compatible(const char *c){return machine&&(!strcmp(c,"apple,arm-platform")||!strcmp(c,machine));}
+static int has_psci, has_of_match, pdev_registered, pdrv_registered;
+static int dummy_node;
+static struct device_node *of_find_matching_node(struct device_node *f,const void *m){(void)f;(void)m;return has_of_match?(struct device_node *)&dummy_node:NULL;}
+static struct device_node *of_find_node_by_path(const char *p){return (has_psci&&!strcmp(p,"/psci"))?(struct device_node *)&dummy_node:NULL;}
+static void of_node_put(struct device_node *np){(void)np;}
+static int platform_driver_register(void *d){(void)d;pdrv_registered++;return 0;}
+static void platform_driver_unregister(void *d){(void)d;pdrv_registered--;}
+static struct platform_device *platform_device_register_simple(const char *n,int id,const void *r,unsigned int nr){(void)n;(void)id;(void)r;(void)nr;pdev_registered++;return &pdev;}
+#define IS_ERR(p) ((void)(p), false)
+#define PTR_ERR(p) ((void)(p), 0)
+#define __init
+struct of_device_id {const char *compatible;};
+struct platform_driver {struct {const char *name; const struct of_device_id *of_match_table;} driver; int (*probe)(struct platform_device *);};
 static int cpu_pm_enter(void){pm++;return pm_fail;}
 static void cpu_pm_exit(void){pm--;}
 static void apple_cpu_deep_wfi(void){deep++;}
@@ -220,6 +234,24 @@ int main(void){
         check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
         check(local_suspend==1&&local_resume==1&&deep==0&&pm==0&&tick_freeze_depth==0&&!frozen);
     }
+    /* T8152 (M6): registers WFI+parking without /psci, yields to cpuidle-psci with /psci. */
+    {
+        reset("apple,t8152");has_psci=0;has_of_match=0;pdev_registered=0;pdrv_registered=0;
+        check(!apple_cpuidle_init());
+        check(pdrv_registered==1&&pdev_registered==1);
+        check(!apple_cpuidle_probe(&pdev));
+        check(apple_idle_driver.state_count==2&&apple_idle_driver.states[1].enter==apple_enter_wfi_park);
+        check(apple_idle_driver.states[1].enter_s2idle==apple_enter_wfi_rcu&&apple_idle_driver.states[1].flags==CPUIDLE_FLAG_RCU_IDLE);
+        apple_park_ops=&mock_park_ops;cpuidle_dev[0].next_hrtimer=777;
+        check(apple_idle_driver.states[1].enter(&cpuidle_dev[0],&apple_idle_driver,1)==1);
+        check(park_enter==1&&park_exit==1&&wfi==1);
+        check(cpuidle_enter_s2idle(&apple_idle_driver,&cpuidle_dev[0],100000)==1);
+        check(local_suspend==1&&local_resume==1&&deep==0&&pm==0&&tick_freeze_depth==0&&!frozen);
+        reset("apple,t8152");has_psci=1;has_of_match=0;pdev_registered=0;pdrv_registered=0;
+        check(!apple_cpuidle_init());
+        check(pdrv_registered==1&&pdev_registered==0);
+        has_psci=0;
+    }
     reset("apple,t8140");reg_fail=3;check(apple_cpuidle_probe(&pdev)==-5&&unregistered==1);
     for(int i=0;i<6;i++)check(!registered[i]);
     reset("apple,t8140");drv_fail=1;check(apple_cpuidle_probe(&pdev)==-5&&unregistered==0);
@@ -245,6 +277,7 @@ def s2idle(root):
     text += function(apple, 'apple_cpuidle_park_nop') + function(apple, 'apple_cpuidle_park_sync')
     text += apple[apple.index('static struct cpuidle_driver apple_idle_driver ='):apple.index('static int apple_cpuidle_probe')]
     text += function(apple, 'apple_cpuidle_probe')
+    text += apple[apple.index('static const struct of_device_id apple_cpuidle_of_match'):apple.index('device_initcall')]
     text += function(tick, 'tick_freeze') + function(tick, 'tick_unfreeze')
     text += function(core, 'find_deepest_state') + function(core, 'enter_s2idle_proper') + function(core, 'cpuidle_enter_s2idle')
     return text + '#define EXPECT_FIXED 1\n' + MAIN

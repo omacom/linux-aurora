@@ -2348,6 +2348,7 @@ int netdev_register_kobject(struct net_device *ndev)
 	}
 
 	pm_runtime_set_memalloc_noio(dev, true);
+	device_enable_async_suspend(dev);
 
 	return error;
 }

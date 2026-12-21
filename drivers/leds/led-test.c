@@ -15,6 +15,8 @@
 struct led_test_ddata {
 	struct led_classdev cdev;
 	struct device *dev;
+	enum led_brightness brightness;
+	bool suspended;
 };
 
 static enum led_brightness led_test_brightness_get(struct led_classdev *cdev)
@@ -85,9 +87,46 @@ static void led_test_class_add_lookup_and_get(struct kunit *test)
 	led_remove_lookup(&lookup);
 }
 
+static int led_test_set_blocking(struct led_classdev *cdev, enum led_brightness value)
+{
+	struct led_test_ddata *ddata = container_of(cdev, struct led_test_ddata, cdev);
+
+	ddata->brightness = value;
+	ddata->suspended = cdev->flags & LED_SUSPENDED;
+	return 0;
+}
+
+static void led_test_flash_resume(struct led_classdev *cdev)
+{
+	/* Force the brightness worker to finish before led_classdev_resume() returns. */
+	flush_work(&cdev->set_brightness_work);
+}
+
+static void led_test_class_suspend_resume(struct kunit *test)
+{
+	struct led_test_ddata *ddata = test->priv;
+	struct led_classdev *cdev = &ddata->cdev;
+
+	cdev->name = "led-test";
+	cdev->brightness_set_blocking = led_test_set_blocking;
+	cdev->flash_resume = led_test_flash_resume;
+	cdev->brightness = LED_HALF;
+	KUNIT_ASSERT_EQ(test, devm_led_classdev_register(ddata->dev, cdev), 0);
+
+	led_classdev_suspend(cdev);
+	KUNIT_EXPECT_TRUE(test, ddata->suspended);
+	KUNIT_EXPECT_EQ(test, ddata->brightness, LED_OFF);
+	KUNIT_EXPECT_EQ(test, cdev->brightness, LED_HALF);
+
+	led_classdev_resume(cdev);
+	KUNIT_EXPECT_FALSE(test, ddata->suspended);
+	KUNIT_EXPECT_EQ(test, ddata->brightness, LED_HALF);
+}
+
 static struct kunit_case led_test_cases[] = {
 	KUNIT_CASE(led_test_class_register),
 	KUNIT_CASE(led_test_class_add_lookup_and_get),
+	KUNIT_CASE(led_test_class_suspend_resume),
 	{ }
 };
 

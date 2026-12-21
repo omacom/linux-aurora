@@ -576,6 +576,7 @@
 
 		sep: sep@29e400000 {
 			compatible = "apple,sep";
+			aurora,sep-handoff-version = <1>;
 			reg = <0x2 0x9e400000 0x0 0x6c000>;
 			mboxes = <&sep_mbox>;
 			mbox-names = "mbox";
@@ -977,7 +978,8 @@
 				    "apcie-axi", "apcie-rc", "apcie-clkgen",
 				    "apcie-phy", "apcie-phy-ip", "apcie-port0",
 				    "clk-mux";
-			apple,wake-enable = <155>;
+			/* NUB.SPMI0Sw3IRQ (PMU RTC), ATC0/1.USBWakeup, SMC.OutboxNotEmpty */
+			apple,wake-enable = <155 88 90 208>;
 			apple,display-coprocessors = <&dcp>;
 			apple,nco = <&nco>;
 			apple,pinctrl = <&pinctrl_ap>;
@@ -1125,6 +1127,13 @@
 			pmic1: pmic@e {
 				compatible = "apple,stowe-pmic", "apple,spmi-nvmem";
 				reg = <0xe SPMI_USID>;
+
+				battery-monitor {
+					compatible = "apple,t8122-battery-monitor",
+						     "apple,battery-monitor";
+					interrupt-parent = <&nub_spmi>;
+					interrupts = <12 IRQ_TYPE_EDGE_RISING>;
+				};
 
 				pmu_rtc: rtc {
 					compatible = "apple,t8122-pmu-rtc", "apple,t8112-pmu-rtc";

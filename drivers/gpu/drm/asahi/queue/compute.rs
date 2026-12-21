@@ -179,6 +179,21 @@ impl PreemptDone {
     }
 }
 
+/// Computes the firmware `sampler_max` field (`sampler_count + 1`) for a legacy compute command,
+/// rejecting `u32::MAX` which would overflow `u32`.
+fn compute_sampler_max(sampler_count: u32) -> Result<u32> {
+    sampler_count.checked_add(1).ok_or(EINVAL)
+}
+
+/// Validates a legacy compute command buffer and returns its firmware `sampler_max`.
+fn validate_compute_cmd(cmdbuf: &uapi::drm_asahi_cmd_compute) -> Result<u32> {
+    if cmdbuf.flags != 0 {
+        return Err(EINVAL);
+    }
+
+    compute_sampler_max(cmdbuf.sampler_count)
+}
+
 #[versions(AGX)]
 impl super::QueueInner::ver {
     /// Submit work to a compute queue.
@@ -196,14 +211,12 @@ impl super::QueueInner::ver {
         id: u64,
         flush_stamps: bool,
     ) -> Result {
-        let mut alloc = gpu.alloc();
-        let kalloc = &mut *alloc;
-
         mod_dev_dbg!(self.dev, "[Submission {}] Compute!\n", id);
 
-        if cmdbuf.flags != 0 {
-            return Err(EINVAL);
-        }
+        let sampler_max = validate_compute_cmd(cmdbuf)?;
+
+        let mut alloc = gpu.alloc();
+        let kalloc = &mut *alloc;
 
         let user_timestamps = common::get_timestamp_pair(objects, cmdbuf.ts.start, cmdbuf.ts.end)?;
 
@@ -465,7 +478,7 @@ impl super::QueueInner::ver {
                         unk_mask: 0xffffffff,
                         sampler_array: U64(cmdbuf.sampler_heap),
                         sampler_count: cmdbuf.sampler_count,
-                        sampler_max: cmdbuf.sampler_count + 1,
+                        sampler_max,
                     }),
                     meta <- try_init!(fw::job::raw::JobMeta {
                         unk_0: 0,
@@ -528,5 +541,53 @@ impl super::QueueInner::ver {
         comp_job.next_seq();
 
         Ok(())
+    }
+}
+
+#[kunit_tests(asahi_compute_params)]
+mod tests {
+    use super::{
+        compute_sampler_max,
+        validate_compute_cmd, //
+    };
+    use kernel::prelude::*;
+    use kernel::uapi;
+
+    fn compute(flags: u32, sampler_count: u32) -> uapi::drm_asahi_cmd_compute {
+        uapi::drm_asahi_cmd_compute {
+            flags,
+            sampler_count,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sampler_count_max_is_einval() {
+        assert_eq!(compute_sampler_max(u32::MAX).err(), Some(EINVAL));
+        assert_eq!(
+            validate_compute_cmd(&compute(0, u32::MAX)).err(),
+            Some(EINVAL)
+        );
+    }
+
+    #[test]
+    fn valid_sampler_counts_increment_by_one() {
+        for count in [0, 1, 16, u32::MAX - 1] {
+            assert_eq!(compute_sampler_max(count).ok(), Some(count + 1));
+            assert_eq!(
+                validate_compute_cmd(&compute(0, count)).ok(),
+                Some(count + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn nonzero_flags_are_einval() {
+        for flags in [1, 1 << 16, u32::MAX] {
+            assert_eq!(
+                validate_compute_cmd(&compute(flags, 0)).err(),
+                Some(EINVAL)
+            );
+        }
     }
 }

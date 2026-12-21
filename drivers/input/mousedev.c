@@ -895,6 +895,7 @@ static struct mousedev *mousedev_create(struct input_dev *dev,
 	mousedev->dev.devt = MKDEV(INPUT_MAJOR, minor);
 	mousedev->dev.release = mousedev_free;
 	device_initialize(&mousedev->dev);
+	device_enable_async_suspend(&mousedev->dev);
 
 	if (!mixdev) {
 		error = input_register_handle(&mousedev->handle);

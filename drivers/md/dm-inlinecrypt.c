@@ -28,6 +28,7 @@ static const struct dm_inlinecrypt_cipher {
  * @start: starting sector of the range of @dev which this target actually maps.
  *	   For this purpose a "sector" is 512 bytes.
  * @cipher_string: the name of the encryption algorithm being used
+ * @key_ref: keyring reference used to construct the target, if any
  * @key_size: size of the encryption key in bytes
  * @iv_offset: starting offset for IVs.  IVs are generated as if the target were
  *	       preceded by @iv_offset 512-byte sectors.
@@ -41,6 +42,7 @@ struct inlinecrypt_ctx {
 	struct dm_dev *dev;
 	sector_t start;
 	const char *cipher_string;
+	char *key_ref;
 	unsigned int key_size;
 	u64 iv_offset;
 	unsigned int sector_size;
@@ -71,6 +73,7 @@ static void inlinecrypt_dtr(struct dm_target *ti)
 			blk_crypto_evict_key(ctx->dev->bdev, &ctx->key);
 		dm_put_device(ti, ctx->dev);
 	}
+	kfree(ctx->key_ref);
 	kfree_sensitive(ctx->cipher_string);
 	kfree_sensitive(ctx);
 }
@@ -314,6 +317,7 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	u8 key_bytes[BLK_CRYPTO_MAX_ANY_KEY_SIZE];
 	unsigned int dun_bytes;
 	unsigned long long tmpll;
+	char *key_arg;
 	char dummy;
 	int err;
 
@@ -344,17 +348,27 @@ static int inlinecrypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	}
 
 	/* <key> */
-	err = get_key_size(&argv[1]);
+	key_arg = argv[1];
+	err = get_key_size(&key_arg);
 	if (err < 0) {
 		ti->error = "Cannot parse key size";
 		goto bad;
 	}
 	ctx->key_size = err;
 
-	err = inlinecrypt_get_key(argv[1], key_bytes, ctx->key_size);
+	err = inlinecrypt_get_key(key_arg, key_bytes, ctx->key_size);
 	if (err) {
 		ti->error = "Malformed key string";
 		goto bad;
+	}
+
+	if (key_arg[0] == ':') {
+		ctx->key_ref = kstrdup(key_arg + 1, GFP_KERNEL);
+		if (!ctx->key_ref) {
+			ti->error = "Out of memory";
+			err = -ENOMEM;
+			goto bad;
+		}
 	}
 
 	/* <iv_offset> */
@@ -507,7 +521,7 @@ static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
 			       unsigned int maxlen)
 {
 	const struct inlinecrypt_ctx *ctx = ti->private;
-	unsigned int sz = 0;
+	unsigned int i, sz = 0;
 	int num_feature_args = 0;
 
 	switch (type) {
@@ -517,20 +531,22 @@ static void inlinecrypt_status(struct dm_target *ti, status_type_t type,
 		break;
 
 	case STATUSTYPE_TABLE:
-		/*
-		 * Warning: like dm-crypt, dm-inlinecrypt includes the key in
-		 * the returned table.  Userspace is responsible for redacting
-		 * the key when needed.
-		 */
-		DMEMIT("%s %*phN %u %llu %s %llu", ctx->cipher_string,
-		       ctx->key.size, ctx->key.bytes,
-		       ctx->key_type, ctx->iv_offset,
-		       ctx->dev->name, ctx->start);
+		DMEMIT("%s ", ctx->cipher_string);
+		if (ctx->key_ref) {
+			DMEMIT(":%u:%s", ctx->key_size, ctx->key_ref);
+		} else {
+			for (i = 0; i < ctx->key.size; i++)
+				DMEMIT("%02x", ctx->key.bytes[i]);
+		}
+		DMEMIT(" %llu %s %llu", ctx->iv_offset, ctx->dev->name, ctx->start);
+		num_feature_args += ctx->key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
 		num_feature_args += !!ti->num_discard_bios;
 		if (ctx->sector_size != SECTOR_SIZE)
 			num_feature_args += 2;
 		if (num_feature_args != 0) {
 			DMEMIT(" %d", num_feature_args);
+			if (ctx->key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED)
+				DMEMIT(" keytype:hw-wrapped");
 			if (ti->num_discard_bios)
 				DMEMIT(" allow_discards");
 			if (ctx->sector_size != SECTOR_SIZE) {
@@ -595,7 +611,7 @@ static void inlinecrypt_io_hints(struct dm_target *ti,
 
 static struct target_type inlinecrypt_target = {
 	.name			= "inlinecrypt",
-	.version		= {1, 0, 0},
+	.version		= {1, 0, 1},
 	/*
 	 * Do not set DM_TARGET_PASSES_CRYPTO, since dm-inlinecrypt consumes the
 	 * crypto capability itself.

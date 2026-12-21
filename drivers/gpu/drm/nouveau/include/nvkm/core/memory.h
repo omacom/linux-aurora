@@ -24,6 +24,7 @@ struct nvkm_memory {
 	const struct nvkm_memory_ptrs *ptrs;
 	struct kref kref;
 	struct nvkm_tags *tags;
+	atomic_t cbc_cleared;
 };
 
 struct nvkm_memory_func {

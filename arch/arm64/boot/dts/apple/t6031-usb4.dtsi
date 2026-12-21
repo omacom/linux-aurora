@@ -30,14 +30,14 @@
 
 &usb4_0_acio {
 	/*
-	 * ADT acioN reg[5] is the PCIe adapter window m1n1 tunes. Unlike
-	 * T6030 there is no "cpu" window: the T6031 ACIO uses the t8103
-	 * start sequence.
+	 * ADT acio0 reg[5] is the PCIe adapter window aura tunes; acio-cpu0
+	 * reg[1] (iop,mxwrap-acio) is the MxWrap CPU window, matching T6030.
 	 */
 	reg = <0x7 0x01ac0000 0x0 0xc000>,
 	      <0x7 0x01080000 0x0 0x20000>,
-	      <0x7 0x01e44000 0x0 0x4000>;
-	reg-names = "rc", "sram", "pcie-adapter";
+	      <0x7 0x01e44000 0x0 0x4000>,
+	      <0x7 0x01100000 0x0 0x4000>;
+	reg-names = "rc", "sram", "pcie-adapter", "cpu";
 	power-domains = <&ps_atc0_cio>, <&ps_atc0_cio_pcie>,
 			<&ps_atc0_cio_usb>, <&ps_atc0_pcie>;
 	post-init-providers = <&ps_atc0_cio>, <&ps_atc0_cio_pcie>,
@@ -47,14 +47,14 @@
 
 &usb4_1_acio {
 	/*
-	 * ADT acioN reg[5] is the PCIe adapter window m1n1 tunes. Unlike
-	 * T6030 there is no "cpu" window: the T6031 ACIO uses the t8103
-	 * start sequence.
+	 * ADT acio1 reg[5] is the PCIe adapter window aura tunes; acio-cpu1
+	 * reg[1] (iop,mxwrap-acio) is the MxWrap CPU window, matching T6030.
 	 */
 	reg = <0xb 0x01ac0000 0x0 0xc000>,
 	      <0xb 0x01080000 0x0 0x20000>,
-	      <0xb 0x01e44000 0x0 0x4000>;
-	reg-names = "rc", "sram", "pcie-adapter";
+	      <0xb 0x01e44000 0x0 0x4000>,
+	      <0xb 0x01100000 0x0 0x4000>;
+	reg-names = "rc", "sram", "pcie-adapter", "cpu";
 	power-domains = <&ps_atc1_cio>, <&ps_atc1_cio_pcie>,
 			<&ps_atc1_cio_usb>, <&ps_atc1_pcie>;
 	post-init-providers = <&ps_atc1_cio>, <&ps_atc1_cio_pcie>,
@@ -64,14 +64,14 @@
 
 &usb4_2_acio {
 	/*
-	 * ADT acioN reg[5] is the PCIe adapter window m1n1 tunes. Unlike
-	 * T6030 there is no "cpu" window: the T6031 ACIO uses the t8103
-	 * start sequence.
+	 * ADT acio2 reg[5] is the PCIe adapter window aura tunes; acio-cpu2
+	 * reg[1] (iop,mxwrap-acio) is the MxWrap CPU window, matching T6030.
 	 */
 	reg = <0xf 0x01ac0000 0x0 0xc000>,
 	      <0xf 0x01080000 0x0 0x20000>,
-	      <0xf 0x01e44000 0x0 0x4000>;
-	reg-names = "rc", "sram", "pcie-adapter";
+	      <0xf 0x01e44000 0x0 0x4000>,
+	      <0xf 0x01100000 0x0 0x4000>;
+	reg-names = "rc", "sram", "pcie-adapter", "cpu";
 	power-domains = <&ps_atc2_cio>, <&ps_atc2_cio_pcie>,
 			<&ps_atc2_cio_usb>, <&ps_atc2_pcie>;
 	post-init-providers = <&ps_atc2_cio>, <&ps_atc2_cio_pcie>,
@@ -167,6 +167,17 @@
 						<0 0 0 4 &usb4_0_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec0_piodma: dma@722000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0x7 0x22000000 0x0 0x4000>,
+			      <0x7 0x22004000 0x0 0x4000>,
+			      <0x7 0x22008000 0x0 0x4000>,
+			      <0x7 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1349 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_0_pcie_dart 15>;
+		};
 	};
 
 	usb4_1_pcie_tunnel: usb4-pcie-tunnel-1 {
@@ -256,6 +267,17 @@
 						<0 0 0 4 &usb4_1_pcie_port 0 0 0 3>;
 			};
 		};
+
+		apciec1_piodma: dma@b22000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xb 0x22000000 0x0 0x4000>,
+			      <0xb 0x22004000 0x0 0x4000>,
+			      <0xb 0x22008000 0x0 0x4000>,
+			      <0xb 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_1_pcie_dart 15>;
+		};
 	};
 
 	usb4_2_pcie_tunnel: usb4-pcie-tunnel-2 {
@@ -344,6 +366,17 @@
 						<0 0 0 3 &usb4_2_pcie_port 0 0 0 2>,
 						<0 0 0 4 &usb4_2_pcie_port 0 0 0 3>;
 			};
+		};
+
+		apciec2_piodma: dma@f22000000 {
+			compatible = "apple,t6031-pciec-piodma", "apple,pciec-piodma";
+			reg = <0xf 0x22000000 0x0 0x4000>,
+			      <0xf 0x22004000 0x0 0x4000>,
+			      <0xf 0x22008000 0x0 0x4000>,
+			      <0xf 0x20008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 0 1405 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb4_2_pcie_dart 15>;
 		};
 	};
 };

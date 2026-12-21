@@ -979,6 +979,7 @@ static int apple_spmi_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "spmi_controller_add failed\n");
 
+	device_enable_async_suspend(&pdev->dev);
 	return 0;
 }
 

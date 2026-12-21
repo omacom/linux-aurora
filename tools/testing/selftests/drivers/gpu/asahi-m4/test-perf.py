@@ -47,10 +47,26 @@ blob_clpc.write_bytes(image_clpc)
 # One voltage table per cluster and the numbered firmware nub, as on T6031.
 sgx_tables = dict(properties)
 sgx_tables['perf-state-table-count'] = struct.pack('<I', 4)
+def raised(table, mv):
+    """The measured table with every voltage `mv` higher."""
+    words = struct.unpack(f'<{len(table) // 4}I', table)
+    return struct.pack(f'<{len(words)}I', *(w + mv * (i & 1) for i, w in enumerate(words)))
+def aux_states(count):
+    """{u64 dies, u64 count}, {u64 uV, u64 Hz}... and the SRAM floor in uV."""
+    words = [1, count]
+    for i in range(count):
+        words += [605000 + 40000 * i, (24 + 200 * i) * 1000000]
+    return struct.pack(f'<{len(words) + 1}Q', *words, 815000)
 for name in ('perf-states', 'perf-states-sram'):
-    sgx_tables[name] = properties[name] * 4
+    sgx_tables[name] = b''.join(raised(properties[name], 5 * k) for k in range(4))
+sgx_tables['cs-perf-states'] = aux_states(7)
+sgx_tables['afr-perf-states'] = aux_states(6)
+# Three other windows, then the eight memory controllers (the T6031 `mcc` node's shape).
+mcc_reg = [(0x903c0000, 0x20000), (0x904d0000, 0x149c), (0x92818000, 0x4000)]
+mcc_reg += [(0x20000000 + 0x2000000 * i, 0x2000000) for i in range(8)]
 image_tables = node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
     node({'name': b'sgx\0', **sgx_tables}),
+    node({'name': b'mcc\0', 'reg': b''.join(struct.pack('<2Q', *w) for w in mcc_reg)}),
     node({'name': b'gfx-asc\0'}, [node({'name': b'iop-gfx-nub0\0',
                                         'coredump-copy-buffer': struct.pack('<I', 0x8000)})]),
 ])])
@@ -88,6 +104,7 @@ fn input(performance: wire::Performance) -> wire::Input {
         scratch: HOST+0xa000000, lower_uma: wire::BOOTSTRAP_START,
         lower_parameter: wire::BOOTSTRAP_START+0x8000, ktrace_mask:0, progress_recovery:1,
         enabled_cores: 10,
+        aux: None, memory_controllers: 0,
         power_sample_clks:200_000, power_sample_us:8333, power_sample_period_ms:8,
         timebase_khz:24_000, avg_power_filter_tc_ms:248, lowpeak_limiter_tc_ms:16,
         lowpeak_limiter_ki_q16:134_217, lowpeak_limiter_kp_q16:33_554, coredump_copy_size:0x8000,
@@ -360,14 +377,30 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     set_cell(&mut unaligned, b"coredump-copy-buffer", 0x8001);
     assert_eq!(perf::parse(&unaligned, b"gpu,t8132", 1), Err(perf::Error::Range));
 }
-#[test] fn one_voltage_table_per_cluster_parses_and_is_not_selected() {
+#[test] fn one_voltage_table_per_cluster_is_selected_with_its_voltages() {
     let s=perf::parse(MEASURED_TABLES, b"gpu,t8132", 4).unwrap();
     assert_eq!((s.count,s.tables),(16,4));
-    // The first table is decoded; the numbered nub's crash copy buffer is found.
+    // The first table is as before; the numbered nub's crash copy buffer is found.
     let one=source();
     assert_eq!((s.frequency_mhz,s.core_mv,s.sram_mv),(one.frequency_mhz,one.core_mv,one.sram_mv));
     assert_eq!(s.coredump_copy_size,Some(0x8000));
-    assert_eq!(data::select(&s),Err(perf::Error::Shape));
+    // Cluster k+1 of the fixture is 5 * (k + 1) mV above the first.
+    let (first,p)=(data::select(&one).unwrap(),data::select(&s).unwrap());
+    assert_eq!((p.tables,p.voltage,p.frequency),(4,first.voltage,first.frequency));
+    for (k,cluster) in p.clusters.iter().enumerate() {
+        for i in 0..p.count {
+            assert_eq!(cluster.voltage[i],first.voltage[i]+5*(k as u32+1));
+            assert_eq!(cluster.sram[i],first.sram[i]+5*(k as u32+1));
+        }
+    }
+    assert!(p.valid());
+    // A cluster whose pair does not share its voltage, and one with other frequencies.
+    let mut bad=s.clone(); bad.clusters[1].core_mv[4]+=1;
+    assert_eq!(data::select(&bad),Err(perf::Error::Shape));
+    let mut bad=MEASURED_TABLES.to_vec();
+    let at=property_offset(&bad,b"perf-states")+36+16*8*2+5*8;
+    let hz=get32(&bad,at)+1_000_000; put32(&mut bad,at,hz);
+    assert_eq!(perf::parse(&bad, b"gpu,t8132", 4),Err(perf::Error::Shape));
     // The count the row expects, and nothing else.
     for tables in [0,1,2,3,5,usize::MAX] {
         assert!(perf::parse(MEASURED_TABLES, b"gpu,t8132", tables).is_err());
@@ -375,6 +408,24 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     assert!(perf::parse(MEASURED, b"gpu,t8132", 4).is_err());
     let mut bad=MEASURED_TABLES.to_vec();set_cell(&mut bad,b"perf-state-table-count",3);
     assert!(perf::parse(&bad, b"gpu,t8132", 3).is_err());
+}
+#[test] fn the_cs_and_afr_states_and_the_memory_controllers_parse() {
+    let f=perf::parse_fabric(MEASURED_TABLES).unwrap();
+    assert_eq!(f.memory_controllers,8);
+    for (aux,count) in f.aux.iter().zip([7,6]) {
+        assert_eq!((aux.count,aux.sram_floor_mv),(count,815));
+        assert_eq!((aux.frequency_mhz[0],aux.mv[0]),(24,605));
+        assert_eq!((aux.frequency_mhz[count-1],aux.mv[count-1]),(24+200*(count as u32-1),605+40*(count as u32-1)));
+        assert_eq!(aux.frequency_mhz[count],0);
+    }
+    // A tree without them, or with a table of another shape, is refused.
+    assert_eq!(perf::parse_fabric(MEASURED),Err(perf::Error::Missing));
+    for (name,at,value) in [(b"cs-perf-states".as_slice(),0,2),(b"afr-perf-states",8,5),(b"cs-perf-states",8,17),
+                            (b"afr-perf-states",16,99_999),(b"cs-perf-states",16+7*16,1_400_000),(b"reg",8+64,0x1000000)] {
+        let mut bad=MEASURED_TABLES.to_vec();
+        let at=property_offset(&bad,name)+36+at; put32(&mut bad,at,value);
+        assert!(perf::parse_fabric(&bad).is_err(),"{name:?} {at:#x}");
+    }
 }
 '''
 for marker, value in {'PARSER': backend / 'adt/perf.rs', 'ENCODER': backend / 'fw/initdata.rs',

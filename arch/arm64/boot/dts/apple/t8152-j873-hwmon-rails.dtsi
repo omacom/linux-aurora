@@ -19,12 +19,12 @@
 		label = "SMC PD0R";
 	};
 
-	power-PDTR {
+	power-pdtr {
 		apple,key-id = "PDTR";
 		label = "AC Input Power";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "SMC PHPC";
 	};
@@ -169,7 +169,7 @@
 		label = "Rail PRfb";
 	};
 
-	power-PSTR {
+	power-pstr {
 		apple,key-id = "PSTR";
 		label = "Total System Power";
 	};
@@ -189,7 +189,7 @@
 		label = "SMC PUTC";
 	};
 
-	voltage-VD0R {
+	voltage-vd0r {
 		apple,key-id = "VD0R";
 		label = "AC Input Voltage";
 	};
@@ -364,7 +364,7 @@
 		label = "SMC VSPC";
 	};
 
-	current-ID0R {
+	current-id0r {
 		apple,key-id = "ID0R";
 		label = "AC Input Current";
 	};

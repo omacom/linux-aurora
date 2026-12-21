@@ -265,10 +265,13 @@ static int apple_pwm_probe(struct platform_device *pdev)
 	}
 
 	ret = devm_pwmchip_add(&pdev->dev, chip);
-	pm_runtime_put(dev);
-	if (ret < 0)
+	if (ret < 0) {
+		pm_runtime_put(dev);
 		return dev_err_probe(&pdev->dev, ret, "unable to add pwm chip");
+	}
 
+	device_enable_async_suspend(dev);
+	pm_runtime_put(dev);
 	return 0;
 }
 

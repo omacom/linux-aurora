@@ -957,20 +957,25 @@ impl G18FirmwareMemory {
     }
 
     /// Kernel virtual addresses of each role's statistics report ring state
-    /// (`status_a[role] + 0x280`, consumer at `+0x00`, producer at `+0x20`).
+    /// (`status_a[role] + 0x280`, consumer at `+0x00`, producer at `+0x20`)
+    /// and ring buffer (`status_a[role] + 0xafac0`, 256 x 72-byte entries).
     ///
     /// The pointers refer into `self.private`'s cached write-combined vmap,
     /// which stays resident for the lifetime of the retained session.
-    pub(crate) fn stats_state_ptrs(&mut self) -> Result<[usize; 2]> {
-        let stats_offset = init::REPORT_STATE_STATUS_A_OFFSETS[1][2];
+    pub(crate) fn stats_rings(&mut self) -> Result<[crate::g18::stats::StatsRingPtrs; 2]> {
+        let state_offset = init::REPORT_STATE_STATUS_A_OFFSETS[1][2];
         let state_len = REPORT_PRODUCER_OFFSET as usize + core::mem::size_of::<u32>();
-        let mut ptrs = [0usize; 2];
+        let ring_offset = init::REPORT_RING_STATUS_A_OFFSETS[1];
+        let ring_len = (crate::g18::stats::STATS_CAPACITY as usize) * REPORT_RECORD_SIZE;
+        let align_mask = core::mem::align_of::<u32>() - 1;
+        let mut ptrs = [crate::g18::stats::StatsRingPtrs { state: 0, ring: 0 }; 2];
         for (role, status_a) in init::G18G_26A428_PRIVATE_STATUS_A.into_iter().enumerate() {
-            let ptr = self.private.kernel_ptr(status_a + stats_offset, state_len)?;
-            if ptr & (core::mem::align_of::<u32>() - 1) != 0 {
+            let state = self.private.kernel_ptr(status_a + state_offset, state_len)?;
+            let ring = self.private.kernel_ptr(status_a + ring_offset, ring_len)?;
+            if (state & align_mask) != 0 || (ring & align_mask) != 0 {
                 return Err(EINVAL);
             }
-            ptrs[role] = ptr;
+            ptrs[role] = crate::g18::stats::StatsRingPtrs { state, ring };
         }
         Ok(ptrs)
     }

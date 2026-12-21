@@ -11,7 +11,9 @@ cursors and VM status. This is not GPU execution.
 
 Checks:
 - A closed VM that a GPU recovery found guilty, its pair quarantined with published work,
-  counts idle for the kill once a restart followed the close (as before).
+  counts idle for the kill at its close, with no restart since (12-12 15:39 UTC: waiting for
+  one let the dead VM's resumed compute run for 71 s and put the kill right after a
+  resumption, before a firmware crash at PC 0x18d5c).
 - A closed VM that the host watchdog failed as its own (M4 Pro, 2026-11-29: VM 43620, the
   compute command hung at the head of its queue for 30.7 s, no recovery ran) counts idle for
   the kill too. Before the fix it never does: its kill is never considered, its hung command
@@ -70,10 +72,9 @@ impl VmStatus {
     fn get(&self) -> i32 { self.error.get() }
     fn recovery_guilty(&self) -> bool { self.recovery_guilty.get() }
 }
-pub struct Context { status: Arc<VmStatus>, closed_restarted: Cell<bool>, killed: Cell<bool> }
+pub struct Context { status: Arc<VmStatus>, killed: Cell<bool> }
 impl Context {
     fn status(&self) -> &Arc<VmStatus> { &self.status }
-    fn restarted_since_close(&self, _generation: u64) -> bool { self.closed_restarted.get() }
     fn kill_published(&self) -> bool { self.killed.get() }
     fn scheduler_va(&self) -> u64 { 0x1000 }
 }
@@ -134,25 +135,25 @@ fn state(context: &Arc<Context>, owner: Option<u64>) -> RenderState {
         reservation: Reservation { owner: owner.unwrap_or(26302) } })] }
 }
 
-fn context(error: i32, recovery_guilty: bool, restarted: bool) -> Arc<Context> {
+fn context(error: i32, recovery_guilty: bool) -> Arc<Context> {
     Arc::new(Context { status: Arc::new(VmStatus { error: Cell::new(error),
-        recovery_guilty: Cell::new(recovery_guilty) }), closed_restarted: Cell::new(restarted),
-        killed: Cell::new(false) })
+        recovery_guilty: Cell::new(recovery_guilty) }), killed: Cell::new(false) })
 }
 
 fn main() {
-    // As before: a recovery found the VM guilty, and a restart followed its close.
-    let guilty = context(-5, true, true);
-    assert!(state(&guilty, None).teardown_idle(&guilty, 7).unwrap(), "a guilty closed VM's kill is considered");
+    // A recovery found the VM guilty and its owner closed (here no restart has followed the close).
+    let guilty = context(-5, true);
+    assert!(state(&guilty, None).teardown_idle(&guilty).unwrap(),
+        "a guilty closed VM's kill waits for a restart after its close");
     // Never for an open owner, and never for a VM that did not fail.
-    let failed = context(ETIMEDOUT, false, false);
-    assert!(!state(&failed, Some(26302)).teardown_idle(&failed, 7).unwrap(), "an open owner's pair holds its kill");
-    let healthy = context(0, false, false);
-    assert!(!state(&healthy, None).teardown_idle(&healthy, 7).unwrap(), "a VM that did not fail waits for its work");
-    println!("PASS reference: a guilty closed VM is killable; an open owner or a healthy VM is not");
+    let failed = context(ETIMEDOUT, false);
+    assert!(!state(&failed, Some(26302)).teardown_idle(&failed).unwrap(), "an open owner's pair holds its kill");
+    let healthy = context(0, false);
+    assert!(!state(&healthy, None).teardown_idle(&healthy).unwrap(), "a VM that did not fail waits for its work");
+    println!("PASS guilty at close: a guilty closed VM is killable with no restart since; an open owner or a healthy VM is not");
     // The M4 Pro wedge of 2026-11-29: the host watchdog failed the VM as its own, no recovery ran, its owner
     // closed. Its kill must be considered, or its hung command blocks every other VM for good.
-    assert!(state(&failed, None).teardown_idle(&failed, 7).unwrap(),
+    assert!(state(&failed, None).teardown_idle(&failed).unwrap(),
         "a closed VM the watchdog failed (no recovery) never becomes killable");
     println!("PASS watchdog-failed: a closed VM the host watchdog failed is killable without a recovery");
     // Its client keeps the queue open after the lost device: the kernel closes it on the client's
@@ -163,7 +164,7 @@ fn main() {
         "an open client of a VM the watchdog failed is never closed for it");
     // A bystander a restart blamed collaterally failed nothing of its own (spared, its status stays
     // clear): its open queue is not closed. Neither is a healthy VM's.
-    let collateral = context(0, false, true);
+    let collateral = context(0, false);
     assert!(state(&collateral, Some(open)).failed_open_owner(0).is_none(), "a collaterally blamed bystander was closed");
     assert!(state(&healthy, Some(open)).failed_open_owner(0).is_none());
     println!("PASS open client: a watchdog-failed VM's open client is closed for it; a spared bystander is not");
@@ -173,9 +174,11 @@ fn main() {
 
 # Each restores the rule before the fix; the run must then fail.
 MUTATIONS = {
-    # Only a VM a recovery found guilty is killable, and only after a restart since its close.
-    'guilty-only': ('held && if recovery_guilty { restarted_since_close() } else { failed }',
-                    'held && recovery_guilty && restarted_since_close()'),
+    # A VM a recovery found guilty waits for a restart after its close (none followed it here).
+    'restart-after-close': ('held && (recovery_guilty || failed)',
+                            'held && if recovery_guilty { false } else { failed }'),
+    # Only a VM a recovery found guilty is killable.
+    'guilty-only': ('held && (recovery_guilty || failed)', 'held && recovery_guilty'),
     # Only a VM a recovery found guilty has its open client closed for it.
     'close-guilty-only': ('self.quarantined && self.memory.context.status().get() != 0',
                           'self.quarantined && self.memory.context.status().recovery_guilty()'),
