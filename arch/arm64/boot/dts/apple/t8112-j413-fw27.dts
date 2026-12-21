@@ -3,8 +3,3 @@
 #include "t8112-j413.dts"
 #include "t8112-mtp-fw27.dtsi"
 #include "t8112-ane-fw27.dtsi"
-
-/* Through full sleeps and wakes: deep sleep by default on 27.2 J413. */
-&sleep {
-	apple,sleep-tested;
-};

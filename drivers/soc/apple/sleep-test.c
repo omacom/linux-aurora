@@ -930,9 +930,9 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 }
 
 /*
- * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
- * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
- * demoted to s2idle.
+ * T8103 and T8112 both support 13.5.0 DCP S2R (gated on apple,display-power)
+ * and legacy GPU commit-stop S2R, while older (< 13.5) stubs remain demoted
+ * to s2idle.
  */
 static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 {
@@ -945,8 +945,9 @@ static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
 
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_power_dt);
 	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
-	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_13_5_wake);
 
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
 	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
