@@ -696,9 +696,16 @@ impl SepData {
                 .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
                 .ok_or(EIO)?;
             let mut fields = proto::FieldCursor::new(body);
-            let (Some(0), Some(der)) = (fields.i32(), fields.blob()) else {
+            let op_status = fields.i32().ok_or(EIO)?;
+            if op_status != 0 {
+                dev_info_refusal!(
+                    self.dev,
+                    "sks: ref-key attestation operation failed (status {})\n",
+                    op_status
+                );
                 return Err(EIO);
-            };
+            }
+            let der = fields.blob().ok_or(EIO)?;
             if der.len() > crate::bio::EXPORT_ATTESTATION_MAX {
                 return Err(EOVERFLOW);
             }
@@ -742,9 +749,16 @@ impl SepData {
             .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
             .ok_or(EIO)?;
         let mut fields = proto::FieldCursor::new(body);
-        let (Some(0), Some(data)) = (fields.i32(), fields.blob()) else {
+        let op_status = fields.i32().ok_or(EIO)?;
+        if op_status != 0 {
+            dev_info_refusal!(
+                self.dev,
+                "sks: system public key operation failed (status {})\n",
+                op_status
+            );
             return Err(EIO);
-        };
+        }
+        let data = fields.blob().ok_or(EIO)?;
         if data.is_empty() {
             return Err(EIO);
         }
