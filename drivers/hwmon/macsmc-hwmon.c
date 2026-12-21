@@ -710,9 +710,27 @@ static int macsmc_hwmon_fan_auto(struct macsmc_hwmon *hwmon,
  * the request; the watch keeps looking for a late effect.
  * Called with the fan lock held.
  */
+/*
+ * Read the SMC target before taking manual control so kernel cooling never
+ * slows a fan below what the SMC requested (e.g. for charging, PSU, SSD or
+ * case thermals).
+ */
+static long macsmc_hwmon_fan_read_floor(struct macsmc_hwmon *hwmon,
+					struct macsmc_hwmon_fan *fan)
+{
+	long smc_set = 0;
+
+	if ((fan->attrs & HWMON_F_TARGET) &&
+	    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &smc_set) &&
+	    smc_set > 0)
+		return smc_set;
+	return 0;
+}
+
 static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
 					  struct macsmc_hwmon_fan *fan)
 {
+	long smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 	unsigned long timeout;
 	u8 mode;
 	int ret;
@@ -720,6 +738,7 @@ static int macsmc_hwmon_fan_manual_direct(struct macsmc_hwmon *hwmon,
 	/* -EIO is a refusal or a mismatched reply to a request that applied. */
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_MANUAL);
 	fan->manual = true;
+	fan->smc_floor = smc_floor;
 	hwmon->fan.manual++;
 	fan->late = true;
 
@@ -751,6 +770,7 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, bool direct)
 {
 	unsigned long timeout;
+	long smc_floor = 0;
 	u8 mode;
 	int ret;
 
@@ -787,6 +807,8 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 		if (!hwmon->fan.unlock_key)
 			return direct && fan->manual_control ?
 			       macsmc_hwmon_fan_manual_direct(hwmon, fan) : -EOPNOTSUPP;
+
+		smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 
 		/*
 		 * Always assert the unlock key when the fan reads SYSTEM:
@@ -827,6 +849,7 @@ static int macsmc_hwmon_fan_manual(struct macsmc_hwmon *hwmon,
 	}
 
 set_manual:
+	smc_floor = macsmc_hwmon_fan_read_floor(hwmon, fan);
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->mode, MACSMC_FAN_MODE_MANUAL);
 
 mode_result:
@@ -834,6 +857,7 @@ mode_result:
 	if (ret < 0 && ret != -ETIMEDOUT)
 		return ret;
 	fan->manual = true;
+	fan->smc_floor = smc_floor;
 	hwmon->fan.manual++;
 	return ret < 0 ? ret : 0;
 }
@@ -1052,30 +1076,20 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	if (ret)
 		return ret;
 
-	/*
-	 * Capture the SMC target before taking manual control so kernel
-	 * cooling never slows a fan below what the SMC requested (e.g. for
-	 * charging, PSU, SSD or case thermals).
-	 */
-	if (!fan->manual) {
-		long smc_set = 0;
-
-		fan->smc_floor = 0;
-		if (!macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &smc_set) && smc_set > 0)
-			fan->smc_floor = clamp(smc_set, 0L, max);
-	}
-
-	target = max_t(long, min + (max - min) * demand / 1000, fan->smc_floor);
-	target = clamp(target, min, max);
 	/* Verify live mode before suppressing a write after firmware reclaim. */
 	ret = macsmc_hwmon_fan_manual(hwmon, fan, hwmon->fan.cooling_state != 0);
-	if (!ret && fan->kernel &&
-	    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
-	    (now == target || (abs(now - target) < (long)step &&
-			       now >= max_t(long, min + (max - min) * hwmon->fan.cooling_state /
-					    MACSMC_FAN_STATES, fan->smc_floor))))
-		return target;
 	if (!ret) {
+		long floor = clamp(fan->smc_floor, 0L, max);
+
+		target = clamp(max_t(long, min + (max - min) * demand / 1000, floor),
+			       min, max);
+		if (fan->kernel &&
+		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
+		    (now == target ||
+		     (abs(now - target) < (long)step &&
+		      now >= max_t(long, min + (max - min) * hwmon->fan.cooling_state /
+					 MACSMC_FAN_STATES, floor))))
+			return target;
 		fan->kernel = true;
 		fan->guard_held = false;
 		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, target);
@@ -1084,8 +1098,6 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 		dev_warn_ratelimited(hwmon->dev, "%s: kernel fan request refused (%d)\n",
 				     fan->label, ret);
 		macsmc_hwmon_fan_auto(hwmon, fan);
-		if (!fan->manual)
-			fan->smc_floor = 0;
 		return ret;
 	}
 	return target;

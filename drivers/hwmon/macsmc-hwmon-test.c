@@ -2443,7 +2443,11 @@ static void macsmc_fan_test_guard_skips_never_valid(struct kunit *test)
 	fan_test_released(test, t);
 }
 
-/* Kernel takeover must never slow a fan below the SMC auto target/speed. */
+/*
+ * Kernel takeover must never slow a fan below the SMC target: across initial
+ * takeover, across firmware reclaim (and subsequent watch ticks), and when
+ * cooling inherits a fan first taken by a userspace lease.
+ */
 static void macsmc_fan_test_cooling_smc_floor(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -2456,9 +2460,36 @@ static void macsmc_fan_test_cooling_smc_floor(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
 	KUNIT_EXPECT_LT(test, t->target[1], FAN_TEST_F2500);
 
+	/* Firmware reclaims fan 0 with a higher SMC target; 2 ticks keep it. */
+	t->mode[0] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[0] = 0x457a0000; /* 4000 RPM */
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->fans[0].smc_floor, 4000);
+	KUNIT_EXPECT_EQ(test, t->target[0], 0x457a0000);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->fans[0].smc_floor, 4000);
+	KUNIT_EXPECT_EQ(test, t->target[0], 0x457a0000);
+
 	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 10), 0);
 	fan_test_watch(t);
 	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 0), 0);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_EQ(test, t->fans[0].smc_floor, 0);
+
+	/* Userspace takes fan 0 first; expiring lease hands floor to cooling. */
+	t->target[0] = FAN_TEST_F3000;
+	t->target[1] = 0;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_EXPECT_EQ(test, t->fans[0].smc_floor, 3000);
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 1), 0);
+	t->fans[0].lease_until = jiffies - 1;
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F3000);
 
 	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 0), 0);
 	fan_test_watch(t);
