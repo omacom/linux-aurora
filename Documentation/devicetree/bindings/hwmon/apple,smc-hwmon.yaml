@@ -116,6 +116,13 @@ properties:
       state at this temperature. Taken from the machine's ADT. Must be above
       apple,soc-die-passive-millicelsius. The trip reports the event without
       shutting the machine down.
+  apple,pmp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      Phandle to the Apple PMP node supplying SoC/GPU hotspot telemetry for
+      active fan cooling on platforms where SMC GPU sensors report placeholder
+      values while Linux drives the GPU.
+
   apple,fan-guard-keys:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
