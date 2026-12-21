@@ -16387,8 +16387,10 @@ static bool dcp_sleep_13_5_stop(struct apple_dcp *dcp)
 
 /*
  * The 13.5 restart covers T602x (CPU, FE and SYS words; DISPEXT2/3 in the south
- * PMGR need their own described chain) and T8103 (CPU and FE words only, with
- * disp_sys == 0, gated on apple,display-power via hw.s2r / hw.s2r_ext).
+ * PMGR need their own described chain), T8112 (CPU, FE and SYS words with
+ * T8110-family DARTs, gated on apple,display-power via hw.s2r / hw.s2r_ext),
+ * and T8103 (CPU and FE words only, with disp_sys == 0, gated on
+ * apple,display-power via hw.s2r / hw.s2r_ext).
  */
 static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 {
@@ -16396,6 +16398,9 @@ static const struct dcp_s2r_layout *dcp_s2r_13_5_layout(struct apple_dcp *dcp)
 		return NULL;
 	if (dcp->hw.s2r_layout == &dcp_s2r_t6020 ||
 	    (dcp->hw.t6020_tunnel_flow && dcp->hw.external_processor))
+		return dcp->hw.s2r_layout;
+	if ((dcp->hw.s2r_layout == &dcp_s2r_t8112 && dcp->hw.s2r) ||
+	    (dcp->hw.s2r_layout == &dcp_s2r_t8112_ext && dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
 	if (dcp->hw.s2r_13_5_retaining_context && (dcp->hw.s2r || dcp->hw.s2r_ext))
 		return dcp->hw.s2r_layout;
