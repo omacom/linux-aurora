@@ -159,7 +159,7 @@ static bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->
 struct hid_device { struct magicmouse_sc *data; int id, type, bus; };
 static struct hid_device *input_get_drvdata(struct input_dev *d) { return d->data; }
 struct dchid_iface { struct hid_device *hid; };
-struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep; };
+struct dockchannel_hid { struct dchid_iface *ifaces[MAX_INTERFACES]; bool suspended, host_asleep, use_rx_ring, ring_resync, ring_resynced; };
 struct device { struct dockchannel_hid *data; };
 static struct dockchannel_hid *transport;
 static unsigned suspends[16], resumes[16], key_releases, palm_resets;
