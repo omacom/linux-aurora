@@ -1677,7 +1677,7 @@ static int atcphy_pipehandler_lock(struct apple_atcphy *atcphy)
 /* Retry only a live legacy PIPE: USB4 and stopped parking cannot clock the ACK. */
 static int atcphy_pipehandler_lock_live(struct apple_atcphy *atcphy)
 {
-	unsigned int attempts = atcphy->t8103_usb3_workaround ? 10 : 1;
+	unsigned int attempts = atcphy->hw->gen == ATCPHY_GENERATION_T8103 ? 10 : 1;
 	int ret;
 
 	for (unsigned int attempt = 0; attempt < attempts; attempt++) {
@@ -1687,6 +1687,8 @@ static int atcphy_pipehandler_lock_live(struct apple_atcphy *atcphy)
 		if (attempt + 1 < attempts)
 			usleep_range(5000, 10000);
 	}
+	if (ret)
+		dev_warn(atcphy->dev, "Pipehandler lock not acked.\n");
 	return ret;
 }
 
@@ -2108,9 +2110,12 @@ static int atcphy_configure_pipehandler_usb3(struct apple_atcphy *atcphy, bool h
 		      PIPEHANDLER_OVERRIDE_RXDETECT);
 
 		/* Whoever asked for USB3, Type-C or dwc3, reports a failure. */
-		ret = atcphy_pipehandler_lock(atcphy);
-		if (ret)
+		ret = atcphy_pipehandler_lock_live(atcphy);
+		if (ret) {
+			clear32(atcphy->regs.pipehandler + PIPEHANDLER_OVERRIDE,
+				PIPEHANDLER_OVERRIDE_RXVALID | PIPEHANDLER_OVERRIDE_RXDETECT);
 			return ret;
+		}
 
 		/* BIST dance */
 		if (atcphy->hw->gen == ATCPHY_GENERATION_T8103)
@@ -2272,7 +2277,7 @@ static int atcphy_configure_pipehandler_dummy(struct apple_atcphy *atcphy, bool 
 	if (lock) {
 		ret = atcphy->hw->gen == ATCPHY_GENERATION_T8132 ?
 			atcphy_pipehandler_lock_timeout(atcphy, 150000) :
-			atcphy_pipehandler_lock(atcphy);
+			atcphy_pipehandler_lock_live(atcphy);
 		if (ret) {
 			/* A live controller must acknowledge before its backend changes. */
 			if (live_usb3) {
