@@ -996,7 +996,8 @@ static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (ret)
 		return ret;
-	/* The guard takes the fan from userspace or a kernel policy. */
+	/* The guard takes the fan from userspace, a pending release, or a kernel policy. */
+	fan->release_pending = false;
 	fan->kernel = false;
 	fan->guard_held = true;
 	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, max);
@@ -1286,6 +1287,8 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	guard(mutex)(&hwmon->fan.lock);
 
+	if (hwmon->fan.guard_hot)
+		return permille ? -ENODEV : 0;
 	if (permille && hwmon->fan.stopped)
 		return -EBUSY;
 
