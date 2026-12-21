@@ -23,10 +23,12 @@ assert "s->gpu_np = np;" not in t8103
 assert ".display_power_dt = true," in t8103
 assert ".display_legacy_no_wake = true," in t8103
 assert ".display_13_5_wake = true," in t8103
+assert ".display_13_5_ext_untested = true," not in t8103
 assert "s->gpu_np = np;" not in t8112
 assert ".display_power_dt = true," in t8112
 assert ".display_legacy_no_wake = true," in t8112
 assert ".display_13_5_wake = true," in t8112
+assert ".display_13_5_ext_untested = true," in t8112
 
 actual = [
     function(sleep, "sleep_dcp_is_13_5"),

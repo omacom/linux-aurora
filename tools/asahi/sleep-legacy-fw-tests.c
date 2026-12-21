@@ -20,6 +20,7 @@ struct device_node {
 	const char *name;
 	bool available;
 	bool has_display_power;
+	bool has_connector_type;
 	bool has_fw_compat;
 	u32 fw_compat[3];
 	bool has_fw_version;
@@ -35,6 +36,7 @@ struct apple_sleep_soc {
 	bool display_power_dt;
 	bool display_legacy_no_wake;
 	bool display_13_5_wake;
+	bool display_13_5_ext_untested;
 	bool gp_host_apart;
 	const void *regions;
 	struct apple_sleep_domains ps;
@@ -75,6 +77,8 @@ static bool of_property_present(const struct device_node *np, const char *prop)
 		return false;
 	if (!strcmp(prop, "apple,display-power"))
 		return np->has_display_power;
+	if (!strcmp(prop, "apple,connector-type"))
+		return np->has_connector_type;
 	return false;
 }
 
@@ -128,6 +132,7 @@ int main(void)
 		.display_power_dt = true,
 		.display_legacy_no_wake = true,
 		.display_13_5_wake = true,
+		.display_13_5_ext_untested = true,
 	};
 	struct apple_sleep_soc t8103_soc = {
 		.ndisp = 1,
@@ -206,8 +211,20 @@ int main(void)
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
 
+	/* T8103 desktop (J274 primary HDMI-A on 13.5.0): deep sleep stays default. */
+	disp.available = true;
+	disp.has_display_power = true;
+	disp.has_connector_type = true;
+	disp.fw_compat[0] = 13;
+	disp.fw_compat[1] = 5;
+	disp.fw_compat[2] = 0;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
 	/* T8103 desktop (internal DCP disabled): deep sleep stays default. */
 	disp.available = false;
+	disp.has_connector_type = false;
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
@@ -246,8 +263,27 @@ int main(void)
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
 
+	/* T8112 desktop (J473 primary HDMI-A on 13.5.0): untested, demoted to s2idle. */
+	disp.available = true;
+	disp.has_display_power = true;
+	disp.has_connector_type = true;
+	disp.fw_compat[0] = 13;
+	disp.fw_compat[1] = 5;
+	disp.fw_compat[2] = 0;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 1);
+	assert(warn_count == 1);
+
+	/* T8112 desktop (J473 primary HDMI-A on 27.2 stub): deep sleep stays default. */
+	disp.fw_compat[0] = 27;
+	disp.fw_compat[1] = 2;
+	warn_count = 0;
+	assert(apple_sleep_undescribed(&s) == 0);
+	assert(warn_count == 0);
+
 	/* T8112 desktop (internal DCP disabled): deep sleep stays default. */
 	disp.available = false;
+	disp.has_connector_type = false;
 	warn_count = 0;
 	assert(apple_sleep_undescribed(&s) == 0);
 	assert(warn_count == 0);
