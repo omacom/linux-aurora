@@ -1196,6 +1196,88 @@ static void sart_test_replay_preserves_post_wake_add(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, 0, apple_sart_replay(sart));
 	sart_test_check(test, t);
 }
+
+/*
+ * An aborted suspend after apple_sart_save_now() before suspend_late() must
+ * not leave saved_early armed for a later firmware sleep.
+ */
+static void sart_test_aborted_save_now_complete_refreshes(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart->protected_entries = BIT(0);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)));
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_TRUE(test, sart->saved_early);
+	KUNIT_ASSERT_TRUE(test, sart->early_pending);
+
+	/* Suspend aborted before suspend_late(): complete clears saved_early only. */
+	apple_sart_complete(sart->dev);
+	KUNIT_EXPECT_FALSE(test, sart->saved_early);
+	KUNIT_EXPECT_TRUE(test, sart->early_pending);
+
+	/* A new region added while awake must be captured by the next sleep. */
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x7000),
+						      SART_TEST_PG(8)));
+	sart_test_model(t, 2, t->ver->allow, 0x7000, 8);
+
+	sart_test_snapshot(test, t);
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	sart_test_check(test, t);
+}
+
+/*
+ * apple_sart_discard_early() drops a stale early snapshot without modifying
+ * live hardware or invalidating an existing replay_valid snapshot.
+ */
+static void sart_test_discard_early(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+
+	sart_test_preload(t, 0, t->ver->allow, 0x800000, 0x400);
+	sart->protected_entries = BIT(0);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)));
+	sart_test_model(t, 1, t->ver->allow, 0x4000, 4);
+
+	apple_sart_save_now(sart);
+	KUNIT_ASSERT_EQ(test, 0,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x7000),
+						      SART_TEST_PG(8)));
+	sart_test_model(t, 2, t->ver->allow, 0x7000, 8);
+
+	apple_sart_discard_early(sart);
+	KUNIT_EXPECT_FALSE(test, sart->saved_early);
+	KUNIT_EXPECT_FALSE(test, sart->early_pending);
+
+	/* Subsequent early restores must be no-ops and preserve live entry 2. */
+	apple_sart_restore_early(sart);
+	apple_sart_restore(sart);
+	sart_test_check(test, t);
+
+	/* A later firmware sleep captures fresh hardware including entry 2. */
+	sart_test_snapshot(test, t);
+	sart_test_power_loss(t);
+	pm_set_resume_via_firmware();
+	KUNIT_ASSERT_EQ(test, 0, apple_sart_resume_noirq(sart->dev));
+	sart_test_check(test, t);
+	KUNIT_ASSERT_TRUE(test, sart->replay_valid);
+
+	/* Discarding when no early snapshot is pending keeps replay_valid set. */
+	apple_sart_discard_early(sart);
+	KUNIT_EXPECT_TRUE(test, sart->replay_valid);
+}
 #endif /* CONFIG_SUSPEND */
 
 static struct kunit_case sart_test_cases[] = {
@@ -1225,6 +1307,8 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE_PARAM(sart_test_replay, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay_after_remove, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_replay_preserves_post_wake_add, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_aborted_save_now_complete_refreshes, sart_test_ver_gen_params),
+	KUNIT_CASE_PARAM(sart_test_discard_early, sart_test_ver_gen_params),
 	KUNIT_CASE_PARAM(sart_test_sleep_validate_unsupported, sart_test_ver_gen_params),
 	KUNIT_CASE(sart_test_sleep_validate_changed),
 	KUNIT_CASE(sart_test_sleep_validate_flags_only),

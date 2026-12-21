@@ -4219,6 +4219,8 @@ static int apple_nvme_resume(struct device *dev)
 			apple_sleep_coproc_set_ready(dev, false);
 		if (anv->s2idle_power_off) {
 			apple_sleep_s2idle_arm_ans(dev, false);
+			if (anv->sart)
+				apple_sart_discard_early(anv->sart);
 			anv->s2idle_power_off = false;
 		}
 		anv->sleep_idled = false;
