@@ -1689,7 +1689,6 @@
 };
 
 &mtp_hid {
-	compatible = "apple,dockchannel-hid";
 	apple,afe-reset-gpios = <&smc_gpio_low 25 GPIO_ACTIVE_LOW>;
 	apple,stm-reset-gpios = <&smc_gpio_low 26 GPIO_ACTIVE_LOW>;
 
