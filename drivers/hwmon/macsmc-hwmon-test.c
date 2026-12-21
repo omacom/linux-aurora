@@ -2332,6 +2332,61 @@ static void macsmc_fan_test_cooling_trips(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ftst_writes, 2);
 }
 
+static void macsmc_fan_test_cooling_profiles(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct macsmc_hwmon *hwmon = &t->hwmon;
+	struct thermal_cooling_device cdev = { .devdata = hwmon };
+	struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	int perf = PLATFORM_PROFILE_PERFORMANCE;
+	int balanced = PLATFORM_PROFILE_BALANCED;
+	int low = PLATFORM_PROFILE_LOW_POWER;
+
+	fan_test_cooling_init(test, t);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, true, 80000), 1000);
+	hwmon->die_limits_valid = true;
+	hwmon->die_passive_mc = 100000;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, -ENODEV, true, 80000), 1000);
+	/* Balanced is the highest choice on machines without High Power. */
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, false, 90000), 1000);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, false, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, balanced, true, 90000), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, true, 98000), 500);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, true, 100000), 1000);
+	fan_guard_c = 90;
+	KUNIT_EXPECT_EQ(test, macsmc_fan_profile_limit(hwmon, low, true, 90000), 1000);
+	fan_guard_c = 0;
+
+	/* Each profile must take effect even at a constant trip state. */
+	KUNIT_ASSERT_EQ(test, macsmc_fan_set_state(&cdev, 10), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 1000);
+	fans->temp_valid = true;
+	fans->profile_limit = macsmc_fan_profile_limit(hwmon, perf, true, 95000);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	fans->profile_limit = macsmc_fan_profile_limit(hwmon, balanced, true, 95000);
+	fan_test_watch(t);
+	KUNIT_EXPECT_EQ(test, macsmc_fan_thermal_demand(hwmon), 500);
+	KUNIT_EXPECT_LT(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_GT(test, t->target[0], FAN_TEST_F3000);
+	fans->profile_limit = macsmc_fan_profile_limit(hwmon, low, true, 95000);
+	fan_test_watch(t);
+	fan_test_released(test, t);
+
+	/* A zero thermal contribution cannot silence the GPU or the guard. */
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(hwmon->dev, 1000, 0), 0);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(hwmon->dev, 0, 0), 0);
+	fan_test_released(test, t);
+	t->temp[0] = 0x42c80000; /* 100 C */
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, fans->guard_hot);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
 static void macsmc_fan_test_cooling_owners(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -3165,6 +3220,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_watch_kernel),
 #if IS_ENABLED(CONFIG_THERMAL)
 	KUNIT_CASE(macsmc_fan_test_cooling_trips),
+	KUNIT_CASE(macsmc_fan_test_cooling_profiles),
 	KUNIT_CASE(macsmc_fan_test_cooling_owners),
 	KUNIT_CASE(macsmc_fan_test_cooling_guard_pm),
 	KUNIT_CASE(macsmc_fan_test_guard_skips_never_valid),

@@ -36,6 +36,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/seq_file.h>
+#include <linux/soc/apple/clpc.h>
 #include <linux/soc/apple/cpufreq-thermal.h>
 #include <linux/soc/apple/pmp-telemetry.h>
 #include <linux/string.h>
@@ -200,6 +201,8 @@ struct macsmc_hwmon_fans {
 	/* Filtered temperature for active fan cooling (smooths brief rise spikes). */
 	bool temp_valid;
 	int temp_mc;
+	/* Profile ceiling on the thermal request only, in permille. */
+	unsigned int profile_limit;
 	/* Apply thermal requests, enforce the guard and expire leases. */
 	struct delayed_work watch;
 };
@@ -1049,11 +1052,18 @@ static bool macsmc_hwmon_fan_controllable(const struct macsmc_hwmon_fan *fan)
 
 #define MACSMC_FAN_STATES	10
 
+static unsigned int macsmc_fan_thermal_demand(const struct macsmc_hwmon *hwmon)
+{
+	const struct macsmc_hwmon_fans *fans = &hwmon->fan;
+	unsigned int demand = fans->cooling_state * (1000 / MACSMC_FAN_STATES);
+
+	return fans->temp_valid ? min(demand, fans->profile_limit) : demand;
+}
+
 static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
 					    struct macsmc_hwmon_fan *fan)
 {
-	unsigned int thermal = fan->manual_control ?
-		hwmon->fan.cooling_state * (1000 / MACSMC_FAN_STATES) : 0;
+	unsigned int thermal = fan->manual_control ? macsmc_fan_thermal_demand(hwmon) : 0;
 
 	return max(thermal, fan->gpu_permille);
 }
@@ -1063,7 +1073,7 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, unsigned int step)
 {
 	unsigned int demand = macsmc_hwmon_fan_demand(hwmon, fan);
-	long min, max, now, target;
+	long min, max, now, target, thermal;
 	int ret;
 
 	if (!demand)
@@ -1082,14 +1092,14 @@ static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 	if (!ret) {
 		long floor = clamp(fan->smc_floor, 0L, max);
 
+		thermal = min + (max - min) * macsmc_fan_thermal_demand(hwmon) / 1000;
 		target = clamp(max_t(long, min + (max - min) * demand / 1000, floor),
 			       min, max);
 		if (fan->kernel &&
 		    !macsmc_hwmon_read_key(hwmon->smc, &fan->set, 1, &now) &&
 		    (now == target ||
 		     (abs(now - target) < (long)step &&
-		      now >= max_t(long, min + (max - min) * hwmon->fan.cooling_state /
-					 MACSMC_FAN_STATES, floor))))
+		      now >= max(thermal, floor))))
 			return target;
 		fan->kernel = true;
 		fan->guard_held = false;
@@ -2558,6 +2568,42 @@ static void macsmc_hwmon_die_unregister(void *data)
 }
 
 /*
+ * Keep the full step-wise curve in the highest available profile and
+ * when inputs are missing. Otherwise start balanced at the GPU policy's
+ * ten-degree lead. In low power reserve the last four degrees (the GPU
+ * power limiter's lead) for CPU and package cooling even with an idle GPU.
+ * Lift the ceiling at the earlier of the passive trip and the fan guard.
+ * Neither GPU requests nor the independent guard are subject to this limit.
+ */
+#define MACSMC_FAN_BALANCED_LEAD_MC	10000
+#define MACSMC_FAN_LOW_POWER_LEAD_MC	4000
+
+static unsigned int macsmc_fan_profile_limit(struct macsmc_hwmon *hwmon, int profile,
+					     bool high_power, int temp)
+{
+	int target, lead;
+
+	if (!hwmon->die_limits_valid)
+		return 1000;
+
+	switch (profile) {
+	case PLATFORM_PROFILE_BALANCED:
+		if (!high_power)
+			return 1000;
+		lead = MACSMC_FAN_BALANCED_LEAD_MC;
+		break;
+	case PLATFORM_PROFILE_LOW_POWER:
+		lead = MACSMC_FAN_LOW_POWER_LEAD_MC;
+		break;
+	default:
+		return 1000;
+	}
+
+	target = min_t(long, hwmon->die_passive_mc, macsmc_hwmon_guard_limit(hwmon));
+	return clamp(temp - (target - lead), 0, lead) * 1000 / lead;
+}
+
+/*
  * Keep fan trips separate from macsmc_soc_die. GPU backstops interpret its
  * lowest active trip as a power limit. The OF die zone has its own CPU maps
  * and may not exist. Neither should depend on the fan governor or vice versa.
@@ -2566,6 +2612,8 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
 	long hottest;
+	bool high_power = false;
+	int profile = -ENODEV;
 	int ret;
 
 	if (hwmon->die_count) {
@@ -2589,6 +2637,9 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 			*temp = max_t(long, *temp, hottest);
 	}
 
+	if (hwmon->die_limits_valid)
+		profile = apple_clpc_smc_profile(hwmon->dev->parent->of_node, &high_power);
+
 	/*
 	 * Smooth rising readings below 95 C so brief spikes (e.g. app launches)
 	 * do not ramp fans abruptly, while sustained loads converge and >= 95 C
@@ -2600,8 +2651,10 @@ static int macsmc_fan_get_temp(struct thermal_zone_device *tz, int *temp)
 		hwmon->fan.temp_mc = *temp;
 	else
 		hwmon->fan.temp_mc += (*temp - hwmon->fan.temp_mc) / 3;
-	hwmon->fan.temp_valid = true;
 	*temp = hwmon->fan.temp_mc;
+	/* The watch reapplies demand even when the trip state stays fixed. */
+	hwmon->fan.profile_limit = macsmc_fan_profile_limit(hwmon, profile, high_power, *temp);
+	hwmon->fan.temp_valid = true;
 	return 0;
 }
 
