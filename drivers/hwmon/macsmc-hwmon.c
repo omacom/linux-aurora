@@ -1233,8 +1233,9 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 		int err;
 
-		if (!macsmc_hwmon_fan_controllable(fan) ||
-		    (manual_only && !fan->manual_control))
+		if (!macsmc_hwmon_fan_controllable(fan))
+			continue;
+		if (manual_only && !fan->manual_control)
 			continue;
 
 		if (!permille)
