@@ -16337,7 +16337,8 @@ EXPORT_SYMBOL_GPL(dcp_sleep_keeps_firmware);
 
 static bool dcp_s2r_13_5_is_ext(const struct apple_dcp *dcp)
 {
-	return dcp->hw.external_processor || dcp->hw.s2r_ext;
+	return dcp->hw.external_processor || dcp->hw.s2r_ext ||
+	       dcp_s2r_primary_external(dcp);
 }
 
 /*

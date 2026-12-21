@@ -869,6 +869,11 @@ static void dcp_s2r_t8112_13_5_layout(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, l->disp_sys, 0x370U);
 	KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_is_ext(dcp));
 
+	/* Primary DCP driving HDMI-A (e.g. J473) routes through the external 13.5 path. */
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_13_5_is_ext(dcp));
+	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_Unknown;
+
 	/* Missing apple,display-power clears hw.s2r and disables 13.5 S2R. */
 	dcp->hw.s2r = false;
 	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
