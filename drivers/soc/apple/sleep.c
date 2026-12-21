@@ -731,6 +731,8 @@ struct apple_sleep_soc {
 	bool display_legacy_no_wake;
 	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
 	bool display_13_5_wake;
+	/* Primary DCP with external apple,connector-type is untested on 13.5.0. */
+	bool display_13_5_ext_untested;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -10193,12 +10195,16 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
-	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power);
+	 * display_13_5_ext_untested keeps primary-DCP external-connector machines (e.g. J473
+	 * HDMI-A) defaulting to s2idle on 13.5.0 until hardware-verified.
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
 	    fw[0] < 14 &&
-	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
+	    (!(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw)) ||
+	     (s->soc->display_13_5_ext_untested &&
+	      of_property_present(disp, "apple,connector-type")))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;

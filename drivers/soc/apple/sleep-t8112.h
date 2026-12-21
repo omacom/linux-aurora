@@ -1243,6 +1243,7 @@ static const struct apple_sleep_soc t8112_sleep_soc = {
 	.display_power_dt = true,
 	.display_legacy_no_wake = true,
 	.display_13_5_wake = true,
+	.display_13_5_ext_untested = true,
 	.nmcc = 4,
 	.pmu_usid = 0xe,
 	/* Stowe PMU on nub-spmi0:0e (info-leg_scrpad = 0xf700, boot-stage = 0xf701). */
