@@ -849,6 +849,49 @@ static void dcp_s2r_t8103_13_5_layout(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
 }
 
+/* T8112 13.5 layout and external-processor selection. */
+static void dcp_s2r_t8112_13_5_layout(struct kunit *test)
+{
+	struct device_node node = { .name = "dcp", .full_name = "dcp" };
+	struct device dev = { .init_name = "dcp-t8112-13-5-test", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct dcp_s2r_layout *l;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	dcp->hw = apple_dcp_hw_t8112;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	l = dcp_s2r_13_5_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t8112);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x10000U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x378U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0x370U);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_13_5_is_ext(dcp));
+
+	/* Missing apple,display-power clears hw.s2r and disables 13.5 S2R. */
+	dcp->hw.s2r = false;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* Firmware 27 does not take the 13.5 path. */
+	dcp->hw = apple_dcp_hw_t8112;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* T8112 DCPEXT sets s2r_ext (not external_processor). */
+	dcp->hw = apple_dcp_hw_t8112_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	l = dcp_s2r_13_5_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t8112_ext);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x3c8U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x388U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0x380U);
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_13_5_is_ext(dcp));
+
+	dcp->hw.s2r_ext = false;
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+}
+
 /*
  * T8103 13.5 resume must power-cycle domains on a refused sleep (!real), skip
  * domains_off on a real sleep, restore both T8020 DARTs before starting RTKit,
@@ -1528,6 +1571,7 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6000_layout),
 	KUNIT_CASE(dcp_s2r_pipe_off_since_start),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
+	KUNIT_CASE(dcp_s2r_t8112_13_5_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_suspend_missing_dcp_dart),
