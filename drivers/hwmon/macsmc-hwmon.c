@@ -1287,6 +1287,11 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 
 	guard(mutex)(&hwmon->fan.lock);
 
+	/* Even while hot: the guard hands the fans back to what is still requested. */
+	for (i = 0; !permille && i < hwmon->fan.count; i++)
+		if (!manual_only || hwmon->fan.fans[i].manual_control)
+			hwmon->fan.fans[i].gpu_permille = 0;
+
 	if (hwmon->fan.guard_hot)
 		return permille ? -ENODEV : 0;
 	if (permille && hwmon->fan.stopped)
@@ -1301,8 +1306,6 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		if (manual_only && !fan->manual_control)
 			continue;
 
-		if (!permille)
-			fan->gpu_permille = 0;
 		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
 			continue;
 
