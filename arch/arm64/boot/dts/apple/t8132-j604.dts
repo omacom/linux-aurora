@@ -902,29 +902,11 @@
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 /*
- * J604 CLPC per-cluster all-core and sustained CPU-rail limits (applied
- * outside the low-power platform profile, i.e. balanced and performance on
- * both AC and battery; J604 has no High Power mode):
- * - P-cluster all-core ceiling 3936 MHz, sustained floor 3096 MHz.
- * - E-cluster ceiling 2808 MHz only while E is near saturation and P-cores
- *   are busy across the 100 ms window (avoiding the 2892 MHz power cliff
- *   while leaving E-only and partial-E workloads uncapped).
- * - Sustained CPU power target 13.5 W summed across the CPU cluster rails
- *   (PP0b P-cluster + PPbb E-cluster, excluding GPU PP1b and display).
- * - Wiring apple,smc also enables the existing low-power SMC PHPC power
- *   budgeting loop whenever the boot loader passes Low Power mode values.
+ * No board CPU limits: this Mac has a fan, and the SMC appears to set its speed
+ * from the power the SoC draws. The low-power profile holds PHPC at the boot
+ * loader's apple,low-power-mw, as on the J614s and J773g.
  */
-&cpufreq_e {
-	apple,slow-cluster-busy-max-mhz = <2808>;
-};
-
-&cpufreq_p {
-	apple,all-core-frequency-max-mhz = <3936>;
-	apple,sustained-frequency-min-mhz = <3096>;
-};
-
 &clpc {
 	apple,smc = <&smc>;
-	apple,sustained-power-key-ids = "PP0b", "PPbb";
-	apple,sustained-power-mw = <13500>;
+	apple,power-key-id = "PHPC";
 };
