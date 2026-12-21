@@ -383,11 +383,17 @@
 	status = "okay";
 };
 
+&smc_gpio_low {
+	apple,output-templates = <0xe 0x00800000>, <0x1c 0x00010000>;
+	apple,write-only-outputs = <0x1c>;
+};
+
 &mtp_hid {
 	/* SMC key gp1c powers the trackpad analog front end. */
-	apple,afe-smc = <&smc>;
+	apple,afe-reset-gpios = <&smc_gpio_low 0x1c GPIO_ACTIVE_HIGH>;
 
 	mtp_mt: multi-touch {
+		apple,power-method = <2>;
 	};
 
 	keyboard: keyboard {
