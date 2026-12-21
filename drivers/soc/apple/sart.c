@@ -551,6 +551,22 @@ void apple_sart_restore_early(struct apple_sart *sart)
 EXPORT_SYMBOL_GPL(apple_sart_restore_early);
 
 /*
+ * After apple_sart_save_now(), when the sleep aborted before its coprocessor
+ * powered off or gated the SART: drop the early snapshot without touching
+ * live hardware so a later suspend snapshots the current entries.
+ */
+void apple_sart_discard_early(struct apple_sart *sart)
+{
+	unsigned long irqflags;
+
+	spin_lock_irqsave(&sart->lock, irqflags);
+	sart->saved_early = false;
+	sart->early_pending = false;
+	spin_unlock_irqrestore(&sart->lock, irqflags);
+}
+EXPORT_SYMBOL_GPL(apple_sart_discard_early);
+
+/*
  * After apple_sart_save_now() across a driver-initiated power cycle (such as s2idle
  * ANS power-off): write all saved entries back, including bootloader-protected ones,
  * and mark the snapshot valid for apple_sart_replay().
@@ -752,8 +768,25 @@ static int apple_sart_restore_noirq(struct device *dev)
 	return 0;
 }
 
+static void apple_sart_complete(struct device *dev)
+{
+	struct apple_sart *sart = dev_get_drvdata(dev);
+	unsigned long irqflags;
+
+	/*
+	 * An early snapshot belongs only to the suspend cycle that took it.
+	 * If that suspend aborted before suspend_late(), clear saved_early so
+	 * a later suspend does not skip reading live registers; keep
+	 * early_pending intact for consumers that restore asynchronously.
+	 */
+	spin_lock_irqsave(&sart->lock, irqflags);
+	sart->saved_early = false;
+	spin_unlock_irqrestore(&sart->lock, irqflags);
+}
+
 static const struct dev_pm_ops apple_sart_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_sart_suspend_late, NULL)
+	.complete = pm_sleep_ptr(apple_sart_complete),
 	.resume_noirq = pm_sleep_ptr(apple_sart_resume_noirq),
 	.thaw_noirq = pm_sleep_ptr(apple_sart_resume_noirq),
 	.restore_noirq = pm_sleep_ptr(apple_sart_restore_noirq),
