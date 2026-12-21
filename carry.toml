@@ -80,3 +80,9 @@ commits = ["ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"]
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
 upstream = "cherry-picked from 2de980335244 onto rtb-1 e5ad5200035c; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
 
+[[carry]]
+pr = "aurora-silicon/linux#5721"
+commit = "4ff4c0b035a80a2908d15a679b96f95f4581a43b"
+commits = ["6693d3ab9fea6b85963e5df2028dcf149ffef53a", "4ff4c0b035a80a2908d15a679b96f95f4581a43b"]
+why = "External HDMI 2.0 HDR (all Apple Silicon Macs): fall back to 12-bit YCbCr 4:2:2 (YCBCR422 / YCBCR422_HDMI) for PQ HDR when no <= max_bpc mode exists and Wayland compositors cap max_bpc at 10 (or 11), keeping SDR, HLG, DisplayPort 4:2:2, and max_bpc < 10 strictly capped"
+note = "applies cleanly onto carry/aurora-7.3.0-22-cand (eadb835e3c4c) and integration/aurora-7.3 (119e433a2555); retires automatically on the intake sync that includes #5721's merge"
