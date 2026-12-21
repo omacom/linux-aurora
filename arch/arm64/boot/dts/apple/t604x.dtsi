@@ -1439,7 +1439,7 @@
 		status = "disabled";
 
 		mtp_hid: input@0 {
-			compatible = "apple,t6041-dockchannel-hid", "apple,dockchannel-hid";
+			compatible = "apple,dockchannel-hid";
 			reg = <0x0000 0x1000>,
 			      <0x4000 0x1000>,
 			      <0x8000 0x1000>,
