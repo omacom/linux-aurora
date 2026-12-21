@@ -2565,6 +2565,21 @@ static void cd321x_complete(struct tps6598x *tps)
 		if (ret)
 			cd321x->pm.setup_pending = true;
 	}
+	/*
+	 * A port controller can come back from deep sleep or cold resume with
+	 * INT_MASK1 cleared while still answering SSPS S0. With INT_MASK1 zero
+	 * no plug or reset interrupt can ever fire, so check the mask on full
+	 * wakes and schedule setup recovery whenever it differs or cannot be
+	 * read.
+	 */
+	if (cd321x->pm.phase == CD321X_PM_PREPARED && tps->regmap &&
+	    !cd321x->pm.setup_pending && !pm_dark_wake()) {
+		u64 mask;
+
+		if (tps6598x_read64(tps, TPS_REG_INT_MASK1, &mask) ||
+		    mask != cd321x_irq_mask(tps))
+			cd321x->pm.setup_pending = true;
+	}
 	cd321x->ssps_s3_sent = false;
 	/*
 	 * A link still down from an earlier sleep isn't cut again, so it stays pending. A dark

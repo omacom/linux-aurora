@@ -18,6 +18,7 @@
 #include "tps6598x.h"
 
 #define TEST_REG_INT_EVENT1	0x14
+#define TEST_REG_INT_MASK1	0x16
 #define TEST_REG_INT_CLEAR1	0x18
 #define TEST_REG_STATUS		0x1a
 #define TEST_REG_POWER_STATUS	0x3f
@@ -104,6 +105,7 @@ struct cd321x_mux_test_phy {
 struct cd321x_mux_test {
 	struct cd321x cd;
 	u64 latched;
+	u64 int_mask;
 	u32 status;
 	u32 data_status;
 	u16 pwr_status;
@@ -138,6 +140,9 @@ static int cd321x_mux_test_read(void *context, const void *reg, size_t reg_size,
 	case TEST_REG_INT_EVENT1:
 		memcpy(val, &t->latched, min(val_size, sizeof(t->latched)));
 		break;
+	case TEST_REG_INT_MASK1:
+		memcpy(val, &t->int_mask, min(val_size, sizeof(t->int_mask)));
+		break;
 	case TEST_REG_STATUS:
 		memcpy(val, &t->status, min(val_size, sizeof(t->status)));
 		break;
@@ -161,6 +166,9 @@ static int cd321x_mux_test_write(void *context, const void *data, size_t count)
 	if (buf[0] == TEST_REG_INT_CLEAR1) {
 		memcpy(&clear, buf + 1, min(count - 1, sizeof(clear)));
 		t->latched &= ~clear;
+	} else if (buf[0] == TEST_REG_INT_MASK1) {
+		t->int_mask = 0;
+		memcpy(&t->int_mask, buf + 1, min(count - 1, sizeof(t->int_mask)));
 	}
 
 	return 0;
@@ -330,6 +338,7 @@ static struct cd321x_mux_test *cd321x_mux_test_setup(struct kunit *test, bool tr
 	mutex_init(&t->cd.tps.lock);
 	t->cd.tps.dev = dev;
 	t->cd.tps.data = tipd_hw_variants[TIPD_VARIANT_CD321X];
+	t->int_mask = t->cd.tps.data->irq_mask1;
 	t->cd.tps.regmap = devm_regmap_init(dev, &cd321x_mux_test_bus, t,
 					    &tps6598x_regmap_config);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->cd.tps.regmap);
