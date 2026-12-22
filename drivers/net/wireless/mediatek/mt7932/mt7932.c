@@ -52,6 +52,56 @@ bool mt_rf_allowed(struct mt7932 *m)
 	       !READ_ONCE(m->hif_suspended);
 }
 
+/*
+ * response_lock held. RF is closed only for a regulatory pass that is queued
+ * or running, including the first one after a load: it ends by itself, within
+ * seconds, and calls mt_rf_settled(). A pass that failed doesn't settle.
+ */
+bool mt_rf_settling(struct mt7932 *m)
+{
+	lockdep_assert_held(&m->response_lock);
+	return m->reg_pending && m->interface_registered && m->interface_up &&
+	       !m->stopping && !m->policy_failed && !m->link_failed &&
+	       !m->cal_state.error && !READ_ONCE(m->hif_suspended) && !m->idle.requested &&
+	       !m->reg_retryable &&
+	       !(m->policy_choice.error &&
+		 m->policy_choice.generation == m->reg_generation);
+}
+
+/*
+ * command_mutex held, at the end of a regulatory pass. Start what was asked
+ * for meanwhile, unless another pass is due. After a failed pass both go
+ * ahead as well and report their failure.
+ */
+void mt_rf_settled(struct mt7932 *m)
+{
+	unsigned long flags;
+	bool connect;
+
+	lockdep_assert_held(&m->command_mutex);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (mt_rf_settling(m)) {
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return;
+	}
+	mt_scan_start_held_locked(m, !mt_rf_allowed(m) || !m->bss_active);
+	connect = m->connect_held;
+	if (connect && !m->connect_error && (!mt_rf_allowed(m) || !m->bss_active))
+		m->connect_error = -EIO;
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (!connect)
+		return;
+	/* The connect worker is idle and command_mutex keeps it so. */
+	if (!m->connect_bss)
+		m->connect_bss = mt_connect_find_bss(m);
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (m->connect_held) {
+		m->connect_held = false;
+		schedule_work(&m->connect_work);
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+}
+
 int mt_request_input(struct mt7932 *m, const struct firmware **fw, const char *name)
 {
 	int ret = request_firmware_direct(fw, name, &m->pdev->dev);

@@ -161,7 +161,7 @@ static void mt_missing_policy_admission_retry_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, wiphy);
 	*(struct mt7932 **)wiphy_priv(wiphy) = m;
 	/* Missing policy has not touched hardware. Actual frontend entry points
-	 * must retry that lookup while keeping ordinary RF admission closed.
+	 * must retry that lookup while RF itself stays closed.
 	 */
 	m->rf_ready = false;
 	m->reg_pending = true;
@@ -177,7 +177,8 @@ static void mt_missing_policy_admission_retry_test(struct kunit *test)
 			KUNIT_EXPECT_EQ(test, mt_scan(wiphy, &scan), -EOPNOTSUPP);
 			break;
 		default:
-			KUNIT_EXPECT_EQ(test, mt_connect(wiphy, m->netdev, &connect), -EAGAIN);
+			/* The new lookup is a pass: an empty request fails by itself. */
+			KUNIT_EXPECT_EQ(test, mt_connect(wiphy, m->netdev, &connect), -EINVAL);
 			break;
 		}
 		/* Assert the actual frontend queued recovery before checking that
@@ -845,6 +846,210 @@ static void mt_connect_discover_submit_failure_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, test_bit(0, &m->recovery));
 }
 
+/* A pass is due: nobody has failed it, and nothing else closes RF. */
+static void mt_hold_test_pass(struct mt7932 *m)
+{
+	m->interface_up = true;
+	m->cal_state.active = false;
+	m->reg_generation++;
+	m->reg_pending = true;
+}
+
+/* What the startup worker does at the end of a pass. */
+static void mt_hold_test_pass_end(struct mt7932 *m, int error)
+{
+	unsigned long flags;
+
+	mutex_lock(&m->command_mutex);
+	spin_lock_irqsave(&m->response_lock, flags);
+	m->reg_attempted = m->reg_generation;
+	m->policy_choice.generation = m->reg_generation;
+	m->policy_choice.error = error;
+	if (!error)
+		m->reg_pending = false;
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	mt_rf_settled(m);
+	mutex_unlock(&m->command_mutex);
+}
+
+static struct cfg80211_scan_request *
+mt_hold_test_scan(struct kunit *test, struct mt7932 *m, struct ieee80211_channel *channels,
+		  unsigned int count)
+{
+	struct cfg80211_scan_request *scan;
+	unsigned int i;
+
+	scan = kunit_kzalloc(test, struct_size(scan, channels, count), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, scan);
+	scan->wdev = &m->wdev;
+	scan->wiphy = m->wiphy;
+	scan->n_channels = count;
+	for (i = 0; i < count; i++)
+		scan->channels[i] = &channels[i];
+	return scan;
+}
+
+/* iwd's first scan arrives while the driver still loads the country rules. */
+static void mt_scan_held_for_pass_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct ieee80211_channel channels[] = {
+		{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1 },
+		{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36 },
+	};
+	struct mt7932 *m = ctx->m;
+	struct cfg80211_scan_request *scan = mt_hold_test_scan(test, m, channels, 2);
+
+	mt_hold_test_pass(m);
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_held, scan);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, mt_scan(m->wiphy, scan), -EBUSY);
+
+	/* The pass closes the 2 GHz channel: only 5 GHz is scanned after it. */
+	channels[0].flags = IEEE80211_CHAN_DISABLED;
+	mt_hold_test_pass_end(m, 0);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_held, NULL);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_request, scan);
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 1U);
+	KUNIT_EXPECT_EQ(test, m->scan_band, 2);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 0U);
+}
+
+/* A pass that starts between two batches repeats the scan, once per pass. */
+static void mt_scan_repeated_after_pass_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct ieee80211_channel channels[] = {
+		{ .band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1 },
+		{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36 },
+	};
+	struct mt7932 *m = ctx->m;
+	struct cfg80211_scan_request *scan = mt_hold_test_scan(test, m, channels, 2);
+
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 1U);
+	mt_hold_test_pass(m);
+	m->scan_finished = true;
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_held, scan);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_request, NULL);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 0U);
+
+	mt_hold_test_pass_end(m, 0);
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 2U);
+	KUNIT_EXPECT_EQ(test, m->scan_band, 1);
+	m->scan_finished = true;
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_EQ(test, m->scan_band, 2);
+	m->scan_finished = true;
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 3U);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, ctx->scan_done_aborted);
+}
+
+/* A held scan ends exactly once: by an abort, or with a pass that failed. */
+static void mt_scan_held_ends_once_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct ieee80211_channel channel = {
+		.band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,
+	};
+	struct mt7932 *m = ctx->m;
+	struct cfg80211_scan_request *scan = mt_hold_test_scan(test, m, &channel, 1);
+	unsigned int round;
+
+	for (round = 0; round < 2; round++) {
+		mt_hold_test_pass(m);
+		KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+		if (round)
+			mt_hold_test_pass_end(m, -EIO);
+		else
+			mt_abort_scan(m->wiphy, &m->wdev);
+		mt_scan_finish_work(&m->scan_finish_work);
+		KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, round + 1);
+		KUNIT_EXPECT_TRUE(test, ctx->scan_done_aborted);
+		KUNIT_EXPECT_PTR_EQ(test, m->scan_held, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, m->scan_request, NULL);
+	}
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->cancel_cmds, 0U);
+	/* The pass has failed: a new scan is refused as before. */
+	KUNIT_EXPECT_EQ(test, mt_scan(m->wiphy, scan), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 2U);
+}
+
+static unsigned int mt_hold_connects;
+
+static void mt_hold_test_connect_work(struct work_struct *work)
+{
+	mt_hold_connects++;
+}
+
+/* iwd's only connect arrives during a pass that its scan's beacons caused. */
+static void mt_connect_held_for_pass_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	static const u8 pmk[32] = { 1 };
+	struct cfg80211_connect_params params = {
+		.ssid = "test", .ssid_len = 4, .privacy = true,
+		.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM,
+		.crypto = {
+			.wpa_versions = NL80211_WPA_VERSION_2,
+			.cipher_group = WLAN_CIPHER_SUITE_CCMP,
+			.n_ciphers_pairwise = 1,
+			.ciphers_pairwise = { WLAN_CIPHER_SUITE_CCMP },
+			.n_akm_suites = 1,
+			.akm_suites = { WLAN_AKM_SUITE_PSK },
+			.psk = pmk,
+		},
+	};
+	struct mt7932 *m = ctx->m;
+	unsigned int round;
+
+	INIT_WORK(&m->connect_work, mt_hold_test_connect_work);
+	INIT_WORK(&m->disconnect_work, mt_scan_fail_noop_work);
+	init_completion(&m->disconnect_done);
+	mt_hold_connects = 0;
+	for (round = 0; round < 3; round++) {
+		mt_hold_test_pass(m);
+		m->connecting = false;
+		m->disconnecting = false;
+		KUNIT_ASSERT_EQ(test, mt_connect(m->wiphy, m->netdev, &params), 0);
+		KUNIT_EXPECT_TRUE(test, m->connect_held);
+		KUNIT_EXPECT_EQ(test, mt_connect(m->wiphy, m->netdev, &params), -EBUSY);
+		/* The pass itself must not cancel what waits for it. */
+		mt_disconnect_for_pass(m);
+		flush_work(&m->connect_work);
+		KUNIT_EXPECT_TRUE(test, m->connect_held);
+		KUNIT_EXPECT_EQ(test, m->connect_error, 0);
+		KUNIT_EXPECT_EQ(test, mt_hold_connects, round);
+		switch (round) {
+		case 0:
+			mt_hold_test_pass_end(m, 0);
+			break;
+		case 1:
+			mt_hold_test_pass_end(m, -EIO);
+			break;
+		default:
+			mt_disconnect(m->wiphy, m->netdev, WLAN_REASON_DEAUTH_LEAVING);
+			break;
+		}
+		flush_work(&m->connect_work);
+		/* The worker runs once and reports the one result. */
+		KUNIT_EXPECT_EQ(test, mt_hold_connects, round + 1);
+		KUNIT_EXPECT_FALSE(test, m->connect_held);
+		KUNIT_EXPECT_EQ(test, m->connect_error,
+				round == 0 ? 0 : round == 1 ? -EIO : -ECANCELED);
+	}
+	m->connecting = false;
+	cancel_work_sync(&m->connect_work);
+	cancel_work_sync(&m->disconnect_work);
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
@@ -862,6 +1067,10 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_scan_batch_submit_failure_test),
 	KUNIT_CASE(mt_scan_empty_abort_no_retire_test),
 	KUNIT_CASE(mt_connect_discover_submit_failure_test),
+	KUNIT_CASE(mt_scan_held_for_pass_test),
+	KUNIT_CASE(mt_scan_repeated_after_pass_test),
+	KUNIT_CASE(mt_scan_held_ends_once_test),
+	KUNIT_CASE(mt_connect_held_for_pass_test),
 	{}
 };
 
