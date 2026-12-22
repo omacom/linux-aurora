@@ -320,8 +320,16 @@ static void apple_gpio_irq_mask(struct irq_data *data)
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(data);
 	struct apple_gpio_pinctrl *pctl = gpiochip_get_data(gc);
 
-	apple_gpio_set_reg(pctl, data->hwirq, apple_gpio_mode_mask(),
-			   FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF));
+	/*
+	 * Always write, even if the cache already has the interrupt off. A firmware-driven sleep
+	 * saves the pins before the devices suspend and puts them back behind the regmap: a level
+	 * interrupt masked in between is live again in the pin while the cache still says off.
+	 * With the write skipped it would fire forever.
+	 */
+	if (pctl->touched)
+		set_bit(data->hwirq, pctl->touched);
+	regmap_write_bits(pctl->map, REG_GPIO(data->hwirq), apple_gpio_mode_mask(),
+			  FIELD_PREP(REG_GPIOx_MODE, REG_GPIOx_IN_IRQ_OFF));
 	gpiochip_disable_irq(gc, data->hwirq);
 }
 
