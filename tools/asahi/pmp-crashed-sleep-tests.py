@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""A crashed PMP refuses deep sleep, and only deep sleep.
+"""A crashed PMP turns a deep sleep into a light one, or refuses it when it's too late.
 
-The crash hook, the PM notifier and the late suspend callback are extracted from
-pmp-export.c; the PM core, the firmware and the locks are stubs. Each mutation
-must fail the same checks.
+The crash hook, the veto, its registration and the late suspend callback are
+extracted from pmp-export.c; the sleep driver, the firmware and the locks are
+stubs. Each mutation must fail the same checks.
 """
 from pathlib import Path
 import subprocess
@@ -34,35 +34,27 @@ typedef uint32_t u32;
 struct device { int unused; };
 struct notifier_block { int unused; };
 struct apple_pmp_commit_stop { size_t count; };
-enum { PM_HIBERNATION_PREPARE = 1, PM_POST_HIBERNATION, PM_SUSPEND_PREPARE, PM_POST_SUSPEND,
-       PM_POST_RESTORE = 6 };
-#define NOTIFY_DONE 0
-#define notifier_from_errno(e) (e)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define guard(x) (void)
 #define scoped_guard(...)
-#define dev_warn(dev, ...) ((void)(dev), warnings++)
+#define dev_warn(dev, ...) ((void)(dev))
 #define dev_err(dev, ...) ((void)(dev))
 #define dev_info(dev, ...) ((void)(dev))
 #define dev_err_probe(dev, e, ...) ((void)(dev), (e))
-static int warnings, idled;
-static bool s2idle, no_platform, via_firmware = true;
-static struct device pmp, *pmp_device = &pmp;
-static const void *pmp_data = &pmp;
+static int idled, notifiers, veto_ret;
+static bool via_firmware = true;
+static struct device pmp, *pmp_device;
+static const void *pmp_data;
+static struct notifier_block apple_pmp_pm_nb;
+static bool (*vetoes)(struct device *dev);
+static int devm_apple_sleep_deep_veto(struct device *d, bool (*v)(struct device *dev))
+{ (void)d; if (veto_ret) return veto_ret; vetoes = v; return 0; }
+static void register_pm_notifier(struct notifier_block *nb) { (void)nb; notifiers++; }
 static bool pmp_asleep, pmp_restore_failed, pmp_crashed;
 static int pmp_lock;
 static struct apple_pmp_commit_stop pmp_commit;
-static bool pm_suspend_default_s2idle(void) { return s2idle; }
-static bool pm_suspend_no_platform(void) { return no_platform; }
 static bool pm_suspend_via_firmware(void) { return via_firmware; }
-static bool pm_hibernate_restored_cold(void) { return false; }
-static struct device *pmp_dart(struct device *d) { return d; }
-static void put_device(struct device *d) { (void)d; }
-static int apple_dart_display_restore(struct device *d) { (void)d; return 0; }
-static void apple_dart_display_unpowered(struct device *d) { (void)d; }
-static void apple_pmp_fail_restore(const void *d, int e) { (void)d; (void)e; }
-static int apple_pmp_restore(const void *d) { (void)d; return 0; }
 static void apple_pmp_report_wake(struct device *d, bool l) { (void)d; (void)l; }
 static void apple_pmp_report_sleep(struct device *d, bool c) { (void)d; (void)c; }
 static bool apple_pmp_stop_late(struct device *d) { (void)d; return false; }
@@ -78,42 +70,42 @@ static int apple_pmp_sleep_prepare(const void *d, struct apple_pmp_commit_stop *
 CHECKS = r"""
 int main(void)
 {
-	struct notifier_block nb;
+	/* No veto, no PMP: the probe fails, and nothing is left registered. */
+	veto_ret = -ENOMEM;
+	assert(apple_pmp_register(&pmp, &pmp) == -ENOMEM && !pmp_data && !pmp_device && !notifiers);
+	veto_ret = 0;
+	assert(apple_pmp_register(&pmp, &pmp) == 0 && pmp_data && pmp_device && notifiers == 1);
 
-	/* Healthy: nothing refused. */
-	assert(apple_pmp_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
+	/* Healthy: deep sleep is allowed, and the PMP idles for it. */
+	assert(vetoes && !vetoes(&pmp));
 	assert(apple_pmp_suspend_late(&pmp) == 0 && idled == 1 && pmp_asleep);
 	pmp_asleep = false;
 
-	/* Crashed in the dark wake: the notifier doesn't run again, the late callback refuses. */
+	/* Crashed in the dark wake: the veto isn't asked again, the late callback refuses. */
 	apple_pmp_firmware_crashed();
 	assert(apple_pmp_suspend_late(&pmp) == -EIO && idled == 1 && !pmp_asleep);
 
-	/* The next deep sleep is refused at once, and says so. */
-	assert(apple_pmp_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL) == -EBUSY && warnings == 1);
-	pmp_device = NULL;
-	assert(apple_pmp_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL) == -EBUSY && warnings == 1);
-	pmp_device = &pmp;
-
-	/* The end of a sleep, suspend-to-idle and the core's own tests aren't. */
-	assert(apple_pmp_pm_notify(&nb, PM_POST_SUSPEND, NULL) == NOTIFY_DONE);
-	s2idle = true;
-	assert(apple_pmp_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
+	/* Every later deep sleep is vetoed, and the light one in its place goes through. */
+	assert(vetoes(&pmp) && vetoes(&pmp));
 	via_firmware = false;
 	assert(apple_pmp_suspend_late(&pmp) == 0 && idled == 1);
-	s2idle = false;
-	no_platform = true;
-	assert(apple_pmp_pm_notify(&nb, PM_SUSPEND_PREPARE, NULL) == NOTIFY_DONE);
+
+	/* Crashed between its start and the registration: still known. */
+	pmp_data = NULL;
+	assert(apple_pmp_register(&pmp, &pmp) == 0 && vetoes(&pmp));
 	return 0;
 }
 """
 
 MUTATIONS = {
     "crash not recorded": ("WRITE_ONCE(pmp_crashed, true)", "(void)0"),
-    "notifier doesn't refuse": ("return notifier_from_errno(-EBUSY)", "return NOTIFY_DONE"),
-    "s2idle refused too": ("!pm_suspend_default_s2idle() && ", ""),
-    "refused after the sleep": ("action == PM_SUSPEND_PREPARE && ", ""),
+    "veto never given": ("return READ_ONCE(pmp_crashed)", "return false"),
+    "veto always given": ("return READ_ONCE(pmp_crashed)", "return true"),
+    "veto not registered": ("devm_apple_sleep_deep_veto(dev, apple_pmp_vetoes_deep)", "0"),
+    "failed registration left behind": ("pmp_data = NULL;", ""),
+    "crash forgotten at registration": ("pmp_data = data;", "pmp_data = data; pmp_crashed = false;"),
     "late callback doesn't check": ("if (READ_ONCE(pmp_crashed))", "if (0)"),
+    "light sleep refused too": ("if (!pm_suspend_via_firmware())\n\t\treturn 0;", ""),
 }
 
 
@@ -126,7 +118,8 @@ def passes(code, tmp):
 
 def main():
     code = (function("void apple_pmp_firmware_crashed(") +
-            function("static int apple_pmp_pm_notify(") +
+            function("static bool apple_pmp_vetoes_deep(") +
+            function("int apple_pmp_register(") +
             function("static int apple_pmp_suspend_late("))
     with tempfile.TemporaryDirectory(prefix="pmp-crashed-") as directory:
         tmp = Path(directory)

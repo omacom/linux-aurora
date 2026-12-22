@@ -36,6 +36,15 @@ void apple_pmp_firmware_crashed(void)
 }
 
 /*
+ * A crashed PMP can't take part in a deep sleep: on T6050 the next one after a crash reset the
+ * SoC. Suspend-to-idle leaves the PMP alone, so the sleep goes there instead.
+ */
+static bool apple_pmp_vetoes_deep(struct device *dev)
+{
+	return READ_ONCE(pmp_crashed);
+}
+
+/*
  * After a hibernation restore the boot loader has cold-restarted the PMP
  * (image resident in PMS_SRAM, ASC CPU halted) and nothing replays the
  * probe-time bring-up, so the firmware stays down (the display gate and
@@ -67,19 +76,6 @@ static struct device *pmp_dart(struct device *pmp)
 static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 			       void *unused)
 {
-	/*
-	 * A crashed PMP can't take part in a deep sleep: on T6050 the next one after a crash
-	 * reset the SoC. Refuse it here, before tasks freeze and devices suspend, so nothing
-	 * has to be brought back. Suspend-to-idle leaves the PMP alone and stays available.
-	 */
-	if (action == PM_SUSPEND_PREPARE && READ_ONCE(pmp_crashed) &&
-	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform()) {
-		guard(mutex)(&pmp_lock);
-		if (pmp_device)
-			dev_warn(pmp_device,
-				 "firmware has crashed: deep sleep refused until a reboot\n");
-		return notifier_from_errno(-EBUSY);
-	}
 	if (action == PM_HIBERNATION_PREPARE) {
 		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
 		scoped_guard(mutex, &pmp_lock) {
@@ -134,13 +130,21 @@ static struct notifier_block apple_pmp_pm_nb = {
 
 int apple_pmp_register(struct device *dev, const void *data)
 {
+	int ret;
+
 	scoped_guard(mutex, &pmp_lock) {
 		if (pmp_data)
 			return -EBUSY;
 		pmp_data = data;
 		pmp_device = dev;
 		pmp_restore_failed = false;
-		WRITE_ONCE(pmp_crashed, false);
+	}
+	ret = devm_apple_sleep_deep_veto(dev, apple_pmp_vetoes_deep);
+	if (ret) {
+		guard(mutex)(&pmp_lock);
+		pmp_data = NULL;
+		pmp_device = NULL;
+		return ret;
 	}
 	/*
 	 * Outside pmp_lock: the notifier chain's lock is taken around the

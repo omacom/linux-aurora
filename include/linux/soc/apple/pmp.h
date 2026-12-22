@@ -35,7 +35,7 @@ static inline int apple_pmp_t602x_agx_vote(bool enable)
 bool apple_pmp_keep_bound(void);
 int apple_pmp_register(struct device *dev, const void *data);
 void apple_pmp_unregister(const void *data);
-/* The firmware crashed: deep sleep is refused from now on. Any context. */
+/* The firmware crashed: no deep sleep from now on. Any context. */
 void apple_pmp_firmware_crashed(void);
 int apple_pmp_send_power_command(const void *data, u8 command,
 				u16 device_id, u32 enabled);

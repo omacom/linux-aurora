@@ -137,6 +137,8 @@ int main(void) {
               'static inline void apple_sleep_coproc_set_ready(struct device *d, bool r) { assert(!"no system sleep here"); }\n'
               'static inline bool apple_sleep_coproc_stopped(struct device *d) { assert(!"no system sleep here"); return false; }\n'
               'static inline bool apple_sleep_commit_stops_coprocs(void) { assert(!"no system sleep here"); return false; }\n'
+              'static inline int devm_apple_sleep_deep_veto(struct device *d, bool (*v)(struct device *))\n'
+              '{ (void)d; (void)v; return 0; }\n'
               'static inline bool apple_sleep_dry_run(void) { assert(!"no system sleep here"); return false; }\n'
               'static inline int apple_sleep_coproc_wake_error(struct device *d) { assert(!"no system sleep here"); return -EIO; }\n')
         write(tmp, 'linux/soc/apple/pmp-display.h', '#include <stdbool.h>\nbool apple_pmp_display_retained_board(void);\n')
@@ -155,6 +157,7 @@ int main(void) {
 #include <string.h>
 #include <linux/types.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 enum dl_dev_state { DL_DEV_NO_DRIVER, DL_DEV_DRIVER_BOUND, DL_DEV_UNBINDING };
 struct dev_links_info { enum dl_dev_state status; };
 struct device_node { int id; };
