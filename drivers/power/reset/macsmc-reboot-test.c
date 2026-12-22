@@ -734,11 +734,20 @@ struct macsmc_restart_order_case {
 };
 
 static const struct macsmc_restart_order_case macsmc_restart_order_cases[] = {
-	{ "t6040", "apple,t6040", true },
-	{ "t6041", "apple,t6041", false },
-	{ "t6050", "apple,t6050", true },
-	{ "t8112", "apple,t8112", false },
-	{ "t8132", "apple,t8132", false },
+	{ "j614s", "apple,j614s", true },
+	{ "j616s", "apple,j616s", true },
+	{ "j714s", "apple,j714s", true },
+	{ "j716s", "apple,j716s", true },
+	{ "k114s", "apple,k114s", true },
+	{ "k116s", "apple,k116s", true },
+	{ "j773s", "apple,j773s", false },
+	{ "j873s", "apple,j873s", false },
+	{ "j614c", "apple,j614c", false },
+	{ "j616c", "apple,j616c", false },
+	{ "j714c", "apple,j714c", false },
+	{ "k114c", "apple,k114c", false },
+	{ "j775d", "apple,j775d", false },
+	{ "j473", "apple,j473", false },
 };
 
 KUNIT_ARRAY_PARAM_DESC(macsmc_restart_order, macsmc_restart_order_cases, name);
