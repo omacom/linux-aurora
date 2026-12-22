@@ -553,8 +553,7 @@ static int t8103_pmp_commit_stop(void *data)
 							  sleep_seq[i].tx, U64_MAX,
 							  sleep_seq[i].reply);
 		} else {
-			ret = apple_rtkit_send_message(p->rtk, sleep_seq[i].ep,
-						       sleep_seq[i].tx, NULL, true);
+			ret = apple_rtkit_polled_send(p->rtk, sleep_seq[i].ep, sleep_seq[i].tx);
 			if (!ret) {
 				ret = apple_rtkit_poll(p->rtk);
 				if (ret > 0)
