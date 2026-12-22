@@ -163,18 +163,27 @@ static int macsmc_power_off(struct sys_off_data *data)
 }
 
 /*
- * On the T6040 and T6050 a watchdog reset is recorded as a crash: the PMU panic
- * count is set at the next boot and iBoot adds the time to its crash list. The
- * fifth ordinary restart in a few minutes then ends on the "needs to be
+ * On the M4 Pro and M5 Pro a watchdog reset is recorded as a crash: the PMU
+ * panic count is set at the next boot and iBoot adds the time to its crash list.
+ * The fifth ordinary restart in a few minutes then ends on the "needs to be
  * reinstalled" screen. A restart through the SMC is not counted.
  *
- * Match the SoC, not the SMC: the T6041 shares "apple,t6041-smc" with the T6040
- * but has not been tested.
+ * Limited to the M4 Pro and M5 Pro laptops. The M4 Max and M5 Max and the
+ * desktops with these SoCs may need it too, but have not been tested.
  */
+static const char * const macsmc_smc_restart_boards[] = {
+	"apple,j614s",
+	"apple,j616s",
+	"apple,j714s",
+	"apple,j716s",
+	"apple,k114s",
+	"apple,k116s",
+	NULL
+};
+
 static bool macsmc_wants_smc_restart(const struct device_node *root)
 {
-	return of_device_is_compatible(root, "apple,t6040") ||
-	       of_device_is_compatible(root, "apple,t6050");
+	return of_device_compatible_match(root, macsmc_smc_restart_boards);
 }
 
 static int macsmc_restart(struct sys_off_data *data)
