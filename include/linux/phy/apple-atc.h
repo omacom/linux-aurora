@@ -31,6 +31,8 @@ struct phy;
  * Otherwise the controller has to be stopped for the sleep.
  */
 int apple_atcphy_sleep_prepare(struct phy *usb2_phy);
+/* Whether it would return 0 now. Takes nothing on. */
+bool apple_atcphy_can_sleep_in_place(struct phy *usb2_phy);
 
 /*
  * After the sleep: 0 if the controller is in D0 and its always-on side kept power, or
@@ -69,6 +71,11 @@ int apple_atcphy_cio_finish(struct phy *phy);
 static inline int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool apple_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	return false;
 }
 
 static inline int apple_atcphy_sleep_result(struct phy *usb2_phy)
@@ -200,6 +207,8 @@ int apple_t6050_phy_usb_sleep(struct device *dev, enum apple_t6050_usb_sleep ste
  * this way now, and the PHY then holds on to that until the finish.
  */
 int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy);
+/* Whether it would return 0 now. Takes nothing on. */
+bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy);
 
 /*
  * Once xHCI has suspended, and before the controller's power domain may go off: USB3 down
@@ -238,6 +247,11 @@ void apple_t6040_atcphy_sleep_finish(struct phy *usb2_phy, bool kept);
 static inline int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	return false;
 }
 
 static inline int apple_t6040_atcphy_sleep_enter(struct phy *usb2_phy)
