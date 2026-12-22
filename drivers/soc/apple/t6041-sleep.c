@@ -1733,29 +1733,6 @@ static void t6041_sleep_end(void)
 		dev_warn(s->dev, "GP PCIe ports %#x didn't come back\n", s->gp_late);
 }
 
-static bool t6041_smc_woke_alone(const struct t6041_sleep *s)
-{
-	u32 smc[WAKE_WORDS] = {};
-	bool any = false;
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(t6041_wake_names); i++) {
-		u32 id = t6041_wake_names[i].id;
-
-		if (strstarts(t6041_wake_names[i].name, "SMC.") && id < WAKE_MAX_ID)
-			smc[id / 32] |= BIT(id % 32);
-	}
-	for (i = 0; i < WAKE_WORDS; i++) {
-		u32 woke = s->wake_status[i] & s->wake_armed[i];
-
-		if (woke & ~smc[i])
-			return false;
-		any |= !!woke;
-	}
-
-	return any;
-}
-
 static const char *t6041_wake_source_name(u32 id)
 {
 	unsigned int i;
@@ -1771,12 +1748,14 @@ static void t6041_sleep_wake(void)
 	struct t6041_sleep *s = t6041_sleep;
 	unsigned int w;
 
+	/*
+	 * Every wake is a full one. A dark wake, for an event of a USB-C port, sleeps again at
+	 * once: the first one on a T6040 ended in a reset, and none has been tried on a T6041.
+	 */
 	apple_sleep_set_smc_woke_alone(false);
 	if (!s || !s->returned)
 		return;
 	s->returned = false;
-
-	apple_sleep_set_smc_woke_alone(t6041_smc_woke_alone(s));
 
 	for (w = 0; w < WAKE_WORDS; w++) {
 		unsigned long bits = s->wake_status[w] & s->wake_armed[w];
