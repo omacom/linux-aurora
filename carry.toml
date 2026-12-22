@@ -75,10 +75,10 @@ upstream = "re-adds 125f0497 FirmwareBuild entry onto rtb-1 e5ad5200035c + t6031
 
 [[carry]]
 pr = "aurora-silicon/linux#7047"
-commit = "fa22949b22b86118e1f28acb4ad8da5f82ce5aed"
-commits = ["17a9b2cbf69b7d44edb83530c50081e311f2d508", "fa22949b22b86118e1f28acb4ad8da5f82ce5aed"]
+commit = "302f47bbfa1ef8c345999238029ec32996796a93"
+commits = ["17a9b2cbf69b7d44edb83530c50081e311f2d508", "fa22949b22b86118e1f28acb4ad8da5f82ce5aed", "302f47bbfa1ef8c345999238029ec32996796a93"]
 why = "Cold-boot M1 Macs (J313 M1 Air, J314s/J316s M1 Pro, J314c/J316c 14\"/16\" M1 Max, J293): board-bounded xart_guard_pins=1, MODULE_INFO(xart_guard_pins_abi/xart_guard_pins_j314c), diag ABI 4 (xart_guard_pins + legacy matching), and fail-closed ownership list/keybag validation (ports omacom/linux-aurora#528 onto 7.3)"
-note = "replaces ours xart-pin-7.3 with upstream PR aurora-silicon/linux#7047 (8/8 CI green including apple-build + KUnit sep); replays cleanly onto rtb-1 eaa4888ea110 with all sleep/SEP carries"
+note = "clean rtb-1 port of upstream PR aurora-silicon/linux#7047 @ 679d1d56385f (8/8 CI green including apple-build + KUnit sep 568/568, restoring Setup::Windows per-entry ignore in Guard::load()); replays cleanly onto rtb-1 eaa4888ea110 with all sleep/SEP carries"
 
 [[carry]]
 pr = "aurora-silicon/linux#6639"
