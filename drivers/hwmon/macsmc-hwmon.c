@@ -1353,8 +1353,9 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (!ret)
 		ret = macsmc_hwmon_fan_manual(hwmon, fan, true);
 	if (!ret) {
-		/* Userspace takes the fan over from a kernel policy. */
+		/* Userspace takes the fan over from a kernel policy, and its ramp ends. */
 		fan->kernel = false;
+		fan->ramp_permille = 0;
 		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, clamp(val, min, max));
 		if (ret >= 0) {
 			fan->lease_until = jiffies + macsmc_hwmon_lease_jiffies();

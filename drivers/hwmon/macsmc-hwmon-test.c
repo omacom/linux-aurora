@@ -1643,6 +1643,35 @@ static void macsmc_fan_test_ramp_after_hold(struct kunit *test)
 	}
 }
 
+/* A userspace target ends the ramp: nothing of it is left when its lease runs out. */
+static void macsmc_fan_test_ramp_user_lease(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	for (int held = 0; held < 2; held++) {
+		int target_writes;
+
+		if (held) {
+			/* The kernel's request ends while userspace has the fans. */
+			dev_set_drvdata(&dev, &t->hwmon);
+			KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 1000, 0), 5777);
+		} else {
+			fan_test_ramping(test, t, &dev);
+		}
+		for (int i = 0; i < 2; i++)
+			KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, i, 2500), 0);
+		if (held)
+			KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+		target_writes = t->target_writes;
+		for (int i = 0; i < 2; i++)
+			t->fans[i].lease_until = jiffies - 1;
+		fan_test_run_retry(t);
+		KUNIT_EXPECT_EQ(test, t->target_writes, target_writes);
+		fan_test_released(test, t);
+	}
+}
+
 /* A failed relock write leaves unlocked set so the next release retries. */
 static void macsmc_fan_test_relock_write_fails(struct kunit *test)
 {
@@ -3478,6 +3507,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_ramp_suspend_veto),
 	KUNIT_CASE(macsmc_fan_test_ramp_user_release),
 	KUNIT_CASE(macsmc_fan_test_ramp_after_hold),
+	KUNIT_CASE(macsmc_fan_test_ramp_user_lease),
 	KUNIT_CASE(macsmc_fan_test_relock_write_fails),
 	KUNIT_CASE(macsmc_fan_test_relock_readback_fails),
 	KUNIT_CASE_SLOW(macsmc_fan_test_relock_timeout),
