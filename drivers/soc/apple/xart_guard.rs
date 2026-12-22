@@ -995,12 +995,18 @@ impl<F: ListFile> Guard<F> {
             return Err(EFBIG);
         }
         let mut consumed = false;
+        let mut torn = 0usize;
         let mut entry = [0u8; ENTRY_SIZE];
         for i in 0..whole {
             file.read_exact((i * ENTRY_SIZE) as u64, &mut entry)?;
             match decode(&entry) {
                 Some(key) if !self.owned.contains(&key) => self.owned.push(key, GFP_KERNEL)?,
                 Some(_) => {}
+                // Warm-attach Macs never use persistent pins; ignore unreadable
+                // entries per-entry so one damaged entry does not drop Linux's
+                // rest of the list. It still counts towards MAX_ENTRIES and
+                // `loaded_entries`, so may_retry_create sees the list as it is.
+                None if self.setup == Setup::Windows => torn += 1,
                 None if i == 0 && entry == setup_consumed() => self.legacy_setup = true,
                 None if i == 0 && entry == cold_setup_consumed() => consumed = true,
                 None => match parse(ENTRY_MAGIC, &entry) {
@@ -1019,11 +1025,14 @@ impl<F: ListFile> Guard<F> {
                             self.add_pin(key);
                         }
                     }
-                    // A damaged complete entry could hide a pin. Trust
-                    // neither later commits nor ownership without it.
+                    // A damaged complete entry could hide a pin on a cold-boot
+                    // Mac. Trust neither later commits nor ownership without it.
                     _ => return Err(EINVAL),
                 },
             }
+        }
+        if torn != 0 {
+            pr_warn_ratelimited!("xART guard: ignored {} unreadable list entries\n", torn);
         }
         if size % ENTRY_SIZE as u64 != 0 {
             self.legacy_setup = false;
@@ -3050,6 +3059,59 @@ mod tests {
         assert_eq!(write(&mut guard, &pinned), Ok(()));
         assert_eq!(write(&mut guard, &other), Err(EPERM));
         assert_eq!(write(&mut guard, &late), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_middle_entry_ignored_under_windows() -> Result<()> {
+        let first = session(1);
+        let damaged_key = session(2);
+        let second = session(3);
+        let created = session(4);
+
+        let mut flipped = encode(&damaged_key);
+        flipped[9] ^= 1;
+        let zeroed = [0u8; ENTRY_SIZE];
+
+        for bad in [flipped, zeroed] {
+            let mut list = KVec::new();
+            list.extend_from_slice(&encode(&first), GFP_KERNEL)?;
+            list.extend_from_slice(&bad, GFP_KERNEL)?;
+            list.extend_from_slice(&encode(&second), GFP_KERNEL)?;
+            let bytes = RefCell::new(list);
+
+            // Cold-boot setups fail the entire list on any damaged complete
+            // entry because it could hide a pin.
+            for cold_setup in [Setup::PinOne, Setup::Refuse] {
+                let mut guard =
+                    pinning(1, &[first, damaged_key, second], &bytes, cold_setup)?;
+                assert!(!guard.list_loaded());
+                assert_eq!(guard.listed_at_load(), None);
+                assert_eq!(guard.check(&first, true), Err(EPERM));
+                assert_eq!(guard.check(&second, true), Err(EPERM));
+                assert_eq!(guard.check(&created, true), Err(ENOENT));
+            }
+
+            // Warm-attach default (Setup::Windows): ignore only the damaged
+            // middle entry; intact owned records stay writable and new records
+            // can still be adopted.
+            let mut guard = Guard::with_file(
+                1,
+                keys(&[first, damaged_key, second])?,
+                Ok(mem(&bytes)),
+            );
+            assert!(guard.list_loaded());
+            assert_eq!(guard.listed_at_load(), Some(3));
+            assert_eq!(guard.check(&first, true), Ok(()));
+            assert_eq!(guard.check(&second, true), Ok(()));
+            assert_eq!(guard.check(&damaged_key, true), Err(EPERM));
+            assert_eq!(guard.check(&created, true), Ok(()));
+            assert_eq!(guard.listed_now(), Some(4));
+            assert_eq!(
+                listed(&bytes).as_slice(),
+                &[Some(first), None, Some(second), Some(created)]
+            );
+        }
         Ok(())
     }
 }
