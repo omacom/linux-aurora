@@ -8,9 +8,11 @@
  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
  */
 
+#include <linux/blkdev.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/file.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -664,10 +666,15 @@ static int dwc3_apple_t6050_sleep(struct dwc3_apple *appledwc, enum apple_t6050_
  * freezer, so no USB device goes away under a mounted file system, and no driver's teardown
  * runs inside the PM notifier chain. Called without the glue lock, as the T6040 prepare is.
  */
-static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
+static bool dwc3_apple_t6050_can_keep(struct dwc3_apple *appledwc)
 {
 	return READ_ONCE(t6050_sleep_keep) && !appledwc->fixed_hub && appledwc->role_sw &&
-	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s") &&
+	       appledwc->hw->ss_port && of_machine_is_compatible("apple,j714s");
+}
+
+static bool dwc3_apple_t6050_prepare(struct dwc3_apple *appledwc)
+{
+	return dwc3_apple_t6050_can_keep(appledwc) &&
 	       !dwc3_apple_t6050_sleep(appledwc, APPLE_T6050_USB_SLEEP_PREPARE);
 }
 
@@ -2359,6 +2366,54 @@ static struct usb_gadget *dwc3_apple_sleep_gadget_back(struct dwc3_apple *appled
 	return appledwc->dwc.gadget;
 }
 
+/*
+ * Whether a disk somewhere below @dev is in use: a mount, LUKS, LVM and a program that has
+ * it open all count. One that is only attached does not.
+ */
+static int dwc3_apple_disk_in_use(struct device *dev, void *data)
+{
+#ifdef CONFIG_BLOCK
+	/* disk_type is not exported */
+	if (dev->type && dev->type->name && !strcmp(dev->type->name, "disk") &&
+	    disk_openers(dev_to_disk(dev)))
+		return 1;
+#endif
+	return device_for_each_child(dev, NULL, dwc3_apple_disk_in_use);
+}
+
+/*
+ * Asked before a deep sleep starts. If dwc3_apple_sleep_prepare_work() would stop the host,
+ * a disk in use on it is gone for good, and what was still being written to it is lost.
+ * Suspend-to-idle leaves a host with devices alone, so the sleep goes there instead.
+ */
+static bool dwc3_apple_vetoes_deep(struct device *dev)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_apple *appledwc;
+	bool keep;
+
+	/* Cleared for a moment while the core goes away: no host then */
+	if (!dwc)
+		return false;
+	appledwc = to_dwc3_apple(dwc);
+	scoped_guard(mutex, &appledwc->lock) {
+		if (appledwc->shutting_down || appledwc->state != DWC3_APPLE_HOST ||
+		    !appledwc->dwc.xhci ||
+		    !dwc3_apple_disk_in_use(&appledwc->dwc.xhci->dev, NULL))
+			return false;
+	}
+
+	if (appledwc->fixed_hub)
+		keep = apple_atcphy_can_sleep_in_place(appledwc->usb2_phy);
+	else
+		keep = dwc3_apple_t6050_can_keep(appledwc) ||
+		       apple_t6040_atcphy_can_sleep_in_place(appledwc->usb2_phy);
+	if (!keep)
+		dev_info(dev, "a disk on this port is in use and would be lost in a deep sleep\n");
+
+	return !keep;
+}
+
 static int dwc3_apple_sleep_prepare_work(struct dwc3_apple *appledwc)
 {
 	bool in_place = false, restart = false, t6050 = false;
@@ -2993,6 +3048,9 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, dwc3_apple_pm_notifier_remove, appledwc);
 	if (ret)
 		return ret;
+	ret = devm_apple_sleep_deep_veto(dev, dwc3_apple_vetoes_deep);
+	if (ret)
+		return ret;
 	/*
 	 * Until the first cable there is no core to keep powered: let the controller
 	 * runtime-suspend, and its DARTs with it, so that its power domain can drop.
@@ -3150,6 +3208,7 @@ MODULE_SOFTDEP("pre: xhci_plat_hcd");
 
 #if IS_ENABLED(CONFIG_USB_DWC3_APPLE_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
 #include <kunit/device.h>
+#include <kunit/platform_device.h>
 #include <kunit/test.h>
 
 struct dwc3_apple_pm_test_ctx {
@@ -3299,9 +3358,74 @@ static void dwc3_apple_pm_restore_cancels_pending_start_test(struct kunit *test)
 	cancel_work_sync(&appledwc->sleep_stop_work);
 }
 
+#ifdef CONFIG_BLOCK
+static void dwc3_apple_disk_test_submit_bio(struct bio *bio)
+{
+	bio_io_error(bio);
+}
+
+static const struct block_device_operations dwc3_apple_disk_test_fops = {
+	.owner = THIS_MODULE,
+	.submit_bio = dwc3_apple_disk_test_submit_bio,
+};
+
+static void dwc3_apple_disk_test_remove(void *data)
+{
+	struct gendisk *disk = data;
+
+	del_gendisk(disk);
+	put_disk(disk);
+}
+
+/* A disk below the port turns a deep sleep into a light one only while something uses it. */
+static void dwc3_apple_disk_in_use_veto_test(struct kunit *test)
+{
+	struct dwc3_apple_pm_test_ctx *ctx = dwc3_apple_pm_test_alloc(test);
+	struct dwc3_apple *appledwc = &ctx->appledwc;
+	struct platform_device *xhci;
+	struct gendisk *disk;
+	struct file *file;
+
+	dev_set_drvdata(appledwc->dev, &appledwc->dwc);
+	xhci = kunit_platform_device_alloc(test, "dwc3-apple-disk-test", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, xhci);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, xhci), 0);
+	appledwc->dwc.xhci = xhci;
+	appledwc->state = DWC3_APPLE_HOST;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &dwc3_apple_disk_test_fops;
+	strscpy(disk->disk_name, "dwc3appletest", DISK_NAME_LEN);
+	if (device_add_disk(&xhci->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dwc3_apple_disk_test_remove, disk),
+			0);
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_EXPECT_TRUE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	/* Not a host any more: nothing of it to lose */
+	appledwc->state = DWC3_APPLE_NO_CABLE;
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+	appledwc->state = DWC3_APPLE_HOST;
+	bdev_fput(file);
+	/* A kernel thread's last fput is deferred. */
+	flush_delayed_fput();
+	KUNIT_EXPECT_FALSE(test, dwc3_apple_vetoes_deep(appledwc->dev));
+}
+#endif
+
 static struct kunit_case dwc3_apple_pm_test_cases[] = {
 	KUNIT_CASE(dwc3_apple_pm_restore_prepare_and_post_test),
 	KUNIT_CASE(dwc3_apple_pm_restore_cancels_pending_start_test),
+#ifdef CONFIG_BLOCK
+	KUNIT_CASE(dwc3_apple_disk_in_use_veto_test),
+#endif
 	{}
 };
 

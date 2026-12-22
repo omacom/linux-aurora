@@ -10286,6 +10286,18 @@ static void atcphy_sleep_in_place_misses(const struct apple_atcphy *atcphy, char
 #undef ATCPHY_MISS
 }
 
+bool apple_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	if (!atcphy)
+		return false;
+
+	guard(mutex)(&atcphy->lock);
+	return atcphy_can_sleep_in_place(atcphy);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_can_sleep_in_place);
+
 int apple_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
