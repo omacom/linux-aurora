@@ -1050,6 +1050,46 @@ static void mt_connect_held_for_pass_test(struct kunit *test)
 	cancel_work_sync(&m->disconnect_work);
 }
 
+/* RF fails for good while a request waits: it ends now, not with a pass. */
+static void mt_held_ends_with_rf_failure_test(struct kunit *test)
+{
+	struct mt_scan_fail_test_ctx *ctx = mt_scan_fail_test_setup(test);
+	struct ieee80211_channel channel = {
+		.band = NL80211_BAND_2GHZ, .center_freq = 2412, .hw_value = 1,
+	};
+	struct mt7932 *m = ctx->m;
+	struct cfg80211_scan_request *scan = mt_hold_test_scan(test, m, &channel, 1);
+
+	mt_hold_test_pass(m);
+	KUNIT_ASSERT_EQ(test, mt_scan(m->wiphy, scan), 0);
+	mt_rf_test_fail(m, -EPROTO);
+	KUNIT_EXPECT_PTR_EQ(test, m->scan_held, NULL);
+	mt_scan_finish_work(&m->scan_finish_work);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, ctx->scan_done_aborted);
+	KUNIT_EXPECT_EQ(test, ctx->scan_cmds, 0U);
+
+	INIT_WORK(&m->connect_work, mt_hold_test_connect_work);
+	mt_hold_connects = 0;
+	m->link_failed = false;
+	m->cal_state.error = 0;
+	m->rf_ready = true;
+	m->connecting = true;
+	m->connect_held = true;
+	m->connect_error = 0;
+	mt_rf_test_fail(m, -EPROTO);
+	flush_work(&m->connect_work);
+	KUNIT_EXPECT_FALSE(test, m->connect_held);
+	KUNIT_EXPECT_EQ(test, m->connect_error, -EPROTO);
+	KUNIT_EXPECT_EQ(test, mt_hold_connects, 1U);
+	/* The pass that was due finds nothing left to start. */
+	mt_hold_test_pass_end(m, -EIO);
+	flush_work(&m->connect_work);
+	KUNIT_EXPECT_EQ(test, mt_hold_connects, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->scan_done_calls, 1U);
+	m->connecting = false;
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
@@ -1071,6 +1111,7 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_scan_repeated_after_pass_test),
 	KUNIT_CASE(mt_scan_held_ends_once_test),
 	KUNIT_CASE(mt_connect_held_for_pass_test),
+	KUNIT_CASE(mt_held_ends_with_rf_failure_test),
 	{}
 };
 
