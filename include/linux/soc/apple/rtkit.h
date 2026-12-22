@@ -559,6 +559,8 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint);
  */
 void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);
+/* Between begin and end, drain pending echoes and send a message without waiting for a reply. */
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg);
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want);
 int apple_rtkit_polled_ap_idle(struct apple_rtkit *rtk, unsigned int *us);
 /* Then the IOP's IDLE, acknowledged: adds the time it took to *@us, which it does not zero */

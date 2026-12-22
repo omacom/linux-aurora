@@ -50,6 +50,11 @@ struct apple_rtkit {
 	int exchange_err;
 	int sleep_return_err;
 	bool crash_on_flush;
+	bool tx_full;
+	bool tx_stuck;
+	bool polled_echoes;
+	int polled_echo_err;
+	unsigned int room_polls;
 	unsigned int hold_calls;
 	unsigned int flush_calls;
 	unsigned int resume_rx_calls;
@@ -201,6 +206,9 @@ static int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 msg,
 {
 	(void)ep; (void)msg; (void)c;
 	assert(atomic && rtk->polled);
+	/* The atomic mailbox sender only waits for TX, it cannot drain RX. */
+	if (rtk->tx_full)
+		return -ETIMEDOUT;
 	rtk->send_calls++;
 	if (rtk->send_err_at && (int)rtk->send_calls == rtk->send_err_at)
 		return rtk->send_err;
@@ -214,6 +222,24 @@ static int apple_rtkit_poll(struct apple_rtkit *rtk)
 	if (rtk->poll_err_at && (int)rtk->poll_calls == rtk->poll_err_at)
 		return rtk->poll_err;
 	return rtk->poll_return;
+}
+
+#define kfifo_is_empty(fifo) (!*(fifo))
+#define udelay(us) ((void)(us))
+
+static bool apple_rtkit_polled_ready(struct apple_rtkit *rtk)
+{
+	return !rtk->tx_full;
+}
+
+static void apple_rtkit_polled_step(struct apple_rtkit *rtk)
+{
+	assert(rtk->polled);
+	rtk->room_polls++;
+	if (!rtk->tx_stuck) {
+		rtk->tx_full = false;
+		rtk->polled_echoes = false;
+	}
 }
 
 static int apple_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *ctl)
@@ -538,6 +564,29 @@ static void test_sleep_health_and_poll(void)
 	assert(!sleep_ready && !p.rx_held && !p.sram_saved && p.error == 0);
 	assert(rtk.sleep_return_calls == 1 && awake_queries_calls == 1);
 
+	/* Firmware blocked on RX makes progress only if we poll before sending. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.tx_full = true;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == 0);
+	assert(rtk.room_polls && rtk.send_calls == 8 && rtk.poll_calls == 8);
+	assert(p.sram_saved && !p.error && !rtk.polled);
+
+	/* A stuck FIFO must time out without submitting a command or saving SRAM. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.tx_full = rtk.tx_stuck = true;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == -ETIMEDOUT);
+	assert(rtk.room_polls && !rtk.send_calls && !rtk.poll_calls && !rtk.exchange_calls);
+	assert(!p.sram_saved && p.error == -ETIMEDOUT && !rtk.polled);
+
+	/* A lost echo is fatal even with room for the next command. */
+	setup_sleep_pmp(&dev, &rtk, &p, buf);
+	rtk.polled_echo_err = -ENOSPC;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(t8103_pmp_commit_stop(&p) == -ENOSPC);
+	assert(!rtk.send_calls && !p.sram_saved && p.error == -ENOSPC && !rtk.polled);
+
 	/* 2. Crashed PMP is refused in suspend_late without arming ready. */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
 	t8103_pmp_crashed(&p, NULL, 64);
@@ -680,7 +729,10 @@ def apply_mutation(funcs: str, mutation: str) -> str:
         new = "if (0 && (err || !apple_rtkit_is_running(p->rtk))) {"
     elif mutation == "skip-noreply-poll":
         old = "ret = apple_rtkit_poll(p->rtk);"
-        new = "ret = 0;"
+        new = "(void)apple_rtkit_poll; ret = 0;"
+    elif mutation == "skip-noreply-room":
+        old = "ret = apple_rtkit_polled_room(rtk);"
+        new = "(void)apple_rtkit_polled_room; ret = 0;"
     elif mutation == "drop-resume-error-latch":
         old = "WRITE_ONCE(p->error, ret);"
         new = "(void)ret;"
@@ -704,8 +756,12 @@ def main():
         source, re.M,
     )
     assert len(defines) == 10, f"expected 10 PMP/ASC defines, got {defines}"
+    rtkit = SOURCE.with_name("rtkit.c").read_text()
+    defines += re.findall(r"^#define APPLE_RTKIT_POLLED_(?:STEP_US|LOOPS)\s+[^\n]+", rtkit, re.M)
 
     funcs = "\n".join([
+        extract_function(rtkit, "static int apple_rtkit_polled_room("),
+        extract_function(rtkit, "int apple_rtkit_polled_send("),
         extract_function(source, "static void t8103_pmp_crashed("),
         extract_function(source, "static int t8103_pmp_sram_range_validate("),
         extract_function(source, "static int t8103_pmp_resolve_sram_range("),
