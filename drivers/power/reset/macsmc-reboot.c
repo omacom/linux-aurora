@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
@@ -68,6 +69,7 @@ static const u8 ac_power_mode_bits[] = {
 struct macsmc_reboot {
 	struct device *dev;
 	struct apple_smc *smc;
+	bool smc_restart_first;
 	struct notifier_block reboot_notify;
 	struct nvmem_cell *pm_setting;
 	struct mutex pm_setting_lock;
@@ -160,6 +162,17 @@ static int macsmc_power_off(struct sys_off_data *data)
 	return NOTIFY_OK;
 }
 
+/*
+ * On the T6040/T6041 a watchdog reset is recorded as a crash: the PMU panic
+ * count is set at the next boot and iBoot adds the time to its crash list. The
+ * fifth ordinary restart in a few minutes then ends on the "needs to be
+ * reinstalled" screen. A restart through the SMC is not counted.
+ */
+static bool macsmc_wants_smc_restart(struct device *smc_dev)
+{
+	return of_device_is_compatible(smc_dev->of_node, "apple,t6041-smc");
+}
+
 static int macsmc_restart(struct sys_off_data *data)
 {
 	struct macsmc_reboot *reboot = data->cb_data;
@@ -169,7 +182,8 @@ static int macsmc_restart(struct sys_off_data *data)
 	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(phra)) < 0) {
 		dev_err(reboot->dev, "Failed to issue MBSE = phra (restart)\n");
 	} else {
-		mdelay(100);
+		/* The watchdog is next; do not let it cut an accepted restart short. */
+		mdelay(reboot->smc_restart_first ? 3000 : 100);
 		WARN_ONCE(1, "Unable to restart system\n");
 	}
 
@@ -385,6 +399,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 
 	reboot->dev = &pdev->dev;
 	reboot->smc = smc;
+	reboot->smc_restart_first = macsmc_wants_smc_restart(pdev->dev.parent);
 
 	platform_set_drvdata(pdev, reboot);
 
@@ -453,8 +468,13 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 	 * restarting through the watchdog bite instead, 0 of 70. The SMC is
 	 * still told a restart is coming (macsmc_reboot_notify()) and still
 	 * handles power-off.
+	 *
+	 * Where a watchdog reset counts as a crash the order is the other way
+	 * round, see macsmc_wants_smc_restart().
 	 */
-	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART, SYS_OFF_PRIO_DEFAULT,
+	ret = ops->register_handler(&pdev->dev, SYS_OFF_MODE_RESTART,
+				    reboot->smc_restart_first ? SYS_OFF_PRIO_HIGH :
+								SYS_OFF_PRIO_DEFAULT,
 				    macsmc_restart, reboot);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to register restart handler\n");
