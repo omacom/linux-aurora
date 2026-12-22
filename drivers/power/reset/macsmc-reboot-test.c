@@ -473,7 +473,7 @@ static const struct macsmc_mess_case macsmc_mess_cases[] = {
 KUNIT_ARRAY_PARAM_DESC(macsmc_mess, macsmc_mess_cases, name);
 
 struct macsmc_shutdown_test {
-	struct device_node *smc_node;
+	struct device_node *root;
 	bool want_smc_first;
 	struct apple_smc smc;
 	struct device_node node;
@@ -638,18 +638,12 @@ static void macsmc_test_clear_node(void *data)
 	pdev->dev.of_node = NULL;
 }
 
-static void macsmc_test_clear_parent_node(void *data)
-{
-	struct device *parent = data;
-
-	parent->of_node = NULL;
-}
-
 static int macsmc_shutdown_probe(struct kunit *test, struct macsmc_shutdown_test *ctx)
 {
-	static const struct macsmc_reboot_ops ops = {
+	const struct macsmc_reboot_ops ops = {
 		.register_handler = macsmc_test_register_handler,
 		.register_notifier = macsmc_test_register_notifier,
+		.root = ctx->root,
 	};
 	struct platform_device *pdev;
 	struct device *parent;
@@ -658,11 +652,6 @@ static int macsmc_shutdown_probe(struct kunit *test, struct macsmc_shutdown_test
 	parent = macsmc_test_device(test, "smc");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
 	dev_set_drvdata(parent, &ctx->smc);
-	if (ctx->smc_node) {
-		parent->of_node = ctx->smc_node;
-		ret = kunit_add_action_or_reset(test, macsmc_test_clear_parent_node, parent);
-		KUNIT_ASSERT_EQ(test, ret, 0);
-	}
 	pdev = kunit_platform_device_alloc(test, "macsmc-reboot-test", PLATFORM_DEVID_NONE);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	/* Drop the borrowed node before the put, which may defer device release. */
@@ -745,10 +734,11 @@ struct macsmc_restart_order_case {
 };
 
 static const struct macsmc_restart_order_case macsmc_restart_order_cases[] = {
-	{ "t6041", "apple,t6041-smc", true },
-	{ "t6050", "apple,t6050-smc", false },
-	{ "t8112", "apple,t8112-smc", false },
-	{ "t8103", "apple,t8103-smc", false },
+	{ "t6040", "apple,t6040", true },
+	{ "t6041", "apple,t6041", false },
+	{ "t6050", "apple,t6050", true },
+	{ "t8112", "apple,t8112", false },
+	{ "t8132", "apple,t8132", false },
 };
 
 KUNIT_ARRAY_PARAM_DESC(macsmc_restart_order, macsmc_restart_order_cases, name);
@@ -766,7 +756,7 @@ static void macsmc_reboot_test_restart_order(struct kunit *test)
 	compat->value = (void *)param->compatible;
 	compat->length = strlen(param->compatible) + 1;
 	node->properties = compat;
-	ctx->smc_node = node;
+	ctx->root = node;
 	ctx->want_smc_first = param->smc_first;
 
 	KUNIT_EXPECT_EQ(test, macsmc_shutdown_probe(test, ctx), 0);
