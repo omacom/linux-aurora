@@ -1783,6 +1783,39 @@ static void rtk_test_polled_echo_waits_for_room(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, rtk->polled_echo_err, 0);
 }
 
+static void rtk_test_send_after_echo(struct rtk_test_ctx *ctx, u8 ep, u64 message)
+{
+	KUNIT_EXPECT_NE(ctx->test, ctx->tx_room, 0);
+	KUNIT_EXPECT_EQ(ctx->test, ctx->n_tx, 1U);
+	KUNIT_EXPECT_TRUE(ctx->test, kfifo_is_empty(&ctx->rtk->polled_echoes));
+}
+
+/* A request without a reply must still wait for room and outstanding echoes. */
+static void rtk_test_polled_send_waits_for_room(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 note = FIELD_PREP(APPLE_RTKIT_SYSLOG_TYPE, APPLE_RTKIT_IOREPORT_UNKNOWN1) | 9;
+	unsigned long flags;
+	int ret;
+
+	rtk_test_polled_setup(test, 0);
+	rtk_test_i2a(ctx, 1, APPLE_RTKIT_EP_IOREPORT, note);
+	ctx->tx_open_at = 4;
+	ctx->on_send = rtk_test_send_after_echo;
+
+	local_irq_save(flags);
+	apple_rtkit_polled_begin(rtk);
+	ret = apple_rtkit_polled_send(rtk, 0x20, 0x1234);
+	apple_rtkit_polled_end(rtk);
+	local_irq_restore(flags);
+
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	rtk_test_expect_tx(test, 0, APPLE_RTKIT_EP_IOREPORT, note);
+	KUNIT_EXPECT_EQ(test, ctx->n_sent, 1U);
+	rtk_test_expect_sent(test, 0, 0x20, 0x1234);
+}
+
 /*
  * Echoes queued across a full FIFO go in the order they were owed, including
  * one that arrives just as room opens, and then the acknowledged IOP IDLE.
@@ -2095,6 +2128,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_ioreport_late_reply_rejected_until_drained),
 	KUNIT_CASE(rtk_test_ioreport_unsolicited_reply_and_send_error),
 	KUNIT_CASE(rtk_test_polled_echo_waits_for_room),
+	KUNIT_CASE(rtk_test_polled_send_waits_for_room),
 	KUNIT_CASE(rtk_test_polled_echo_fifo_order),
 	KUNIT_CASE(rtk_test_polled_echo_overflow),
 	KUNIT_CASE(rtk_test_polled_echo_tx_stuck),

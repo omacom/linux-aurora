@@ -753,7 +753,9 @@ ASAHI_TESTS = {
     'sio-engine-reset-tests.py': [([], PASS)],
     'pmp-t8103-sram-tests.py': [([], PASS)]
         + mutations('--mutation', ('fixed-2f000', 'include-text', 'drop-verify',
-                                   'ignore-sram-keep', 'read-u64'), []),
+                                   'ignore-sram-keep', 'read-u64', 'skip-suspend-health',
+                                   'skip-noreply-poll', 'skip-noreply-room',
+                                   'drop-resume-error-latch'), []),
     'sio-rpm-issue-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('publish-while-suspended', 'skip-rpm-get',
                                      'drop-tx-pm-early', 'skip-issue-flush',

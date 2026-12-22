@@ -4182,6 +4182,19 @@ void apple_rtkit_polled_end(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_polled_end);
 
+int apple_rtkit_polled_send(struct apple_rtkit *rtk, u8 ep, u64 msg)
+{
+	int ret;
+
+	/* The atomic sender waits for TX space without servicing the receive FIFO. */
+	ret = apple_rtkit_polled_room(rtk);
+	if (ret)
+		return ret;
+
+	return apple_rtkit_send_message(rtk, ep, msg, NULL, true);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_polled_send);
+
 int apple_rtkit_polled_exchange(struct apple_rtkit *rtk, u8 ep, u64 msg, u64 mask, u64 want)
 {
 	struct apple_mbox_msg m = { .msg0 = msg, .msg1 = ep };
