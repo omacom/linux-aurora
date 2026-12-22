@@ -80,3 +80,8 @@ commits = ["ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"]
 why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
 upstream = "cherry-picked from 2de980335244 onto rtb-1 e5ad5200035c; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
 
+
+[[carry]]
+pr = "aurora-silicon/linux#7694"
+commit = "311a875b4ef9409103c2389fdd6acd380f7f8262"
+why = "T600x (M1 Pro/Max J314s/J316s/J314c/J316c): keep SPI4 (39b110000.spi) and its DP855 child disabled on rtb-1 until clk-apple-pmgr (#6741) is backported, avoiding -ENOENT probe failure, unclaimed apple,t6000-spi, and ps_spi4 sync_state() deferral"
