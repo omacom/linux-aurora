@@ -163,14 +163,18 @@ static int macsmc_power_off(struct sys_off_data *data)
 }
 
 /*
- * On the T6040/T6041 a watchdog reset is recorded as a crash: the PMU panic
+ * On the T6040 and T6050 a watchdog reset is recorded as a crash: the PMU panic
  * count is set at the next boot and iBoot adds the time to its crash list. The
  * fifth ordinary restart in a few minutes then ends on the "needs to be
  * reinstalled" screen. A restart through the SMC is not counted.
+ *
+ * Match the SoC, not the SMC: the T6041 shares "apple,t6041-smc" with the T6040
+ * but has not been tested.
  */
-static bool macsmc_wants_smc_restart(struct device *smc_dev)
+static bool macsmc_wants_smc_restart(const struct device_node *root)
 {
-	return of_device_is_compatible(smc_dev->of_node, "apple,t6041-smc");
+	return of_device_is_compatible(root, "apple,t6040") ||
+	       of_device_is_compatible(root, "apple,t6050");
 }
 
 static int macsmc_restart(struct sys_off_data *data)
@@ -182,7 +186,11 @@ static int macsmc_restart(struct sys_off_data *data)
 	if (apple_smc_write_u32_atomic(reboot->smc, SMC_KEY(MBSE), SMC_KEY(phra)) < 0) {
 		dev_err(reboot->dev, "Failed to issue MBSE = phra (restart)\n");
 	} else {
-		/* The watchdog is next; do not let it cut an accepted restart short. */
+		/*
+		 * The watchdog is next; do not let it cut an accepted restart
+		 * short. It only helps if the SMC did nothing: a Mac that went
+		 * down and stayed down is out of its reach.
+		 */
 		mdelay(reboot->smc_restart_first ? 3000 : 100);
 		WARN_ONCE(1, "Unable to restart system\n");
 	}
@@ -375,6 +383,7 @@ struct macsmc_reboot_ops {
 	int (*register_handler)(struct device *dev, enum sys_off_mode mode, int priority,
 				int (*callback)(struct sys_off_data *data), void *cb_data);
 	int (*register_notifier)(struct device *dev, struct notifier_block *nb);
+	const struct device_node *root;
 };
 
 static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
@@ -399,7 +408,7 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 
 	reboot->dev = &pdev->dev;
 	reboot->smc = smc;
-	reboot->smc_restart_first = macsmc_wants_smc_restart(pdev->dev.parent);
+	reboot->smc_restart_first = macsmc_wants_smc_restart(ops->root);
 
 	platform_set_drvdata(pdev, reboot);
 
@@ -496,9 +505,11 @@ static int macsmc_reboot_probe_with_ops(struct platform_device *pdev,
 
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
-	static const struct macsmc_reboot_ops ops = {
+	struct device_node *root __free(device_node) = of_find_node_by_path("/");
+	const struct macsmc_reboot_ops ops = {
 		.register_handler = devm_register_sys_off_handler,
 		.register_notifier = devm_register_reboot_notifier,
+		.root = root,
 	};
 
 	return macsmc_reboot_probe_with_ops(pdev, &ops);
