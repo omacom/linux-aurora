@@ -552,6 +552,7 @@ static void test_sleep_health_and_poll(void)
 	/* 1. Healthy deep sleep polls RTKit on all 8 no-reply commands (>0 ok). */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
 	rtk.poll_return = 2;
+	assert(!t8103_pmp_deep_vetoed(&dev));
 	assert(t8103_pmp_suspend_late(&dev) == 0);
 	assert(p.rx_held && sleep_ready && rtk.hold_calls == 1 && rtk.flush_calls == 1);
 	assert(t8103_pmp_commit_stop(&p) == 0);
@@ -563,6 +564,7 @@ static void test_sleep_health_and_poll(void)
 	assert(t8103_pmp_resume_early(&dev) == 0);
 	assert(!sleep_ready && !p.rx_held && !p.sram_saved && p.error == 0);
 	assert(rtk.sleep_return_calls == 1 && awake_queries_calls == 1);
+	assert(!t8103_pmp_deep_vetoed(&dev));
 
 	/* Firmware blocked on RX makes progress only if we poll before sending. */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
@@ -591,19 +593,27 @@ static void test_sleep_health_and_poll(void)
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
 	t8103_pmp_crashed(&p, NULL, 64);
 	assert(p.error == -EIO && coproc_crashed_calls == 1);
+	assert(t8103_pmp_deep_vetoed(&dev));
+	pm_suspend_fw = false;
+	assert(t8103_pmp_suspend_late(&dev) == 0);
+	assert(!p.rx_held && !sleep_ready && !rtk.hold_calls);
+	pm_suspend_fw = true;
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
 	assert(!sleep_ready && !p.rx_held && rtk.hold_calls == 0);
 
 	/* 3. Stopped RTKit (even with error == 0) is refused in suspend_late. */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
 	rtk.running = false;
+	assert(t8103_pmp_deep_vetoed(&dev));
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
 	assert(!sleep_ready && !p.rx_held && rtk.hold_calls == 0);
 
 	/* 4. Crash arriving during flush_rx resumes RX and refuses suspend. */
 	setup_sleep_pmp(&dev, &rtk, &p, buf);
 	rtk.crash_on_flush = true;
+	assert(!t8103_pmp_deep_vetoed(&dev));
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
+	assert(t8103_pmp_deep_vetoed(&dev));
 	assert(!sleep_ready && !p.rx_held && !rtk.rx_held);
 	assert(rtk.hold_calls == 1 && rtk.flush_calls == 1 && rtk.resume_rx_calls == 1);
 
@@ -619,6 +629,7 @@ static void test_sleep_health_and_poll(void)
 	sleep_stopped = false;
 	assert(t8103_pmp_resume_early(&dev) == 0);
 	assert(!p.rx_held && p.error == -ENODEV);
+	assert(t8103_pmp_deep_vetoed(&dev));
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
 	assert(!sleep_ready);
 
@@ -642,6 +653,7 @@ static void test_sleep_health_and_poll(void)
 	sleep_stopped = true;
 	assert(t8103_pmp_resume_early(&dev) == -EIO);
 	assert(p.error == -EIO && !p.rx_held && rtk.resume_rx_calls == 1);
+	assert(t8103_pmp_deep_vetoed(&dev));
 	assert(t8103_pmp_suspend_late(&dev) == -EIO);
 	assert(!sleep_ready);
 
@@ -725,8 +737,8 @@ def apply_mutation(funcs: str, mutation: str) -> str:
             "\t\t   ((u64)readl_relaxed(sram + PMP_SRAM_HDR_DATA_START + sizeof(u32)) << 32);"
         )
     elif mutation == "skip-suspend-health":
-        old = "if (err || !apple_rtkit_is_running(p->rtk)) {"
-        new = "if (0 && (err || !apple_rtkit_is_running(p->rtk))) {"
+        old = "err = t8103_pmp_sleep_error(p);"
+        new = "err = 0;"
     elif mutation == "skip-noreply-poll":
         old = "ret = apple_rtkit_poll(p->rtk);"
         new = "(void)apple_rtkit_poll; ret = 0;"
@@ -769,6 +781,8 @@ def main():
         extract_function(source, "static unsigned int t8103_pmp_sram_restore_range("),
         extract_function(source, "static void t8103_pmp_sram_save("),
         extract_function(source, "static int t8103_pmp_sram_restore("),
+        extract_function(source, "static int t8103_pmp_sleep_error("),
+        extract_function(source, "static bool t8103_pmp_deep_vetoed("),
         extract_function(source, "static int t8103_pmp_commit_stop("),
         extract_function(source, "static int t8103_pmp_suspend_late("),
         extract_function(source, "static int t8103_pmp_resume_early("),

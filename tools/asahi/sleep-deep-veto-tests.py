@@ -38,6 +38,9 @@ MUTATIONS = {
     "gates-sep-leaks": ("apple_sleep_gates_sep", "of_node_put(np);", ";"),
     # Probe never records that the gate list names the SEP: the fallback never runs.
     "sep-gated-unset": ("apple_sleep_probe", "s->sep_gated = apple_sleep_gates_sep(s->soc);", ""),
+    # A failed M1 PMP recovery is known before tasks freeze.
+    "pmp-error-ignored": ("t8103_pmp_sleep_error", "READ_ONCE(p->error)", "0"),
+    "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -54,6 +57,7 @@ sleep_t8103 = (root / "drivers/soc/apple/sleep-t8103.h").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
+pmp = (root / "drivers/soc/apple/pmp-t8103.c").read_text()
 
 functions = {name: function(core, name) for name in ("pm_suspend",)}
 functions |= {
@@ -83,6 +87,10 @@ functions |= {
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
 functions["t6041_sleep_deep_vetoed"] = function(t6041, "t6041_sleep_deep_vetoed")
+for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
+    functions[name] = function(pmp, name)
+
+assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
 # Read for what they must contain, not built.
 static = {"apple_sleep_probe": function(sleep, "apple_sleep_probe")}
 

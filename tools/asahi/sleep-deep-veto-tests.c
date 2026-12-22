@@ -246,6 +246,20 @@ static bool apcie_ports_host_owned;
 static bool enclave_bound;
 static unsigned int asked;
 
+struct apple_rtkit {
+	bool running;
+};
+
+struct t8103_pmp {
+	struct apple_rtkit *rtk;
+	int error;
+};
+
+static bool apple_rtkit_is_running(struct apple_rtkit *rtk)
+{
+	return rtk->running;
+}
+
 /* A USB4 port. */
 struct apple_cio {
 	struct mutex lock, pcie_tunnel_lock;
@@ -399,6 +413,9 @@ int main(void)
 	static const struct apple_sleep_soc other = { 0 };
 	struct device sleep_dev = { .name = "23d2b0000.sleep" };
 	struct device pmp = { .name = "2a0000000.pmp" };
+	struct apple_rtkit rtk = { .running = true };
+	struct t8103_pmp m1 = { .rtk = &rtk };
+	struct device pmp_dev = { .name = "23bc00000.coprocessor", .drvdata = &m1 };
 	struct device port = { .name = "501ac0000.cio" };
 	struct apple_cio acio = { .current_cable_info = 0x1 };
 	struct apple_sleep s = { .soc = &other, .dev = &sleep_dev };
@@ -429,6 +446,18 @@ int main(void)
 	unbind(&pmp);
 	assert(list_empty(&sleep_deep_vetoes));
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "veto gone: deep again");
+
+	assert(devm_apple_sleep_deep_veto(&pmp_dev, t8103_pmp_deep_vetoed) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "healthy T8103 PMP: deep");
+	rtk.running = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T8103 PMP stopped: s2idle");
+	rtk.running = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T8103 PMP running again: deep");
+	m1.error = -ETIMEDOUT;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T8103 PMP wake failed: s2idle");
+	assert(strstr(logged, "deep sleep vetoed by 23bc00000.coprocessor"));
+	unbind(&pmp_dev);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T8103 PMP veto removed: deep");
 
 	/* T8132 with no host that sets its PCIe ports up again after a deep sleep. */
 	s.soc = &t8132;
