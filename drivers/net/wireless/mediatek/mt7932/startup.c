@@ -577,13 +577,15 @@ static void mt_startup_work(struct work_struct *work)
 		 * calibration and TX-free remain alive until ownership is retired.
 		 */
 		if (m->netdev) {
-			mt_disconnect(m->wiphy, m->netdev, WLAN_REASON_DEAUTH_LEAVING);
+			mt_disconnect_for_pass(m);
 			/* Prefer natural completion: CID1b has no guaranteed stop ACK.
 			 * reg_pending prevents another band batch being submitted.
 			 */
 			if (READ_ONCE(m->scan_request) || READ_ONCE(m->retired_scan_seq))
 				wait_for_completion_timeout(&m->scan_done, msecs_to_jiffies(5000));
-			mt_abort_scan(m->wiphy, &m->wdev);
+			/* A scan whose batch ended is held for after the pass. */
+			flush_work(&m->scan_finish_work);
+			mt_abort_active_scan(m);
 			flush_work(&m->scan_finish_work);
 			flush_work(&m->cal_work);
 		}
@@ -648,6 +650,7 @@ static void mt_startup_work(struct work_struct *work)
 				reg->domain[1], generation, !m->reg_pending);
 		spin_unlock_irqrestore(&m->response_lock, flags);
 next:
+		mt_rf_settled(m);
 		mutex_unlock(&m->command_mutex);
 		if (file.handle)
 			mt_policy_put(m, &file);
@@ -784,7 +787,7 @@ static void mt_regulatory_notify(struct wiphy *wiphy, struct regulatory_request 
 			mt_data_kick_locked(m);
 			spin_unlock(&m->data_lock);
 		}
-		if (m->connecting) {
+		if (m->connecting && !m->connect_held) {
 			m->connect_error = -ECANCELED;
 			complete(&m->assoc_start);
 			complete(&m->assoc_done);

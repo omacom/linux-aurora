@@ -22,6 +22,29 @@ void mt_scan_complete(struct cfg80211_scan_request *request,
 	cfg80211_scan_done(request, info);
 }
 
+/* A pass closes RF between two batches, often because of a beacon this very
+ * scan received. Run the scan again after it: iwd takes an aborted scan as one
+ * that found nothing.
+ */
+static bool mt_scan_hold(struct mt7932 *m)
+{
+	unsigned long flags;
+	bool hold;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	hold = m->scan_request && m->scan_finished && !m->scan_aborted &&
+	       !m->scan_held && mt_rf_settling(m);
+	if (hold) {
+		m->scan_held = m->scan_request;
+		m->scan_request = NULL;
+	}
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (hold)
+		dev_dbg(&m->pdev->dev, "SCAN_HELD: seq=%u until the regulatory pass ends\n",
+			m->scan_seq);
+	return hold;
+}
+
 void mt_scan_finish_work(struct work_struct *work)
 {
 	struct mt7932 *m = container_of(work, struct mt7932, scan_finish_work);
@@ -34,6 +57,10 @@ void mt_scan_finish_work(struct work_struct *work)
 	/* Retire the old timer before allowing another request to take ownership. */
 	cancel_delayed_work_sync(&m->scan_timeout_work);
 	mutex_lock(&m->command_mutex);
+	if (mt_scan_hold(m)) {
+		mutex_unlock(&m->command_mutex);
+		return;
+	}
 	spin_lock_irqsave(&m->response_lock, flags);
 	request = m->scan_request;
 	info.aborted = m->scan_aborted || m->reg_pending || m->stopping;
@@ -41,7 +68,7 @@ void mt_scan_finish_work(struct work_struct *work)
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	if (request && !info.aborted) {
 		ret = mt_scan_submit_next(m);
-		if (!ret) {
+		if (!ret || (ret == -ECANCELED && mt_scan_hold(m))) {
 			mutex_unlock(&m->command_mutex);
 			return;
 		}
@@ -119,13 +146,49 @@ void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event)
 	schedule_work(&m->scan_finish_work);
 }
 
+/* response_lock held. The completion work submits the first batch, or reports
+ * the aborted scan: the firmware owns nothing of it yet.
+ */
+void mt_scan_start_held_locked(struct mt7932 *m, bool abort)
+{
+	lockdep_assert_held(&m->response_lock);
+	if (!m->scan_held || m->scan_request)
+		return;
+	m->scan_request = m->scan_held;
+	m->scan_held = NULL;
+	m->scan_band = 0;
+	m->scan_batch = 0;
+	m->scan_cursor = 0;
+	m->scan_home_channel = m->connected ? m->connect_channel : 0;
+	m->scan_home_band = m->connect_band;
+	m->scan_finished = true;
+	m->scan_aborted = abort;
+	if (abort)
+		complete(&m->scan_done);
+	schedule_work(&m->scan_finish_work);
+}
+
 void mt_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
 {
 	struct mt7932 *m = mt_from_wiphy(wiphy);
 	unsigned long flags;
 
+	if (wdev != &m->wdev)
+		return;
 	spin_lock_irqsave(&m->response_lock, flags);
-	if (!m->stopping && m->scan_request && wdev == &m->wdev) {
+	if (!m->stopping)
+		mt_scan_start_held_locked(m, true);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	mt_abort_active_scan(m);
+}
+
+/* A regulatory pass ends only the scan the firmware is running. */
+void mt_abort_active_scan(struct mt7932 *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->response_lock, flags);
+	if (!m->stopping && m->scan_request) {
 		m->scan_aborted = true;
 		schedule_work(&m->scan_finish_work);
 	}
@@ -217,8 +280,9 @@ static int mt_scan_submit_next(struct mt7932 *m)
 			if (mt7932_channel_band(channel->band, channel->hw_value) != m->scan_band ||
 			    listen != passive || (radar && m->scan_home_channel))
 				continue;
+			/* Closed by a pass since the scan was asked for. */
 			if (channel->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ))
-				return -EINVAL;
+				continue;
 			if (count == ARRAY_SIZE(channels))
 				break;
 			channels[count++] = channel->hw_value;
@@ -408,7 +472,7 @@ static int mt_scan_admit(struct mt7932 *m)
 	if (m->idle.requested || !mt_rf_allowed(m) || !m->bss_active ||
 	    m->connecting || m->disconnecting)
 		return -EAGAIN;
-	if (m->scan_request)
+	if (m->scan_request || m->scan_held)
 		return -EBUSY;
 	return 0;
 }
@@ -449,6 +513,14 @@ int mt_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	}
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
+	if (mt_rf_settling(m) && !m->connecting && !m->disconnecting) {
+		/* iwd gives up on a refused scan and doesn't try again. */
+		ret = m->scan_request || m->scan_held ? -EBUSY : 0;
+		if (!ret)
+			m->scan_held = request;
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		goto out;
+	}
 	ret = mt_scan_admit(m);
 	if (ret) {
 		spin_unlock_irqrestore(&m->response_lock, flags);
@@ -568,7 +640,7 @@ static int mt_set_mac_address(struct net_device *netdev, void *address)
 	spin_lock_irqsave(&m->response_lock, flags);
 	if (m->stopping || m->link_failed || m->bss_active || m->connecting ||
 	    m->connected || m->disconnecting || m->peer_valid ||
-	    m->scan_request || m->retired_scan_seq || m->discovering) {
+	    m->scan_request || m->scan_held || m->retired_scan_seq || m->discovering) {
 		dev_dbg(&m->pdev->dev,
 			"address change refused: bss=%u connecting=%u connected=%u peer=%u scan=%u retired=%u\n",
 			m->bss_active, m->connecting, m->connected, m->peer_valid,
