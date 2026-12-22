@@ -26,6 +26,14 @@ static struct device *pmp_device;
 static bool pmp_asleep;
 /* Terminal hibernation restore failure: keep the bridge failed closed. */
 static bool pmp_restore_failed;
+/* The firmware has crashed. Nothing restarts it before a reboot. */
+static bool pmp_crashed;
+
+/* From the RTKit crash callback, so without pmp_lock. */
+void apple_pmp_firmware_crashed(void)
+{
+	WRITE_ONCE(pmp_crashed, true);
+}
 
 /*
  * After a hibernation restore the boot loader has cold-restarted the PMP
@@ -59,6 +67,19 @@ static struct device *pmp_dart(struct device *pmp)
 static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 			       void *unused)
 {
+	/*
+	 * A crashed PMP can't take part in a deep sleep: on T6050 the next one after a crash
+	 * reset the SoC. Refuse it here, before tasks freeze and devices suspend, so nothing
+	 * has to be brought back. Suspend-to-idle leaves the PMP alone and stays available.
+	 */
+	if (action == PM_SUSPEND_PREPARE && READ_ONCE(pmp_crashed) &&
+	    !pm_suspend_default_s2idle() && !pm_suspend_no_platform()) {
+		guard(mutex)(&pmp_lock);
+		if (pmp_device)
+			dev_warn(pmp_device,
+				 "firmware has crashed: deep sleep refused until a reboot\n");
+		return notifier_from_errno(-EBUSY);
+	}
 	if (action == PM_HIBERNATION_PREPARE) {
 		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
 		scoped_guard(mutex, &pmp_lock) {
@@ -119,6 +140,7 @@ int apple_pmp_register(struct device *dev, const void *data)
 		pmp_data = data;
 		pmp_device = dev;
 		pmp_restore_failed = false;
+		WRITE_ONCE(pmp_crashed, false);
 	}
 	/*
 	 * Outside pmp_lock: the notifier chain's lock is taken around the
@@ -465,6 +487,9 @@ static int apple_pmp_suspend_late(struct device *dev)
 		return 0;
 	if (pmp_restore_failed)
 		return -EIO;
+	/* Crashed since the sleep began, or in the dark wake that this suspend follows. */
+	if (READ_ONCE(pmp_crashed))
+		return dev_err_probe(dev, -EIO, "firmware has crashed: refusing the sleep\n");
 	if (pmp_asleep)
 		return 0;
 	if (apple_pmp_stop_late(dev)) {

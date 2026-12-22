@@ -439,6 +439,7 @@ ASAHI_TESTS = {
     'dptx-set-active-lane-count-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-fixed-phy', 'skip-all-unexpected'], []),
     'dcpext26-wire-tests.py': [([], PASS)],
+    'pmp-crashed-sleep-tests.py': [([], PASS)],
     'pmp-native26-tests.py': [([], PASS)],
 
 
