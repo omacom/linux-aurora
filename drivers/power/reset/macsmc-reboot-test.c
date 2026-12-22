@@ -473,6 +473,8 @@ static const struct macsmc_mess_case macsmc_mess_cases[] = {
 KUNIT_ARRAY_PARAM_DESC(macsmc_mess, macsmc_mess_cases, name);
 
 struct macsmc_shutdown_test {
+	struct device_node *smc_node;
+	bool want_smc_first;
 	struct apple_smc smc;
 	struct device_node node;
 	const struct macsmc_mess_case *mess_case;
@@ -585,7 +587,10 @@ static int macsmc_test_register_handler(struct device *dev, enum sys_off_mode mo
 
 	KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(expected));
 	KUNIT_EXPECT_EQ(test, mode, expected[i].mode);
-	KUNIT_EXPECT_EQ(test, priority, expected[i].priority);
+	if (mode == SYS_OFF_MODE_RESTART && ctx->want_smc_first)
+		KUNIT_EXPECT_EQ(test, priority, SYS_OFF_PRIO_HIGH);
+	else
+		KUNIT_EXPECT_EQ(test, priority, expected[i].priority);
 	KUNIT_EXPECT_PTR_EQ(test, callback, expected[i].callback);
 	KUNIT_EXPECT_PTR_EQ(test, data, reboot);
 	return i == ctx->fail_handler ? -ENOMEM : 0;
@@ -633,6 +638,13 @@ static void macsmc_test_clear_node(void *data)
 	pdev->dev.of_node = NULL;
 }
 
+static void macsmc_test_clear_parent_node(void *data)
+{
+	struct device *parent = data;
+
+	parent->of_node = NULL;
+}
+
 static int macsmc_shutdown_probe(struct kunit *test, struct macsmc_shutdown_test *ctx)
 {
 	static const struct macsmc_reboot_ops ops = {
@@ -646,6 +658,11 @@ static int macsmc_shutdown_probe(struct kunit *test, struct macsmc_shutdown_test
 	parent = macsmc_test_device(test, "smc");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
 	dev_set_drvdata(parent, &ctx->smc);
+	if (ctx->smc_node) {
+		parent->of_node = ctx->smc_node;
+		ret = kunit_add_action_or_reset(test, macsmc_test_clear_parent_node, parent);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+	}
 	pdev = kunit_platform_device_alloc(test, "macsmc-reboot-test", PLATFORM_DEVID_NONE);
 	KUNIT_ASSERT_NOT_NULL(test, pdev);
 	/* Drop the borrowed node before the put, which may defer device release. */
@@ -721,7 +738,43 @@ static void macsmc_reboot_test_probe(struct kunit *test)
 	}
 }
 
+struct macsmc_restart_order_case {
+	const char *name;
+	const char *compatible;
+	bool smc_first;
+};
+
+static const struct macsmc_restart_order_case macsmc_restart_order_cases[] = {
+	{ "t6041", "apple,t6041-smc", true },
+	{ "t6050", "apple,t6050-smc", false },
+	{ "t8112", "apple,t8112-smc", false },
+	{ "t8103", "apple,t8103-smc", false },
+};
+
+KUNIT_ARRAY_PARAM_DESC(macsmc_restart_order, macsmc_restart_order_cases, name);
+
+static void macsmc_reboot_test_restart_order(struct kunit *test)
+{
+	const struct macsmc_restart_order_case *param = test->param_value;
+	struct macsmc_shutdown_test *ctx = macsmc_shutdown_setup(test, &macsmc_mess_cases[0]);
+	struct property *compat = kunit_kzalloc(test, sizeof(*compat), GFP_KERNEL);
+	struct device_node *node = kunit_kzalloc(test, sizeof(*node), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, compat);
+	KUNIT_ASSERT_NOT_NULL(test, node);
+	compat->name = "compatible";
+	compat->value = (void *)param->compatible;
+	compat->length = strlen(param->compatible) + 1;
+	node->properties = compat;
+	ctx->smc_node = node;
+	ctx->want_smc_first = param->smc_first;
+
+	KUNIT_EXPECT_EQ(test, macsmc_shutdown_probe(test, ctx), 0);
+	KUNIT_EXPECT_EQ(test, ctx->handlers, 4);
+}
+
 static struct kunit_case macsmc_reboot_test_cases[] = {
+	KUNIT_CASE_PARAM(macsmc_reboot_test_restart_order, macsmc_restart_order_gen_params),
 	KUNIT_CASE_PARAM(macsmc_reboot_test_mess, macsmc_mess_gen_params),
 	KUNIT_CASE_PARAM(macsmc_reboot_test_probe, macsmc_mess_gen_params),
 	KUNIT_CASE_PARAM(macsmc_reboot_test_handler_error, macsmc_handler_gen_params),
