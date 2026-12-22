@@ -73,6 +73,8 @@
 #define MACSMC_FAN_LEASE_MIN_S		10U
 #define MACSMC_FAN_LEASE_MAX_S		3600U
 #define MACSMC_FAN_WATCH_MS		2000
+/* A kernel request lowers a fan from its maximum to its minimum in this time. */
+#define MACSMC_FAN_RAMP_DOWN_MS		30000
 
 static unsigned int fan_lease_s = 120;
 module_param(fan_lease_s, uint, 0644);
@@ -142,6 +144,9 @@ struct macsmc_hwmon_fan {
 	/* Direct manual request has not shown manual mode yet; watch looks until then. */
 	bool late;
 	unsigned long late_until;
+	/* The kernel's demand (permille) as of ramp_jiffies; it falls from there. */
+	unsigned int ramp_permille;
+	unsigned long ramp_jiffies;
 };
 
 struct macsmc_hwmon_sensors {
@@ -203,6 +208,8 @@ struct macsmc_hwmon_fans {
 	int temp_mc;
 	/* Profile ceiling on the thermal request only, in permille. */
 	unsigned int profile_limit;
+	/* MACSMC_FAN_RAMP_DOWN_MS; 0 lowers the fans at once. */
+	unsigned int ramp_ms;
 	/* Apply thermal requests, enforce the guard and expire leases. */
 	struct delayed_work watch;
 };
@@ -530,6 +537,7 @@ static void macsmc_hwmon_fan_released(struct macsmc_hwmon *hwmon,
 	fan->kernel = false;
 	fan->guard_held = false;
 	fan->smc_floor = 0;
+	fan->ramp_permille = 0;
 	hwmon->fan.manual--;
 }
 
@@ -1060,22 +1068,78 @@ static unsigned int macsmc_fan_thermal_demand(const struct macsmc_hwmon *hwmon)
 	return fans->temp_valid ? min(demand, fans->profile_limit) : demand;
 }
 
-static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
-					    struct macsmc_hwmon_fan *fan)
+/* What the kernel policies ask of a fan now. */
+static unsigned int macsmc_hwmon_fan_wanted(const struct macsmc_hwmon *hwmon,
+					    const struct macsmc_hwmon_fan *fan)
 {
 	unsigned int thermal = fan->manual_control ? macsmc_fan_thermal_demand(hwmon) : 0;
 
 	return max(thermal, fan->gpu_permille);
 }
 
+/*
+ * The demand to apply. It follows the policies up at once, but falls no faster
+ * than from full speed to the minimum in ramp_ms. A load that comes and goes
+ * within seconds moves the die by 10 to 20 C, and both the GPU governor and the
+ * end of the guard's hold would otherwise make the fans follow it.
+ */
+static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
+					    struct macsmc_hwmon_fan *fan)
+{
+	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
+	unsigned int ramp_ms = hwmon->fan.ramp_ms;
+
+	if (ramp_ms) {
+		unsigned int ms = min(jiffies_to_msecs(jiffies - fan->ramp_jiffies), ramp_ms);
+		unsigned int fallen = ms * 1000 / ramp_ms;
+
+		if (wanted + fallen < fan->ramp_permille)
+			return fan->ramp_permille - fallen;
+	}
+	fan->ramp_permille = wanted;
+	fan->ramp_jiffies = jiffies;
+	return wanted;
+}
+
+/*
+ * Whether the watch has to go on: a fan is still on its way down, or nothing is
+ * asked of it any more and the SMC has not taken it back yet.
+ */
+static bool macsmc_hwmon_fan_ramping(const struct macsmc_hwmon *hwmon,
+				     const struct macsmc_hwmon_fan *fan)
+{
+	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
+
+	return fan->kernel && (!wanted || fan->ramp_permille > wanted);
+}
+
+/*
+ * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
+ * reclaim one on its own, and a pending release may have ended manual mode.
+ */
+static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
+{
+	u8 mode;
+
+	if (!fan->manual || fan->release_pending)
+		return false;
+	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
+	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
+	       mode == MACSMC_FAN_MODE_MANUAL;
+}
+
 /* Called under fan.lock, only after resolving leases and guard ownership. */
 static int macsmc_hwmon_fan_apply(struct macsmc_hwmon *hwmon,
 				   struct macsmc_hwmon_fan *fan, unsigned int step)
 {
-	unsigned int demand = macsmc_hwmon_fan_demand(hwmon, fan);
 	long min, max, now, target, thermal;
+	unsigned int demand;
 	int ret;
 
+	/* The ramp lowers a fan that is still ours. It takes none back. */
+	if (!macsmc_hwmon_fan_wanted(hwmon, fan) && !macsmc_hwmon_fan_held(hwmon, fan))
+		fan->ramp_permille = 0;
+	demand = macsmc_hwmon_fan_demand(hwmon, fan);
 	if (!demand)
 		return macsmc_hwmon_fan_set_auto(hwmon, fan);
 
@@ -1125,6 +1189,10 @@ static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hot
 
 		if (!fan->guard_held && !fan->release_pending)
 			continue;
+		if (fan->guard_held && hwmon->fan.ramp_ms) {
+			fan->ramp_permille = 1000;
+			fan->ramp_jiffies = jiffies;
+		}
 		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0) {
 			dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
 					     fan->label);
@@ -1202,9 +1270,10 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 			retry = true;
 			continue;
 		}
-		if (!fan->manual && !macsmc_hwmon_fan_demand(hwmon, fan))
+		if (!fan->manual && !macsmc_hwmon_fan_wanted(hwmon, fan))
 			continue;
-		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0)
+		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0 ||
+		    macsmc_hwmon_fan_ramping(hwmon, fan))
 			retry = true;
 	}
 
@@ -1233,7 +1302,7 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	/* While the guard holds the fans at their maximum, only it hands them back. */
 	if (hwmon->fan.guard_hot)
 		return -EAGAIN;
-	if (!val && !macsmc_hwmon_fan_demand(hwmon, fan))
+	if (!val && !macsmc_hwmon_fan_wanted(hwmon, fan))
 		return macsmc_hwmon_fan_auto(hwmon, fan);
 	if (hwmon->fan.stopped)
 		return -EBUSY;
@@ -1325,12 +1394,16 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 			fan->gpu_permille = 0;
 			if (!permille && err == -EBUSY)
 				macsmc_hwmon_fan_pending(fan);
-			if (fan->release_pending || hwmon->fan.cooling_state)
+			if (fan->release_pending || hwmon->fan.cooling_state ||
+			    macsmc_hwmon_fan_ramping(hwmon, fan))
 				macsmc_hwmon_fans_retry(hwmon);
 			if (!ret)
 				ret = err;
-		} else if (first < 0) {
-			first = err;
+		} else {
+			if (first < 0)
+				first = err;
+			if (macsmc_hwmon_fan_ramping(hwmon, fan))
+				macsmc_hwmon_fans_retry(hwmon);
 		}
 	}
 
@@ -1353,7 +1426,8 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
  * macsmc_hwmon_fans_request() - set the fans for a kernel thermal policy
  * @dev: the bound macsmc-hwmon device; the caller holds its device lock
  * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC
+ *	0 hands the fans this interface set back to the SMC, once they have
+ *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
  * @min_step_rpm: a fan already set by this interface whose target is closer
  *	than this to the new one keeps its target
  *
@@ -1378,7 +1452,8 @@ EXPORT_SYMBOL_GPL(macsmc_hwmon_fans_request);
  * macsmc_hwmon_fans_request_manual() - set DT-manual fans for a kernel policy
  * @dev: the bound macsmc-hwmon device; the caller holds its device lock
  * @permille: each fan's target as a share of its minimum-to-maximum range;
- *	0 hands the fans this interface set back to the SMC
+ *	0 hands the fans this interface set back to the SMC, once they have
+ *	slowed down to their minimum (MACSMC_FAN_RAMP_DOWN_MS)
  * @min_step_rpm: minimum delta before updating an already kernel-owned target
  *
  * Like macsmc_hwmon_fans_request(), but only drives fans whose device tree
@@ -3452,6 +3527,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
 	if (ret)
 		return ret;
+	hwmon->fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
 	INIT_DELAYED_WORK(&hwmon->fan.watch, macsmc_hwmon_fans_watch);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
