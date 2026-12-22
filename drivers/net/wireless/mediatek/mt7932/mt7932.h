@@ -152,6 +152,12 @@ struct mt7932 {
 	struct net_device *netdev;
 	struct wireless_dev wdev;
 	struct cfg80211_scan_request *scan_request;
+	/* A scan or a connect accepted during a regulatory pass, started by
+	 * mt_rf_settled() at its end. A held connect is also "connecting".
+	 * Under response_lock.
+	 */
+	struct cfg80211_scan_request *scan_held;
+	bool connect_held;
 	struct work_struct scan_finish_work;
 	struct work_struct cal_work;
 	struct delayed_work scan_timeout_work;
@@ -328,6 +334,8 @@ static inline unsigned int mt7932_beacon_loss_ms(u16 beacon_tu)
 }
 
 bool mt_rf_allowed(struct mt7932 *m);
+bool mt_rf_settling(struct mt7932 *m);
+void mt_rf_settled(struct mt7932 *m);
 void mt_retry_missing_policy(struct mt7932 *m);
 int mt_6g_connect_policy(struct mt7932 *m, const struct mt7932_6g_ap *ap);
 void mt_reg_apply_deferred_locked(struct mt7932 *m);
@@ -377,6 +385,8 @@ void mt_scan_complete(struct cfg80211_scan_request *request,
 void mt_scan_finish_work(struct work_struct *work);
 void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev);
+void mt_abort_active_scan(struct mt7932 *m);
+void mt_scan_start_held_locked(struct mt7932 *m, bool abort);
 int mt_scan_quiesce(struct mt7932 *m);
 void mt_scan_settle_retired(struct mt7932 *m);
 int mt_connect_discover(struct mt7932 *m);
@@ -393,6 +403,7 @@ int mt_connect(struct wiphy *wiphy, struct net_device *netdev,
 void mt_disconnect_work(struct work_struct *work);
 void mt_report_disconnected(struct mt7932 *m, u16 reason, bool local, gfp_t gfp);
 int mt_disconnect(struct wiphy *wiphy, struct net_device *netdev, u16 reason);
+void mt_disconnect_for_pass(struct mt7932 *m);
 int mt_deauth(struct wiphy *wiphy, struct net_device *netdev,
 		     struct cfg80211_deauth_request *request);
 int mt_change_interface(struct wiphy *wiphy, struct net_device *netdev,
