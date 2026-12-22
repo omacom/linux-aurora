@@ -2119,8 +2119,11 @@
  * Ethernet and the ASM3142 USB controller) and the four ATC PHYs behind
  * the back Type-C ports. A desktop has no lid; the wake masks
  * come from iBoot, which t6041-sleep saves and restores.
+ *
+ * Disabled: no J575c has slept with it. "mem" is s2idle without it.
  */
 &t6041_sleep {
+	status = "disabled";
 	apple,apcie = <&pcie0>;
 	apple,atc-phys = <&atcphy0>, <&atcphy1>, <&atcphy2>, <&atcphy3>;
 };
