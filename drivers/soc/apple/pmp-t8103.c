@@ -517,6 +517,21 @@ static int t8103_pmp_sram_restore(struct t8103_pmp *p)
 	return rem ? -EIO : 0;
 }
 
+static int t8103_pmp_sleep_error(struct t8103_pmp *p)
+{
+	int err = READ_ONCE(p->error);
+
+	if (err)
+		return err;
+	return apple_rtkit_is_running(p->rtk) ? 0 : -EIO;
+}
+
+/* Before tasks freeze, the PM core can still choose s2idle for this attempt. */
+static bool t8103_pmp_deep_vetoed(struct device *dev)
+{
+	return t8103_pmp_sleep_error(dev_get_drvdata(dev)) != 0;
+}
+
 static int t8103_pmp_commit_stop(void *data)
 {
 	static const struct {
@@ -539,12 +554,13 @@ static int t8103_pmp_commit_stop(void *data)
 	struct t8103_pmp *p = data;
 	unsigned int i;
 	u32 status;
-	int ret = 0;
+	int ret;
 
 	if (!p->rx_held)
 		return -EINVAL;
-	if (READ_ONCE(p->error) || !apple_rtkit_is_running(p->rtk))
-		return READ_ONCE(p->error) ?: -EIO;
+	ret = t8103_pmp_sleep_error(p);
+	if (ret)
+		return ret;
 
 	apple_rtkit_polled_begin(p->rtk);
 	for (i = 0; i < ARRAY_SIZE(sleep_seq); i++) {
@@ -610,8 +626,9 @@ static int t8103_pmp_suspend_late(struct device *dev)
 	if (!pm_suspend_via_firmware() || !p->sleep_registered)
 		return 0;
 
-	err = READ_ONCE(p->error);
-	if (err || !apple_rtkit_is_running(p->rtk)) {
+	/* Recheck after the veto, including a second entry after a dark wake. */
+	err = t8103_pmp_sleep_error(p);
+	if (err) {
 		dev_err(dev,
 			"refusing firmware suspend: PMP unhealthy (error=%d, running=%d)\n",
 			err, apple_rtkit_is_running(p->rtk));
@@ -620,8 +637,8 @@ static int t8103_pmp_suspend_late(struct device *dev)
 
 	apple_rtkit_hold_rx(p->rtk);
 	apple_rtkit_flush_rx(p->rtk);
-	err = READ_ONCE(p->error);
-	if (err || !apple_rtkit_is_running(p->rtk)) {
+	err = t8103_pmp_sleep_error(p);
+	if (err) {
 		apple_rtkit_resume_rx(p->rtk);
 		dev_err(dev,
 			"refusing firmware suspend: PMP failed during RX flush (error=%d, running=%d)\n",
@@ -771,6 +788,9 @@ static int t8103_pmp_probe(struct platform_device *pdev)
 	} else {
 		p->sleep_registered = true;
 		ret = devm_add_action_or_reset(dev, t8103_pmp_sleep_unregister, p);
+		if (ret)
+			return ret;
+		ret = devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed);
 		if (ret)
 			return ret;
 		WRITE_ONCE(p->hold_sram, true);
