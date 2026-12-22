@@ -1108,7 +1108,66 @@ static void mt_held_ends_with_rf_failure_test(struct kunit *test)
 	m->connecting = false;
 }
 
+struct mt_tx_wait_test_ctx {
+	struct delayed_work work;
+	struct mt7932_ring *ring;
+	unsigned int next, step;
+};
+
+/* The firmware reads @step commands, a little later each time. */
+static void mt_tx_wait_test_read(struct work_struct *work)
+{
+	struct mt_tx_wait_test_ctx *ctx =
+		container_of(to_delayed_work(work), struct mt_tx_wait_test_ctx, work);
+	unsigned int i;
+
+	for (i = 0; i < ctx->step && ctx->next < ctx->ring->count; i++)
+		WRITE_ONCE(ctx->ring->desc[ctx->next++].control, cpu_to_le32(DONE));
+	if (ctx->next < ctx->ring->count - 1)
+		schedule_delayed_work(&ctx->work, msecs_to_jiffies(30));
+}
+
+static void mt_tx_wait_test(struct kunit *test)
+{
+	struct mt7932 *m = test->priv;
+	struct mt7932_ring ring = { .count = 24, .queued = 23 };
+	struct mt_tx_wait_test_ctx ctx = { .ring = &ring, .step = 8 };
+	unsigned long start;
+
+	ring.desc = kunit_kcalloc(test, ring.count, sizeof(*ring.desc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ring.desc);
+
+	/* Firmware that reads nothing: give up after the time asked for. */
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, ring.count - 2, 100), -EBUSY);
+	KUNIT_EXPECT_GE(test, jiffies - start, msecs_to_jiffies(100));
+	KUNIT_EXPECT_EQ(test, ring.queued, 23U);
+
+	/* Firmware that starts reading after 60 ms, longer than the 10 ms once
+	 * allowed: room for the next command first, then an empty ring, as the
+	 * reuse of the command buffers needs it.
+	 */
+	INIT_DELAYED_WORK_ONSTACK(&ctx.work, mt_tx_wait_test_read);
+	schedule_delayed_work(&ctx.work, msecs_to_jiffies(60));
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, ring.count - 2, 2000), 0);
+	KUNIT_EXPECT_GT(test, ring.queued, 0U);
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, 0, 2000), 0);
+	KUNIT_EXPECT_EQ(test, ring.queued, 0U);
+	cancel_delayed_work_sync(&ctx.work);
+	destroy_delayed_work_on_stack(&ctx.work);
+
+	/* A driver that stops doesn't wait for the firmware. */
+	memset(ring.desc, 0, ring.count * sizeof(*ring.desc));
+	ring.queued = 23;
+	m->stopping = true;
+	start = jiffies;
+	KUNIT_EXPECT_EQ(test, mt_tx_wait(m, &ring, 0, 2000), -EBUSY);
+	KUNIT_EXPECT_LT(test, jiffies - start, msecs_to_jiffies(500));
+	m->stopping = false;
+}
+
 static struct kunit_case mt_rf_test_cases[] = {
+	KUNIT_CASE(mt_tx_wait_test),
 	KUNIT_CASE(mt_invalid_association_channel_wakes_both_test),
 	KUNIT_CASE(mt_valid_repeated_association_start_test),
 	KUNIT_CASE(mt_late_association_channel_preserves_terminal_test),
