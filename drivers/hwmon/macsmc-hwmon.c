@@ -1120,6 +1120,19 @@ static unsigned int macsmc_hwmon_fan_demand(struct macsmc_hwmon *hwmon,
 }
 
 /*
+ * Change what the GPU policy asks of a fan. The old request counts until now: a
+ * governor holds it for longer than the ramp, and on a machine without a guard
+ * nothing calls macsmc_hwmon_fan_demand() meanwhile.
+ */
+static void macsmc_hwmon_fan_set_gpu(struct macsmc_hwmon *hwmon,
+				     struct macsmc_hwmon_fan *fan, unsigned int permille)
+{
+	if (fan->kernel)
+		macsmc_hwmon_fan_demand(hwmon, fan);
+	fan->gpu_permille = permille;
+}
+
+/*
  * Whether the watch has to go on: a fan is still on its way down, or nothing is
  * asked of it any more and the SMC has not taken it back yet.
  */
@@ -1372,7 +1385,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 	/* Even while hot: the guard hands the fans back to what is still requested. */
 	for (i = 0; !permille && i < hwmon->fan.count; i++)
 		if (!manual_only || hwmon->fan.fans[i].manual_control)
-			hwmon->fan.fans[i].gpu_permille = 0;
+			macsmc_hwmon_fan_set_gpu(hwmon, &hwmon->fan.fans[i], 0);
 
 	if (hwmon->fan.guard_hot)
 		return permille ? -ENODEV : 0;
@@ -1391,7 +1404,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 		if (hwmon->fan.guard_hot || (fan->manual && !fan->kernel))
 			continue;
 
-		fan->gpu_permille = permille;
+		macsmc_hwmon_fan_set_gpu(hwmon, fan, permille);
 		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
 		if (err < 0) {
 			fan->gpu_permille = 0;
