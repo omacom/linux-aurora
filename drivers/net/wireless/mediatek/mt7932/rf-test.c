@@ -1050,6 +1050,24 @@ static void mt_connect_held_for_pass_test(struct kunit *test)
 	cancel_work_sync(&m->disconnect_work);
 }
 
+/* A regulatory pass must not give up on a scan batch that is still running. */
+static void mt_scan_batch_time_test(struct kunit *test)
+{
+	u8 *body = kunit_kzalloc(test, 0x4d4, GFP_KERNEL);
+	u8 channels[MT7932_CHANNELS_5G];
+	unsigned int i, count = min_t(unsigned int, MT7932_CHANNELS_5G, MT7932_SCAN_CHANNELS);
+
+	KUNIT_ASSERT_NOT_NULL(test, body);
+	for (i = 0; i < count; i++)
+		channels[i] = i < 8 ? 36 + 4 * i : i < 20 ? 100 + 4 * (i - 8) : 149 + 4 * (i - 20);
+	KUNIT_ASSERT_GE(test, mt7932_scan_body(body, 0x4d4, 1, NL80211_BAND_5GHZ,
+					       channels, count), 0);
+	mt7932_scan_disconnected_passive(body);
+	KUNIT_EXPECT_EQ(test, body[0x9f], count);
+	KUNIT_EXPECT_GT(test, MT7932_SCAN_BATCH_MS,
+			MT7932_SCAN_CHANNELS * get_unaligned_le16(body + 0x4ca));
+}
+
 /* RF fails for good while a request waits: it ends now, not with a pass. */
 static void mt_held_ends_with_rf_failure_test(struct kunit *test)
 {
@@ -1112,6 +1130,7 @@ static struct kunit_case mt_rf_test_cases[] = {
 	KUNIT_CASE(mt_scan_held_ends_once_test),
 	KUNIT_CASE(mt_connect_held_for_pass_test),
 	KUNIT_CASE(mt_held_ends_with_rf_failure_test),
+	KUNIT_CASE(mt_scan_batch_time_test),
 	{}
 };
 
