@@ -98,6 +98,10 @@ void mt_stop_host(struct mt7932 *m)
 		complete_all(&m->disconnect_done);
 		complete_all(&m->discovery_done);
 		complete_all(&m->scan_done);
+		if (m->connect_held) {
+			m->connect_held = false;
+			schedule_work(&m->connect_work);
+		}
 	}
 	spin_unlock_irqrestore(&m->response_lock, flags);
 	mutex_unlock(&m->command_mutex);
@@ -135,8 +139,9 @@ void mt_stop_host(struct mt7932 *m)
 	/* After every worker that may ask for it. */
 	cancel_work_sync(&m->recover_work);
 	/* With all producers joined, this is the sole owner of any remainder. */
-	scan = m->scan_request;
+	scan = m->scan_request ?: m->scan_held;
 	m->scan_request = NULL;
+	m->scan_held = NULL;
 	if (scan)
 		cfg80211_scan_done(scan, &info);
 	if (m->connect_bss) {
