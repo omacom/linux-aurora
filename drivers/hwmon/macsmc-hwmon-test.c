@@ -988,6 +988,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->hwmon.fan.unlock_key = SMC_KEY(Ftst);
 	t->hwmon.fan.unlock_readable = true;
 	mutex_init(&t->hwmon.fan.lock);
+	mutex_init(&t->hwmon.die_lock);
 	INIT_DELAYED_WORK(&t->hwmon.fan.watch, macsmc_hwmon_fans_watch);
 	fan_test_key(&t->temps[0], "TCMb", flt);
 	fan_test_key(&t->temps[1], "TVD0", flt);
@@ -2365,7 +2366,6 @@ static void fan_test_cooling_init(struct kunit *test, struct macsmc_fan_test *t)
 	t->hwmon.dev = kunit_device_register(test, "macsmc-fan-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->hwmon.dev);
 	dev_set_drvdata(t->hwmon.dev, &t->hwmon);
-	mutex_init(&t->hwmon.die_lock);
 	fan_test_enable_controllable(t);
 	fan_test_guard(t);
 	t->hwmon.fan.guard_limit = 100000;
