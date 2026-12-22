@@ -580,9 +580,12 @@ static void mt_startup_work(struct work_struct *work)
 			mt_disconnect_for_pass(m);
 			/* Prefer natural completion: CID1b has no guaranteed stop ACK.
 			 * reg_pending prevents another band batch being submitted.
+			 * Wait for the longest batch: one that is cut short leaves
+			 * its sequence behind, and the pass fails until its end.
 			 */
 			if (READ_ONCE(m->scan_request) || READ_ONCE(m->retired_scan_seq))
-				wait_for_completion_timeout(&m->scan_done, msecs_to_jiffies(5000));
+				wait_for_completion_timeout(&m->scan_done,
+							    msecs_to_jiffies(MT7932_SCAN_BATCH_MS));
 			/* A scan whose batch ended is held for after the pass. */
 			flush_work(&m->scan_finish_work);
 			mt_abort_active_scan(m);
