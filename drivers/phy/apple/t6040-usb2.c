@@ -3884,6 +3884,18 @@ static void t6040_sleep_in_place_misses(const struct t6040_usb2_phy *tphy, char 
 #undef T6040_MISS
 }
 
+bool apple_t6040_atcphy_can_sleep_in_place(struct phy *usb2_phy)
+{
+	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
+
+	if (!tphy)
+		return false;
+
+	guard(mutex)(&tphy->lock);
+	return t6040_can_sleep_in_place(tphy);
+}
+EXPORT_SYMBOL_GPL(apple_t6040_atcphy_can_sleep_in_place);
+
 int apple_t6040_atcphy_sleep_prepare(struct phy *usb2_phy)
 {
 	struct t6040_usb2_phy *tphy = t6040_from_usb2_phy(usb2_phy);
