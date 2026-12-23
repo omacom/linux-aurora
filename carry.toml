@@ -210,3 +210,9 @@ commit = "8cf87161a00ec0cbe23a8b3994bf0e211b9e1a2d"
 deps = ["aurora-silicon/linux#7043"]
 why = "Macs whose deep sleep needs the SEP (T8103, T8112, T8122, T6020, T6030, T6031, T8132, T8140, T8142, T8152, T6050, and T6041 through its own check): without apple_sep bound, a deep sleep request falls back to s2idle before the freeze instead of being refused after every device has suspended"
 upstream = "extends #7043's pre-freeze veto to every SoC whose sleep gate lists the SEP; not posted to aurora-silicon/linux yet"
+
+[[carry]]
+ours = "gpu-deep-veto-at-probe"
+commit = "9a3f2125244742a4b021df45fd8e06dbff5c65ff"
+why = "M3 MacBook Air on 14.x firmware, M3 Ultra, and the base M5 on its 25G76 GPU firmware: the GPU driver can never take a deep sleep there, so a deep sleep request falls back to s2idle before the freeze instead of being refused after it, which leaves the Mac awake"
+upstream = "uses the devm_apple_sleep_deep_veto() list that dwc3-apple and thunderbolt already use; not posted to aurora-silicon/linux yet"
