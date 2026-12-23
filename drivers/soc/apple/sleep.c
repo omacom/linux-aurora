@@ -1682,6 +1682,27 @@ int devm_apple_sleep_deep_veto(struct device *dev, bool (*vetoes)(struct device 
 EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 
 /*
+ * Whether a driver on the devm_apple_sleep_deep_veto() list objects to a deep sleep now.
+ * For every sleep driver's .deep_vetoed, so the list counts whichever one runs the SoC.
+ * @dev is that sleep driver's device, for the log.
+ */
+bool apple_sleep_driver_vetoes_deep(struct device *dev)
+{
+	struct apple_sleep_deep_veto *veto;
+
+	guard(mutex)(&sleep_deep_veto_lock);
+	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
+		if (!veto->vetoes || veto->vetoes(veto->dev)) {
+			dev_info(dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
+			return true;
+		}
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_driver_vetoes_deep);
+
+/*
  * Asked by pm_suspend() for a deep sleep, before anything is frozen: what is known now to
  * refuse it. That sleep then goes to s2idle, which needs none of it. What is found only
  * later, as a device's suspend or the checks at .enter, still refuses the deep sleep.
@@ -1689,7 +1710,6 @@ EXPORT_SYMBOL_GPL(devm_apple_sleep_deep_veto);
 static bool apple_sleep_deep_vetoed(void)
 {
 	struct apple_sleep *s = apple_sleep;
-	struct apple_sleep_deep_veto *veto;
 
 	/* The same check as .begin's, which stays for a host that leaves after this one. */
 	if (sleep_apcie_ports_orphaned(s)) {
@@ -1703,15 +1723,7 @@ static bool apple_sleep_deep_vetoed(void)
 		return true;
 	}
 
-	guard(mutex)(&sleep_deep_veto_lock);
-	list_for_each_entry(veto, &sleep_deep_vetoes, node) {
-		if (!veto->vetoes || veto->vetoes(veto->dev)) {
-			dev_info(s->dev, "deep sleep vetoed by %s\n", dev_name(veto->dev));
-			return true;
-		}
-	}
-
-	return false;
+	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 
 /* One APCIe port's host set it up again after a real sleep: the next commit may stop it. */
