@@ -19,7 +19,9 @@ renumbering margins became tuning constants (the tables are unchanged), and when
 the T6030/T6031 tables were gated on CONFIG_DRM_ASAHI_G15 for the T8122 runtime's
 UAT adoption (two #[cfg] lines; the tables are unchanged),
 and when the clustered PB page count moved to the cluster layout (one constant
-removed; the tables are unchanged). The T6034 module
+removed; the tables are unchanged),
+and when four prefixes in flight took more pass slots and moved the clustering
+buffers between them (engine sizes and client placement; the tables are unchanged). The T6034 module
 declaration changed only the full hw.rs hash. The T6030 configuration module
 is independently pinned to the original bytes,
 except for its firmware table: the J516S and J514S B0 FirmwareBuild rows were
@@ -46,7 +48,7 @@ G15 = "drivers/gpu/drm/asahi/g15"
 GOLDEN_FILES = {
     "board/data.rs": "7c5ff1077ca3296cbfc9e7144294162b6dea78a3774c38eeed4b0f59a14d7a5c",
     "board/template.rs": "286872f5474a67534f214e83e659253299f85143f3dc59035fa80894022e2549",
-    "hw.rs": "811bd58da5e984b326c1a9b7fb519a9982736f60237357303ab6a550688731e1",
+    "hw.rs": "5e42b30495fb274524e0d51cf482001a9782084303600444fdc71e1984b1e8bc",
     "power/idle.rs": "4928ecf7699b3ca85ff5143eb6e996efd40d47321e29a238a02c8873bc9f102c",
 }
 GOLDEN_FUNCTIONS = {
