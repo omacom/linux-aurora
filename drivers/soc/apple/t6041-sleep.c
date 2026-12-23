@@ -1809,16 +1809,20 @@ static int t6041_sleep_begin(suspend_state_t state)
 }
 
 /*
- * Asked before anything is frozen: .enter refuses a sleep the enclave has no request
- * for, after every device has suspended. Without apple_sep, go to s2idle instead.
+ * Asked before anything is frozen, where a refusal still means s2idle: .enter refuses a
+ * sleep the enclave has no request for, after every device has suspended, and the drivers
+ * on the devm_apple_sleep_deep_veto() list (dwc3 with a disk in use it can't keep powered,
+ * a Thunderbolt port with a PCIe tunnel it can't remove) know now that the sleep would
+ * lose that disk or be refused later.
  */
 static bool t6041_sleep_deep_vetoed(void)
 {
-	if (apple_sleep_enclave_is_bound())
-		return false;
-	if (t6041_sleep)
-		dev_info(t6041_sleep->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
-	return true;
+	if (!apple_sleep_enclave_is_bound()) {
+		if (t6041_sleep)
+			dev_info(t6041_sleep->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
+		return true;
+	}
+	return t6041_sleep && apple_sleep_driver_vetoes_deep(t6041_sleep->dev);
 }
 
 static const struct platform_suspend_ops t6041_sleep_ops = {
