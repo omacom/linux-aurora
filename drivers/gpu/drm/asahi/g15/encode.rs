@@ -363,9 +363,10 @@ impl Geometry {
     }
 }
 
-/// Clustered tiling layout from `base`: 64 segments of 5E bytes, then M2 (0xc00), M3 (0xa00),
-/// M4 ((Q + 1) x 512 for Q = pages of the owned PB / 0x1800, rounded up) and the 128-aligned
-/// 0x80-byte M1.
+/// Clustered tiling layout from `base`: 64 segments of 5E bytes, then M2, M3, M4 and the
+/// 128-aligned M1. Two clusters: M2 0xc00, M3 0xa00, M4 (Q + 1) x 512 for Q = pages of the owned
+/// PB / 0x1800, rounded up, and M1 0x80. Four clusters: M2 0x1180, M3 0x2800, M4 at least 0x1c00,
+/// and M1 0x44 per block of tiles, at least 0x4000.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct ClusterLayout {
     pub(crate) ct: u64,
@@ -374,23 +375,40 @@ pub(crate) struct ClusterLayout {
     pub(crate) m3: u64,
     pub(crate) m4: u64,
     pub(crate) bytes: u64,
+    /// Tail pointer cache: 8E bytes per cluster.
+    pub(crate) tpc_bytes: u64,
+    /// Tiler segment control (0x1c890).
+    pub(crate) segment_control: u64,
+    /// Initial PB size in pages (0x1c9a8): 28, and 16 per cluster.
+    pub(crate) pb_pages: u64,
 }
 
 impl ClusterLayout {
-    pub(crate) fn new(geo: &Geometry, base: u64) -> Self {
+    pub(crate) fn new(geo: &Geometry, base: u64, num_clusters: u32) -> Self {
         let q = div_round_up(div_round_up(hw::client::PB_HEAP_SIZE, 0x8000), 0x1800);
+        let m4_size = (q + 1) * 8 * 64;
+        let (m2_size, m3_size, m4_size, m1_size, segment_control) = if num_clusters > 2 {
+            let blocks = div_round_up(align(geo.tx as u64, 2) * align(geo.ty as u64, 4), 0x1980);
+            let m1_size = align(blocks * 0x44, 128).max(0x4000);
+            (0x1180, 0x2800, m4_size.max(0x1c00), m1_size, 0x280540)
+        } else {
+            (0xc00, 0xa00, m4_size, 0x80, 0x200440)
+        };
         let ct = base;
         let m2 = base + align(64 * 5 * geo.e, 32);
-        let m3 = m2 + 0xc00;
-        let m4 = m3 + 0xa00;
-        let m1 = base + align(m4 - base + (q + 1) * 8 * 64, 128);
+        let m3 = m2 + m2_size;
+        let m4 = m3 + m3_size;
+        let m1 = base + align(m4 - base + m4_size, 128);
         ClusterLayout {
             ct,
             m1,
             m2,
             m3,
             m4,
-            bytes: m1 + 0x80 - base,
+            bytes: m1 + m1_size - base,
+            tpc_bytes: num_clusters as u64 * geo.e * 8,
+            segment_control,
+            pb_pages: 0x1c + 0x10 * num_clusters as u64,
         }
     }
 }
@@ -651,11 +669,11 @@ pub(crate) fn encode_ta(
         val[5] = compact(cl.ct);
         val[22] = compact(cl.m2);
         val[23] = compact(cl.m3);
-        val[24] = 0x200440;
+        val[24] = cl.segment_control;
         val[25] = 4;
         val[30] = compact(cl.m4);
         val[31] = compact(cl.m4);
-        val[ta::REG_PBREQ] = hw::sizes::CLUSTER_PB_PAGES as u64;
+        val[ta::REG_PBREQ] = cl.pb_pages;
         val[33] = compact(cl.m1);
     }
 
