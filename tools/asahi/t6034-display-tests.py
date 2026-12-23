@@ -197,6 +197,7 @@ component_prefix = r'''
 #include <stddef.h>
 #include <string.h>
 #define IS_ENABLED(x) 0
+#define device_enable_async_suspend(dev) ((void)(dev))
 #define ENODEV 19
 #define EPROBE_DEFER 517
 static bool pm_hibernate_resume_pending(void) { return false; }
