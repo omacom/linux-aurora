@@ -236,3 +236,10 @@ pr = "aurora-silicon/linux#7190"
 commit = "3e08b1114fdc27268a0d619d66a13a558862b133"
 why = "Macs whose NVMe powers off in s2idle (T8132, T8140, T8142, T6040, T8152; J604, J713, J715, J700, J614s and J616s among the opt-in Macs): after a suspend aborted between the NVMe suspend and the ANS power-off, the next deep sleep restored a stale SART snapshot or refused with -ESTALE"
 note = "merged to main as b007276a4556, after rtb-1; applied as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6700"
+commit = "e3b5f3d9988df3174531f8c6c2d197da67cf7610"
+commits = ["c5632fd63d13727a21881b330f94b1d64a7fa6cc", "e3b5f3d9988df3174531f8c6c2d197da67cf7610"]
+why = "Macs whose ANE platform check declines (an M2 Air on a 13.5 stub, an M3 Pro on 14.7 OS firmware, omacom/linux-aurora#678): ane_t6021 failed to load, and apple-isp, which links against it, failed with it, so the built-in camera was gone from -14 on. ane_t6021 now stays loaded without registering, and the camera runs without the ANE"
+note = "merged to main as c220787ea91a, after rtb-1; applied as is; drops at the sync that brings it in"
