@@ -348,7 +348,7 @@ extern "C" {
 /// For a GPU whose `.prepare` refuses every deep sleep, which it can only do after the freeze:
 /// the sleep driver turns a deep sleep request into suspend-to-idle before anything is frozen
 /// instead. Without a callback the veto always applies; it goes with the device's devres.
-#[cfg(any(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_DRM_ASAHI_M5))]
+#[cfg(any(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_DRM_ASAHI_M5, CONFIG_DRM_ASAHI_G15))]
 fn veto_deep_sleep(pdev: &platform::Device<Core<'_>>) {
     #[cfg(CONFIG_APPLE_SOC_SLEEP)]
     {
@@ -922,6 +922,10 @@ impl AsahiPlatformDriver {
         cfg: &'static crate::g15::Config,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         sleep_pd_init(pdev.as_ref())?;
+        // G15 has no firmware restart, so its `.prepare` (`sleep_refuse`) refuses every deep
+        // sleep. Registered before the firmware starts: a probe that fails after the start keeps
+        // the device bound, and with it this veto and the refusal.
+        veto_deep_sleep(pdev);
         crate::memacct::LEDGER.configure();
         // SAFETY: Admission checks the SoC and the UAT output width before DMA starts.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
