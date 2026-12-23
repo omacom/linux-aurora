@@ -699,6 +699,21 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 
 #ifdef CONFIG_NO_HZ_COMMON
+/*
+ * The slow ramp sugov_busy_boost() bounds comes from utilization that grows
+ * with the frequency, so it only exists where utilization is
+ * frequency-invariant. Bound it to about one tick there, if the frequency can
+ * be switched from the scheduler context: short boosts are cheap only then.
+ */
+#define SUGOV_BUSY_BOOST_US	1000
+
+static void sugov_init_busy_boost(struct sugov_tunables *tunables,
+				  struct cpufreq_policy *policy)
+{
+	if (arch_scale_freq_invariant() && policy->fast_switch_enabled)
+		tunables->busy_boost_us = SUGOV_BUSY_BOOST_US;
+}
+
 static void sugov_update_busy_boost(struct sugov_policy *sg_policy)
 {
 	WRITE_ONCE(sg_policy->busy_boost_ns,
@@ -732,6 +747,8 @@ busy_boost_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 
 static struct governor_attr busy_boost_us = __ATTR_RW(busy_boost_us);
 #else
+static inline void sugov_init_busy_boost(struct sugov_tunables *tunables,
+					 struct cpufreq_policy *policy) { }
 static inline void sugov_update_busy_boost(struct sugov_policy *sg_policy) { }
 #endif
 
@@ -907,6 +924,7 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
+	sugov_init_busy_boost(tunables, policy);
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;

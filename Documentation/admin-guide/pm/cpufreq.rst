@@ -448,7 +448,9 @@ This governor exposes two tunables (``busy_boost_us`` is present when
 ``busy_boost_us``
 	Time (in microseconds) a CPU has to run without entering its idle loop
 	before the governor requests the highest frequency for it, until it
-	idles again (default: 0, which means never).
+	idles again. 0 means never. The default is 1000 if the utilization is
+	frequency-invariant and the scaling driver supports fast frequency
+	switching, 0 otherwise.
 
 	Frequency-invariant utilization of a task that starts running flat out
 	grows only as fast as the CPU it runs on is clocked, so from a low
