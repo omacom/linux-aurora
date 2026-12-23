@@ -4,15 +4,18 @@
 
 The harness extracts the policy constants SHARE_BUDGET_NS and SHARE_WINDOW_NS, the policy
 functions is_contended(), share_cap(), ewma_update() and ticks_ns(), and Engine::share_budget()
-from g15/engine.rs. The engine is a model. It runs them for: a cap of at least one command while
+and Engine::published_compute_ns() from g15/engine.rs. The engine is a model. It runs them for: a
+cap of at least one command while
 a compute slot is free and never more than the free slots; all free slots without a budget; one
-command with no estimate yet; the budget over the mean, clamped; the window boundary; EWMA
-seeding and convergence; and the 24 MHz tick conversion.
+command with no estimate yet; the budget over the mean, clamped; the window boundary; the sum of
+the published computes' estimates; EWMA seeding and convergence; and the 24 MHz tick conversion.
 
 Source checks: publish_prefix_into() caps the member loop and the horizon at the budget's cap
 (horizon stop 4) and hands it to horizon_ready(), with share_cap() wired to the pass's budget
-and the queue's mean; publish() notes the contention at the hold of another VM's job and holds
-behind a flight with computes only (render-only flights keep MAX_INFLIGHT), passing the gated
+and the queue's mean; publish() notes the contention at the hold of another VM's job, gives a
+prefix what the published computes leave of the budget, and holds behind a flight with computes
+only when they leave nothing or a job of another VM is pending (render-only flights keep
+MAX_INFLIGHT), passing the gated
 flight limit to pick_affine() as well; stat_retire() feeds the EWMA through ticks_ns() over
 valid intervals only; and the aurora-g15/stats lines keep their existing formats, in order, with
 the "share:" line appended after them, rendered and parsed. With --mutations, the wiring checks
@@ -54,7 +57,14 @@ def extract_const(text, name):
 PRELUDE = r'''
 #![allow(dead_code)]
 __CONSTS__
-struct Engine { contended_ns: u64 }
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+struct Queue { avg_compute_ns: AtomicU64 }
+struct Job { queue: Arc<Queue> }
+struct Flight { computes: u32, job: Arc<Job> }
+struct Engine { contended_ns: u64, flights: Vec<Flight> }
+fn flight(computes: u32, avg: u64) -> Flight {
+    Flight { computes, job: Arc::new(Job { queue: Arc::new(Queue { avg_compute_ns: AtomicU64::new(avg) }) }) }
+}
 impl Engine {
 __ENGINE__
 }
@@ -144,7 +154,7 @@ fn main() {
 
     // Engine::share_budget: the budget only within SHARE_WINDOW_NS after a hold.
     let t = 1000 * MS;
-    let mut e = Engine { contended_ns: 0 };
+    let mut e = Engine { contended_ns: 0, flights: Vec::new() };
     assert_eq!(e.share_budget(t), 0, "never held: no budget");
     e.contended_ns = t;
     assert_eq!(e.share_budget(t + 50 * MS), SHARE_BUDGET_NS, "contended: the budget");
@@ -152,7 +162,19 @@ fn main() {
     assert_eq!(e.share_budget(t + 100 * MS), SHARE_BUDGET_NS, "contended: the budget");
     assert_eq!(e.share_budget(t + SHARE_WINDOW_NS - 1), SHARE_BUDGET_NS, "contended: the budget");
     assert_eq!(e.share_budget(t + SHARE_WINDOW_NS), 0, "the budget ends with the window");
-    println!("PASS: production share budget bodies: cap 1..free, no-budget and no-estimate caps, window boundary, EWMA seeding/convergence, tick conversion");
+
+    // Engine::published_compute_ns: the estimates of every published prefix with computes.
+    assert_eq!(e.published_compute_ns(), 0, "nothing published");
+    e.flights.push(flight(0, 0));
+    assert_eq!(e.published_compute_ns(), 0, "a render-only flight needs no estimate");
+    e.flights.push(flight(3, 500_000));
+    e.flights.push(flight(2, MS));
+    assert_eq!(e.published_compute_ns(), 3_500_000, "the published computes add up");
+    e.flights.push(flight(1, 0));
+    assert_eq!(e.published_compute_ns(), u64::MAX, "no estimate: no room");
+    e.flights.push(flight(1, MS));
+    assert_eq!(e.published_compute_ns(), u64::MAX, "the sum saturates");
+    println!("PASS: production share budget bodies: cap 1..free, no-budget and no-estimate caps, window boundary, published estimates, EWMA seeding/convergence, tick conversion");
 }
 '''
 
@@ -202,18 +224,23 @@ def source_checks(engine, poll):
     need(prefix.count("capped = cap_c < free_c;") == 1 and prefix.count("capped = true;") == 1,
          "the member loop and the horizon mark a prefix the cap cut short")
     publish = extract(engine, "    pub(crate) fn publish(&mut self, done: &mut Completions) -> Result {")
-    need(publish.index("self.engine.share_ns = self.engine.share_budget(now_ns());") < publish.index("while "),
+    need(publish.index("let budget = self.engine.share_budget(now_ns());") < publish.index("while "),
          "the budget is set once per pass, before the loop")
+    need(re.search(r"let published_ns = if budget != 0 \{\s*self\.engine\.published_compute_ns\(\)\s*\} else \{\s*0\s*\};\s*"
+                   r"let fits = published_ns < budget;\s*"
+                   r"self\.engine\.share_ns = if fits \{ budget - published_ns \} else \{ budget \};", publish) is not None,
+         "a prefix gets what the published computes leave of the budget")
     need(re.search(r"if other_vm \{\s*(//[^\n]*\s*)*self\.engine\.contended_ns = now;\s*self\.engine\.stats\.hold\[3\] \+= 1;",
                    publish) is not None, "the hold of another VM's job notes the contention")
     need(publish.count("let max_inflight = tuning::MAX_INFLIGHT.clamp(1, sizes::FLIGHTS as u32) as usize;") == 1,
          "the full flight count is the tuning constant")
     gate = re.search(
-        r"let inflight = if self\.engine\.share_ns != 0\s*&&\s*"
-        r"self\.engine\.flights\.last\(\)\.is_some_and\(\|t\| t\.computes != 0\)\s*\{\s*"
+        r"let inflight = if budget != 0\s*&&\s*"
+        r"self\.engine\.flights\.last\(\)\.is_some_and\(\|t\| \{\s*t\.computes != 0\s*&& \(!fits\s*\|\| "
+        r"self\s*\.engine\s*\.pending\s*\.iter\(\)\s*\.any\(\|j\| !Arc::ptr_eq\(&j\.vm, &t\.job\.vm\)\)\)\s*\}\)\s*\{\s*"
         r"1\s*\}\s*else\s*\{\s*max_inflight\s*\};",
         publish)
-    need(gate is not None, "inflight gates on the budget and the newest flight's computes")
+    need(gate is not None, "inflight gates on the budget, the newest flight's computes and a waiting VM")
     affine = re.search(r"self\.engine\.pick_affine\(rr,\s*inflight,\s*now\)", publish)
     need(affine is not None and gate.start() < affine.start(),
          "pick_affine uses the gated flight limit")
@@ -256,21 +283,31 @@ WIRING_MUTANTS = {
                                 "            free_c,\n            0,\n",
                                 "share_cap takes the free slots, the pass's budget and the queue's mean"),
     "inflight-contention-disconnected": (
-        "            let inflight = if self.engine.share_ns != 0\n"
-        "                && self.engine.flights.last().is_some_and(|t| t.computes != 0)\n",
+        "            let inflight = if budget != 0\n",
         "            let inflight = if false\n",
-        "inflight gates on the budget and the newest flight's computes",
+        "inflight gates on the budget, the newest flight's computes and a waiting VM",
     ),
     "inflight-gate-dropped": (
-        "            let inflight = if self.engine.share_ns != 0\n"
-        "                && self.engine.flights.last().is_some_and(|t| t.computes != 0)\n",
-        "            let inflight = if self.engine.share_ns != 0\n",
-        "inflight gates on the budget and the newest flight's computes",
+        "                    t.computes != 0\n                        && (!fits\n",
+        "                    (!fits\n",
+        "inflight gates on the budget, the newest flight's computes and a waiting VM",
     ),
+    "inflight-ignores-published": (
+        "                        && (!fits\n                            || self\n",
+        "                        && (false\n                            || self\n",
+        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+    ),
+    "inflight-ignores-waiting-vm": (
+        ".any(|j| !Arc::ptr_eq(&j.vm, &t.job.vm))",
+        ".any(|_| false)",
+        "inflight gates on the budget, the newest flight's computes and a waiting VM",
+    ),
+    "published-not-deducted": ("if fits { budget - published_ns } else { budget }", "budget",
+                               "a prefix gets what the published computes leave of the budget"),
     "inflight-ignores-contention": (
-        "            {\n                1\n            } else {\n                max_inflight\n            };",
-        "            {\n                max_inflight\n            } else {\n                max_inflight\n            };",
-        "inflight gates on the budget and the newest flight's computes",
+        "                }) {\n                1\n            } else {\n                max_inflight\n            };",
+        "                }) {\n                max_inflight\n            } else {\n                max_inflight\n            };",
+        "inflight gates on the budget, the newest flight's computes and a waiting VM",
     ),
     "affine-ignores-gate": ("self.engine.pick_affine(rr, inflight, now)",
                             "self.engine.pick_affine(rr, max_inflight, now)",
@@ -297,6 +334,9 @@ RUNTIME_MUTANTS = {
     "ewma-takes-zero": ("    if sample == 0 {\n        return prev;\n    }\n", "", "a zero sample leaves the mean"),
     "ewma-ignores-sample": ("(prev - prev / 4).saturating_add(sample / 4)", "prev", "four samples move the mean more than half way"),
     "ticks-as-us": ("ticks.saturating_mul(125) / 3", "ticks / 24", "24 MHz ticks in ns"),
+    "published-ignores-count": ("avg.saturating_mul(f.computes as u64)", "avg", "the published computes add up"),
+    "published-no-estimate-fits": ("0 => u64::MAX,", "0 => sum,", "no estimate: no room"),
+    "published-counts-renders": (".filter(|f| f.computes != 0)", ".filter(|_| true)", "a render-only flight needs no estimate"),
     "budget-without-window": ("if is_contended(now, self.contended_ns, SHARE_WINDOW_NS) {",
                               "if true {", "never held: no budget"),
 }
@@ -346,7 +386,8 @@ def main():
         "pub(crate) fn is_contended(", "pub(crate) fn share_cap(",
         "pub(crate) fn ewma_update(", "pub(crate) fn ticks_ns("])
     code = (PRELUDE.replace("__CONSTS__", "\n".join(consts))
-            .replace("__ENGINE__", extract(engine, "    fn share_budget(&self, now: u64) -> u64 {"))
+            .replace("__ENGINE__", "\n".join(extract(engine, marker) for marker in [
+                "    fn share_budget(&self, now: u64) -> u64 {", "    fn published_compute_ns(&self) -> u64 {"]))
             .replace("__POLICY__", policy))
     variants = {"control": code}
     expected = {}
