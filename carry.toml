@@ -203,3 +203,10 @@ commit = "3f29cc046ab2a462db9b59cec53a18b39d7f76b6"
 deps = ["aurora-silicon/linux#2148"]
 why = "tools/asahi/t6034-display-tests.py (from #2148) builds again: rtb-1's apple_drv.c calls device_enable_async_suspend(), which the test's C stubs lack. Test only, the kernel is unchanged"
 upstream = "belongs in aurora-silicon/linux#2148, whose test this is; drops when #2148 has it"
+
+[[carry]]
+ours = "sleep-sep-prefreeze-veto"
+commit = "8cf87161a00ec0cbe23a8b3994bf0e211b9e1a2d"
+deps = ["aurora-silicon/linux#7043"]
+why = "Macs whose deep sleep needs the SEP (T8103, T8112, T8122, T6020, T6030, T6031, T8132, T8140, T8142, T8152, T6050, and T6041 through its own check): without apple_sep bound, a deep sleep request falls back to s2idle before the freeze instead of being refused after every device has suspended"
+upstream = "extends #7043's pre-freeze veto to every SoC whose sleep gate lists the SEP; not posted to aurora-silicon/linux yet"
