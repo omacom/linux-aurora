@@ -310,6 +310,7 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 {
 	unsigned long flags;
 	int floor_ret = 0;
+	bool off;
 	int ret;
 
 	if ((dcp->fw_compat != DCP_FIRMWARE_H17P && dcp->fw_compat != DCP_FIRMWARE_V_27_0 &&
@@ -322,6 +323,7 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 	if (dcp->backlight.state.ready || dcp->brightness.bl_dev) {
 		ret = -EBUSY;
 	} else {
+		off = dcp->backlight.state.dpms_off;
 		ret = dcp_bl_init(&dcp->backlight.state, maximum,
 				  inherited_valid, inherited,
 				  default_valid, default_nits);
@@ -338,6 +340,8 @@ int dcp_backlight_configure(struct apple_dcp *dcp, u32 maximum,
 		} else if (!ret) {
 			dcp->backlight.state.fade = !iomfb_v14_7_panel_nits(dcp);
 			dcp->backlight.kick = kick;
+			if (off)
+				dcp_bl_start_off(&dcp->backlight.state);
 		}
 	}
 	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
@@ -1608,6 +1612,79 @@ static void dcp_backlight_v27_wake_preserves_blank_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->actual, 138U);
 }
 
+static void dcp_backlight_test_work(struct work_struct *work) {}
+static void dcp_backlight_test_kick(struct apple_dcp *dcp) {}
+
+/* The CRTC goes off before (@off) or after the default level is registered. */
+static struct apple_dcp *dcp_backlight_test_start(struct kunit *test, bool off)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->crtc = kunit_kzalloc(test, sizeof(*dcp->crtc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp->crtc);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->panel.width_mm = 302;
+	spin_lock_init(&dcp->backlight.lock);
+	mutex_init(&dcp->bl_register_mutex);
+	INIT_WORK(&dcp->bl_register_wq, dcp_backlight_test_work);
+	KUNIT_ASSERT_TRUE(test, dcp_has_panel(dcp));
+
+	if (off)
+		KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, false), -ENODATA);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_configure(dcp, 600, false, 0, true, 300,
+						      dcp_backlight_test_kick), 0);
+	flush_work(&dcp->bl_register_wq);
+	return dcp;
+}
+
+/*
+ * A J714s started with its lid closed: the panel's CRTC went off half a second
+ * before the level was registered, and every deep sleep was refused because no
+ * level was known.
+ */
+static void dcp_backlight_off_before_registration_test(struct kunit *test)
+{
+	struct dcp_backlight_present present;
+	struct dcp_backlight_state *state;
+	struct apple_dcp *dcp;
+
+	dcp = dcp_backlight_test_start(test, true);
+	state = &dcp->backlight.state;
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_level_known(dcp));
+	KUNIT_EXPECT_EQ(test, dcp_bl_actual(state), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(state), 0U);
+
+	/* Nothing to send while it is off, and a new level waits as well. */
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_pending(dcp));
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(state, 368, false, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(state), 0U);
+
+	/* The lid opens: the first present carries that level. */
+	KUNIT_ASSERT_EQ(test, dcp_backlight_dpms(dcp, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 368U);
+
+	/* Without a new level, the registered default. */
+	dcp = dcp_backlight_test_start(test, true);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_dpms(dcp, true), 0);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 300U);
+
+	/* A panel that stays on keeps the loader's level: nothing known or sent. */
+	dcp = dcp_backlight_test_start(test, false);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_level_known(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_pending(dcp));
+
+	/* Off and on again before the registration is on. */
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	spin_lock_init(&dcp->backlight.lock);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, false), -ENODATA);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, true), -ENODATA);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.state.dpms_off);
+}
+
 static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
 {
 	struct apple_dcp *dcp;
@@ -1661,6 +1738,7 @@ static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
+	KUNIT_CASE(dcp_backlight_off_before_registration_test),
 	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
 	{}
 };
