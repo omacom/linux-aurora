@@ -200,6 +200,7 @@ note = "backport of 70d441e9aff3 onto rtb-1 eaa4888ea110, applied as is; drops o
 [[carry]]
 ours = "t6034-display-test-async-suspend-stub"
 commit = "3f29cc046ab2a462db9b59cec53a18b39d7f76b6"
+commits = ["3f29cc046ab2a462db9b59cec53a18b39d7f76b6"]
 deps = ["aurora-silicon/linux#2148"]
 why = "tools/asahi/t6034-display-tests.py (from #2148) builds again: rtb-1's apple_drv.c calls device_enable_async_suspend(), which the test's C stubs lack. Test only, the kernel is unchanged"
 upstream = "belongs in aurora-silicon/linux#2148, whose test this is; drops when #2148 has it"
@@ -207,6 +208,7 @@ upstream = "belongs in aurora-silicon/linux#2148, whose test this is; drops when
 [[carry]]
 ours = "sleep-sep-prefreeze-veto"
 commit = "8cf87161a00ec0cbe23a8b3994bf0e211b9e1a2d"
+commits = ["8cf87161a00ec0cbe23a8b3994bf0e211b9e1a2d"]
 deps = ["aurora-silicon/linux#7043"]
 why = "Macs whose deep sleep needs the SEP (T8103, T8112, T8122, T6020, T6030, T6031, T8132, T8140, T8142, T8152, T6050, and T6041 through its own check): without apple_sep bound, a deep sleep request falls back to s2idle before the freeze instead of being refused after every device has suspended"
 upstream = "extends #7043's pre-freeze veto to every SoC whose sleep gate lists the SEP; not posted to aurora-silicon/linux yet"
@@ -214,12 +216,14 @@ upstream = "extends #7043's pre-freeze veto to every SoC whose sleep gate lists 
 [[carry]]
 ours = "gpu-deep-veto-at-probe"
 commit = "9a3f2125244742a4b021df45fd8e06dbff5c65ff"
+commits = ["9a3f2125244742a4b021df45fd8e06dbff5c65ff"]
 why = "M3 MacBook Air on 14.x firmware, M3 Ultra, and the base M5 on its 25G76 GPU firmware: the GPU driver can never take a deep sleep there, so a deep sleep request falls back to s2idle before the freeze instead of being refused after it, which leaves the Mac awake"
 upstream = "uses the devm_apple_sleep_deep_veto() list that dwc3-apple and thunderbolt already use; not posted to aurora-silicon/linux yet"
 
 [[carry]]
 ours = "gpu-deep-veto-g15"
 commit = "f7fd4a87582905081ee01f62171c2b08dfcee26e"
+commits = ["f7fd4a87582905081ee01f62171c2b08dfcee26e"]
 deps = ["gpu-deep-veto-at-probe"]
 why = "M3 Pro and M3 Max MacBook Pros on the G15 GPU driver (J514s, J516s, J514c, J516c, J514m, J516m), which has no firmware restart and refuses every deep sleep: a deep sleep request falls back to s2idle before the freeze instead of failing the suspend"
 upstream = "same path as gpu-deep-veto-at-probe; a separate entry so it can be dropped on its own"
@@ -227,6 +231,7 @@ upstream = "same path as gpu-deep-veto-at-probe; a separate entry so it can be d
 [[carry]]
 ours = "t6041-deep-veto-list"
 commit = "67fd4b2b9b15f7c8db2eda1b1ffff546b4546e2d"
+commits = ["67fd4b2b9b15f7c8db2eda1b1ffff546b4546e2d"]
 deps = ["sleep-sep-prefreeze-veto"]
 why = "M4 Max MacBook Pros (J614c, J616c): their own sleep driver never asked the drivers that object to a deep sleep, so with a disk in use on a USB port that can't keep it powered, or behind a Thunderbolt PCIe tunnel that can't be removed, a deep sleep went ahead and lost the disk or was refused after the freeze. It now falls back to s2idle before the freeze"
 upstream = "the T6041 half of aurora-silicon/linux#7585 (merged to main as a39bdb073d82), rebuilt on sleep-sep-prefreeze-veto's check; drops at the sync that brings #7585 in"
@@ -234,6 +239,7 @@ upstream = "the T6041 half of aurora-silicon/linux#7585 (merged to main as a39bd
 [[carry]]
 pr = "aurora-silicon/linux#7190"
 commit = "3e08b1114fdc27268a0d619d66a13a558862b133"
+commits = ["3e08b1114fdc27268a0d619d66a13a558862b133"]
 why = "Macs whose NVMe powers off in s2idle (T8132, T8140, T8142, T6040, T8152; J604, J713, J715, J700, J614s and J616s among the opt-in Macs): after a suspend aborted between the NVMe suspend and the ANS power-off, the next deep sleep restored a stale SART snapshot or refused with -ESTALE"
 note = "merged to main as b007276a4556, after rtb-1; applied as is; drops at the sync that brings it in"
 
@@ -247,6 +253,7 @@ note = "merged to main as c220787ea91a, after rtb-1; applied as is; drops at the
 [[carry]]
 pr = "aurora-silicon/linux#6925"
 commit = "57f6dc9188e8a8f5cf7bcb414fb559eac13b2a6e"
+commits = ["57f6dc9188e8a8f5cf7bcb414fb559eac13b2a6e"]
 deps = ["aurora-silicon/linux#6644"]
 why = "M1 (T8103) on 27.2 OS firmware: #6644 read header word 0x234 as 64 bits and took in the 0x40 at 0x238, so apple-pmp-t8103 failed to probe with -EINVAL; read the 32-bit __DATA offset, as -21's driver already worked on 27.2"
 note = "Fixes #6644; merged to main, after rtb-1; applied as is; drops at the sync that brings it in"
@@ -254,6 +261,7 @@ note = "Fixes #6644; merged to main, after rtb-1; applied as is; drops at the sy
 [[carry]]
 pr = "aurora-silicon/linux#6866"
 commit = "1096fb27ac7879876af81a619dbfed120a8acd62"
+commits = ["1096fb27ac7879876af81a619dbfed120a8acd62"]
 why = "M1 laptops with cameras (J293, J313, J456, J457): name isp_dart0's address filter window so apple-dart saves the loader's filter at probe and writes it back after a deep sleep; without it the first camera start after a deep sleep fails (NO_DAPF_MATCH, -ENODEV)"
 note = "backport of 8d0e60839abb (merged to main, after rtb-1); the run-host-tests.py entry needed a context fix, the rest applies as is; drops at the sync that brings it in"
 
