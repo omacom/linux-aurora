@@ -168,3 +168,38 @@ deps = ["aurora-silicon/linux#6616"]
 why = "M4 Pro (T6040): set require_enclave and veto deep sleep cleanly to s2idle before freeze whenever apple_sep PM is unregistered"
 note = "backport of aurora-silicon/linux#7043 (9f280f15e3e4) onto rtb-1 eaa4888ea110 (drops unrelated main-only mbox_lost test context); drops once merged and backported to rtb-1"
 
+
+[[carry]]
+pr = "aurora-silicon/linux#7372"
+commit = "df278bd388253fd7b0405b7c65e5b3e87e3228e8"
+commits = ["a2e497a1693d2c4bff90f6b4c8f9622b7e81dc91", "8eb642ca18c9872ffa099f485e2a736e31d36d83", "df278bd388253fd7b0405b7c65e5b3e87e3228e8"]
+why = "M4 Pro and M5 Pro laptops: restart through the SMC first, so ordinary restarts are no longer recorded as crashes and the M4 Pro no longer ends on the macOS reinstall screen after five (#7370; merged on release/7.3.0-neo, not on rtb-1)"
+note = "backport of 69a8d910e397, cb9d7b48c002 and f4a9f54f72d5 onto rtb-1 eaa4888ea110, applied as is; drops once on rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#7566"
+commit = "1364020ac8c0e939faa77f77b4a7d943a0857e12"
+commits = ["1364020ac8c0e939faa77f77b4a7d943a0857e12"]
+why = "Type-C Macs: sleep lightly (s2idle) while a USB disk in use would be lost in a deep sleep, instead of losing the mount (aurora-silicon/linux#7445; merged on release/7.3.0-neo, not on rtb-1)"
+note = "backport of be3d95715685 onto rtb-1 eaa4888ea110, applied as is; drops once on rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#7499"
+commit = "1d34784995bbdbd0761bdf52de1dfdf23f4305af"
+commits = ["bf1880a8f6e6264e2993b05740f5d2cb21d3ca80", "d88865a1fd0f08dddafba450e38356c448ddb8a3", "bd21f540af4a82d35f5dd50b1274fdecbf004852", "1d34784995bbdbd0761bdf52de1dfdf23f4305af"]
+why = "MacBook Neo (MT7932 Wi-Fi): a scan or join that arrives during a regulatory pass waits for it instead of failing, so iwd connects on the first try (merged on release/7.3.0-neo, not on rtb-1)"
+note = "backport of e88f953b837e, d3df0fc53d02, a8af566b9ef0 and c4424912677c onto rtb-1 eaa4888ea110, applied as is; drops once on rtb-1"
+
+[[carry]]
+pr = "aurora-silicon/linux#7720"
+commit = "86c9d82dc3897f936214b7bb2150e3959140b374"
+commits = ["86c9d82dc3897f936214b7bb2150e3959140b374"]
+why = "M1, M2 and other Macs whose pin controller caches its registers: a charger change while the Mac falls asleep no longer hangs it in the resume (#5619; merged on main, not on rtb-1)"
+note = "backport of 70d441e9aff3 onto rtb-1 eaa4888ea110, applied as is; drops once on rtb-1"
+
+[[carry]]
+ours = "t6034-display-test-async-suspend-stub"
+commit = "3f29cc046ab2a462db9b59cec53a18b39d7f76b6"
+deps = ["aurora-silicon/linux#2148"]
+why = "tools/asahi/t6034-display-tests.py (from #2148) builds again: rtb-1's apple_drv.c calls device_enable_async_suspend(), which the test's C stubs lack. Test only, the kernel is unchanged"
+upstream = "belongs in aurora-silicon/linux#2148, whose test this is; drops when #2148 has it"
