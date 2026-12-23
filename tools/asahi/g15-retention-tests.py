@@ -86,10 +86,10 @@ mod hw {
     #[derive(PartialEq)]
     pub enum Platform { Adt, AdtWithPmp, DeviceTree }
 }
-struct Config { platform: hw::Platform }
-static CONFIG: Config = Config { platform: hw::Platform::Adt };
-static PMP_CONFIG: Config = Config { platform: hw::Platform::AdtWithPmp };
-static DT_CONFIG: Config = Config { platform: hw::Platform::DeviceTree };
+struct Config { platform: hw::Platform, num_clusters: u32 }
+static CONFIG: Config = Config { platform: hw::Platform::Adt, num_clusters: 2 };
+static PMP_CONFIG: Config = Config { platform: hw::Platform::AdtWithPmp, num_clusters: 2 };
+static DT_CONFIG: Config = Config { platform: hw::Platform::DeviceTree, num_clusters: 2 };
 mod mmu { pub struct Uat; }
 mod regs {
     pub struct Identity;
@@ -129,7 +129,7 @@ mod slots {
     use super::*;
     pub struct Slots(Arc<Buffer>);
     impl Slots {
-        pub fn new(objects: &mut object::Objects) -> Result<Self> {
+        pub fn new(objects: &mut object::Objects, _num_clusters: u32) -> Result<Self> {
             let buffer = objects.buffer(); step(2)?; Ok(Self(buffer))
         }
     }
@@ -331,7 +331,10 @@ def main():
                    ["git", "show", CONTROL_REF + ":drivers/gpu/drm/asahi/g15/mod.rs"],
                    cwd=ROOT, text=True))
         variants["consume-orphan-before-allocation"] = source.replace(orphan, item(old, "    pub(crate) fn orphan("))
-        variants["unguarded-registry-allocation"] = source.replace(backend, item(old, "    fn start_backend("))
+        # The pinned revision predates the cluster count argument of Slots::new.
+        old_backend = item(old, "    fn start_backend(").replace(
+            "Slots::new(&mut objects)", "Slots::new(&mut objects, cfg.num_clusters)")
+        variants["unguarded-registry-allocation"] = source.replace(backend, old_backend)
         variants["ignore-pmp-readiness-error"] = source.replace(
             "let ret = unsafe { boot::glue::asahi_g15_pmp_ready() };",
             "let _ret = unsafe { boot::glue::asahi_g15_pmp_ready() }; let ret = 0;")
