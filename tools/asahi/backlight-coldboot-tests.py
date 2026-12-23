@@ -172,7 +172,7 @@ int main(void)
   struct apple_dcp d=fresh(firmware);struct platform_device p={&d};
   dcp_poweron(&p);
   assert(d.pipe_enabled_h17p && fallbacks==1 && powers==1);
-  assert(dpms_calls==0 && warnings==0 && kicks==0);
+  assert(dpms_calls==1 && warnings==0 && kicks==0);
   assert(!d.backlight.state.ready && !d.backlight.state.controlled);
   dcp_work_backlight_fallback(&d.bl_fallback_wq.work);
   assert(d.backlight.state.ready && !d.backlight.state.level_known);
@@ -182,13 +182,20 @@ int main(void)
   assert(d.backlight.state.target==120 && d.backlight.state.level_known);
   assert(test_v27_backlight_admission(&d)==0);
   assert(dcp_bl_dpms(&d.backlight.state,false)==0);
+  dpms_calls=0;
   dcp_poweron(&p);
   assert(dpms_calls==1 && kicks==1 && warnings==0 && !d.backlight.state.dpms_off);
   assert(d.backlight.state.target==120 && d.backlight.state.level==120 && d.backlight.state.dirty);
 
   d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
   dcp_poweron(&p);
-  assert(fallbacks==1 && powers==1 && dpms_calls==0);
+  assert(fallbacks==1 && powers==1 && dpms_calls==1 && warnings==0 && kicks==0);
+
+  /* Off and on again before the level is registered: the registration sees it on. */
+  d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
+  assert(dcp_bl_dpms(&d.backlight.state,false)==-ENODATA && d.backlight.state.dpms_off);
+  dcp_poweron(&p);
+  assert(!d.backlight.state.dpms_off && fallbacks==1 && warnings==0);
 
   d=fresh(firmware);p.data=&d;d.pipe_enabled_h17p=true;
   assert(!dcp_bl_init(&d.backlight.state,1000,true,80,false,0));
@@ -202,7 +209,7 @@ int main(void)
    assert(!dcp_bl_init(&d.backlight.state,1000,true,80,false,0));
    forced_error=fault?-EIO:-ENODATA;
    dcp_poweron(&p);
-   assert(dpms_calls==1 && warnings==1 && kicks==0);
+   assert(dpms_calls==1 && warnings==(unsigned)fault && kicks==0);
    assert(d.backlight.state.target==80 && !d.backlight.state.controlled);
   }
   d=fresh(firmware);p.data=&d;pipe_failure=true;
@@ -300,19 +307,25 @@ def main():
         execute(args.tree, source, directory, 'current')
         if args.old_source:
             execute(args.tree, args.old_source.read_text(), directory, 'old-unready-restore', True,
-                    'dpms_calls==0 && warnings==0 && kicks==0')
+                    'dpms_calls==1 && warnings==0 && kicks==0')
         if args.negative_controls:
             guard = '\t\tif (!dcp_backlight_active(dcp))\n\t\t\treturn 0;\n'
-            warning = '\t\tif (ret)\n\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
+            check = '\t\tif (ret && ret != -ENODATA)\n'
+            warning = check + '\t\t\tdev_warn(dcp->dev, "backlight restore unavailable: %d\\n", ret);'
+            restore = '\t\tret = dcp_backlight_dpms(dcp, true);\n' + warning
             controls = (
                 ('missed-panel-cycle', '\tdcp_cycle_handed_over_panel(dcp);', '',
                  '!d->panel_cold_poweron'),
-                ('unready-restore', guard, '', 'dpms_calls==0 && warnings==0 && kicks==0'),
-                ('premature-control', guard, '\t\tdcp->backlight.state.controlled = true;\n' + guard,
+                ('lost-early-on', restore, guard + restore,
+                 'dpms_calls==1 && warnings==0 && kicks==0'),
+                ('unready-warning', check, '\t\tif (ret)\n',
+                 'dpms_calls==1 && warnings==0 && kicks==0'),
+                ('premature-control', restore, '\t\tdcp->backlight.state.controlled = true;\n' + restore,
                  '!d.backlight.state.ready && !d.backlight.state.controlled'),
-                ('lost-ready-restore', guard, '\t\treturn 0;\n', 'dpms_calls==1 && kicks==1'),
-                ('muted-real-error', warning, warning.replace('if (ret)', 'if (false)'),
-                 'dpms_calls==1 && warnings==1 && kicks==0'))
+                ('lost-ready-restore', restore, '\t\tif (dcp_backlight_active(dcp))\n\t\t\treturn 0;\n' + restore,
+                 'dpms_calls==1 && kicks==1'),
+                ('muted-real-error', warning, warning.replace('if (ret && ret != -ENODATA)', 'if (false)'),
+                 'warnings==(unsigned)fault'))
             for name, old, new, assertion in controls:
                 assert source.count(old) == 1, (name, source.count(old))
                 execute(args.tree, source.replace(old, new), directory, name, True, assertion)
