@@ -121,7 +121,8 @@ pub(crate) mod ta {
         0x16c39, 0x1c910,
     ];
 
-    /// Index of register #33 (PBREQ: the initial PB size in pages, 0x3c when clustered).
+    /// Index of register #33 (PBREQ: the initial PB size in pages, 0x3c on two clusters, 0x5c on
+    /// four).
     pub(crate) const REG_PBREQ: usize = 32;
 }
 
