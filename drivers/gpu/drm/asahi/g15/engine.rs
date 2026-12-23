@@ -1638,15 +1638,18 @@ impl Firmware {
         let p = &scrub.passes[k];
         let pass = p.refs();
         let mut lap = Lap::start();
-        let geo = Geometry::new(u, pass.heap_gva);
+        let mut geo = Geometry::new(u, pass.heap_gva);
         // Clustered tiling: one layer, one sample, 32x32 utiles, unless the submission asked
         // for single-cluster vertex work, and a zeroed buffer holds this geometry.
         let mut cl = None;
         if encode::cluster_eligible(u, &geo) {
-            let bytes = ClusterLayout::new(&geo, 0).bytes;
+            let clusters = self.cfg.num_clusters;
+            let bytes = ClusterLayout::new(&geo, 0, clusters).bytes;
             if let Some(c) = self.slots.claim_ct(&mut f.claims, bytes)? {
                 let base = scrub.cts[c].gva.unwrap_or(0);
-                cl = Some(ClusterLayout::new(&geo, base));
+                let layout = ClusterLayout::new(&geo, base, clusters);
+                geo.tpc_bytes = layout.tpc_bytes;
+                cl = Some(layout);
             }
         }
         lap.lap(&mut self.engine.prof.claim_ns);
