@@ -74,11 +74,12 @@ why = "T6031 (M3 Max, J514C/J516C): restore 125f0497 stub GPU firmware row dropp
 upstream = "re-adds 125f0497 FirmwareBuild entry onto rtb-1 e5ad5200035c + t6031.rs with strict fwabi registration; drops once confirmed redundant or landed upstream"
 
 [[carry]]
-pr = "aurora-silicon/linux#7047"
-commit = "302f47bbfa1ef8c345999238029ec32996796a93"
-commits = ["17a9b2cbf69b7d44edb83530c50081e311f2d508", "fa22949b22b86118e1f28acb4ad8da5f82ce5aed", "302f47bbfa1ef8c345999238029ec32996796a93"]
-why = "Cold-boot M1 Macs (J313 M1 Air, J314s/J316s M1 Pro, J314c/J316c 14\"/16\" M1 Max, J293): board-bounded xart_guard_pins=1, MODULE_INFO(xart_guard_pins_abi/xart_guard_pins_j314c), diag ABI 4 (xart_guard_pins + legacy matching), and fail-closed ownership list/keybag validation (ports omacom/linux-aurora#528 onto 7.3)"
-note = "clean rtb-1 port of upstream PR aurora-silicon/linux#7047 @ 679d1d56385f (8/8 CI green including apple-build + KUnit sep 568/568, restoring Setup::Windows per-entry ignore in Guard::load()); replays cleanly onto rtb-1 eaa4888ea110 with all sleep/SEP carries"
+ours = "xart-pin-7.3"
+commit = "ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"
+commits = ["ad5fa41631b42bfeeb7565cbfda1272f6bfbb306"]
+why = "Cold-boot M1 Macs (J313/T8103, T6000/T6001): opt-in xart_guard_pins=1 pins up to three pre-Linux SEP-xART lockers rewritten during first Touch ID setup and honors persisted pin entries across reboots (aurora-silicon/linux#2765 remains open)"
+upstream = "cherry-picked from 2de980335244 onto rtb-1 e5ad5200035c; drops once aurora-silicon/linux#2765 lands persistent xART pins upstream"
+note = "back in place of aurora-silicon/linux#7047, so this carry builds the tree that was tested on lab Macs (eadb835e3c4c)"
 
 [[carry]]
 pr = "aurora-silicon/linux#6639"
