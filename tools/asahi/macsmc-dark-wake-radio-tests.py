@@ -24,7 +24,8 @@ typedef unsigned long long u64;
 typedef long long ktime_t;
 
 #define BIT_ULL(nr) (1ULL << (nr))
-#define SMC_DARK_WAKES_MAX 128
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define SMC_DARK_WAKES_MAX 1
 #define SMC_RADIO_DARK_WAKES_MAX 8
 #define dev_info(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define dev_warn(dev, fmt, ...) do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
@@ -124,6 +125,16 @@ int main(void)
 	assert(fake_dark_wake);
 	assert(dark_wake_set_calls == 1);
 	assert(smc.dark_wakes == 1 && smc.radio_dark_wakes == 0);
+	cases++;
+
+	/* 4. The next wake in a row is a full one, even for wifibt with its higher limit. */
+	smc.wake_record = BIT_ULL(13);
+	fake_dark_wake = false;
+	fake_radio_armed = false;
+	dark_wake_set_calls = 0;
+	apple_smc_dark_wake(&smc);
+	assert(!fake_dark_wake);
+	assert(dark_wake_set_calls == 0);
 	cases++;
 
 	printf("%u macsmc dark-wake radio controls passed\n", cases);
