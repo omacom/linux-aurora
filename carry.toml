@@ -216,3 +216,10 @@ ours = "gpu-deep-veto-at-probe"
 commit = "9a3f2125244742a4b021df45fd8e06dbff5c65ff"
 why = "M3 MacBook Air on 14.x firmware, M3 Ultra, and the base M5 on its 25G76 GPU firmware: the GPU driver can never take a deep sleep there, so a deep sleep request falls back to s2idle before the freeze instead of being refused after it, which leaves the Mac awake"
 upstream = "uses the devm_apple_sleep_deep_veto() list that dwc3-apple and thunderbolt already use; not posted to aurora-silicon/linux yet"
+
+[[carry]]
+ours = "gpu-deep-veto-g15"
+commit = "f7fd4a87582905081ee01f62171c2b08dfcee26e"
+deps = ["gpu-deep-veto-at-probe"]
+why = "M3 Pro and M3 Max MacBook Pros on the G15 GPU driver (J514s, J516s, J514c, J516c, J514m, J516m), which has no firmware restart and refuses every deep sleep: a deep sleep request falls back to s2idle before the freeze instead of failing the suspend"
+upstream = "same path as gpu-deep-veto-at-probe; a separate entry so it can be dropped on its own"
