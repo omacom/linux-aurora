@@ -1615,8 +1615,8 @@ static void dcp_backlight_v27_wake_preserves_blank_test(struct kunit *test)
 static void dcp_backlight_test_work(struct work_struct *work) {}
 static void dcp_backlight_test_kick(struct apple_dcp *dcp) {}
 
-/* The CRTC goes off before (@off) or after the default level is registered. */
-static struct apple_dcp *dcp_backlight_test_start(struct kunit *test, bool off)
+/* The CRTC goes off (@off) and on again (@on) before the default level is registered. */
+static struct apple_dcp *dcp_backlight_test_start(struct kunit *test, bool off, bool on)
 {
 	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
 
@@ -1632,6 +1632,8 @@ static struct apple_dcp *dcp_backlight_test_start(struct kunit *test, bool off)
 
 	if (off)
 		KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, false), -ENODATA);
+	if (on)
+		KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, true), -ENODATA);
 	KUNIT_ASSERT_EQ(test, dcp_backlight_configure(dcp, 600, false, 0, true, 300,
 						      dcp_backlight_test_kick), 0);
 	flush_work(&dcp->bl_register_wq);
@@ -1649,7 +1651,7 @@ static void dcp_backlight_off_before_registration_test(struct kunit *test)
 	struct dcp_backlight_state *state;
 	struct apple_dcp *dcp;
 
-	dcp = dcp_backlight_test_start(test, true);
+	dcp = dcp_backlight_test_start(test, true, false);
 	state = &dcp->backlight.state;
 	KUNIT_EXPECT_TRUE(test, dcp_backlight_level_known(dcp));
 	KUNIT_EXPECT_EQ(test, dcp_bl_actual(state), 0);
@@ -1666,23 +1668,24 @@ static void dcp_backlight_off_before_registration_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, present.nits, 368U);
 
 	/* Without a new level, the registered default. */
-	dcp = dcp_backlight_test_start(test, true);
+	dcp = dcp_backlight_test_start(test, true, false);
 	KUNIT_ASSERT_EQ(test, dcp_backlight_dpms(dcp, true), 0);
 	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
 	KUNIT_EXPECT_EQ(test, present.nits, 300U);
 
 	/* A panel that stays on keeps the loader's level: nothing known or sent. */
-	dcp = dcp_backlight_test_start(test, false);
+	dcp = dcp_backlight_test_start(test, false, false);
 	KUNIT_EXPECT_FALSE(test, dcp_backlight_level_known(dcp));
 	KUNIT_EXPECT_FALSE(test, dcp_backlight_pending(dcp));
 
-	/* Off and on again before the registration is on. */
-	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dcp);
-	spin_lock_init(&dcp->backlight.lock);
-	KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, false), -ENODATA);
-	KUNIT_EXPECT_EQ(test, dcp_backlight_dpms(dcp, true), -ENODATA);
-	KUNIT_EXPECT_FALSE(test, dcp->backlight.state.dpms_off);
+	/* Off and on again before the registration is on: a request lights it. */
+	dcp = dcp_backlight_test_start(test, true, true);
+	state = &dcp->backlight.state;
+	KUNIT_EXPECT_FALSE(test, state->dpms_off);
+	KUNIT_EXPECT_FALSE(test, dcp_backlight_level_known(dcp));
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(state, 368, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, present.nits, 368U);
 }
 
 static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
