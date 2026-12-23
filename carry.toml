@@ -243,3 +243,10 @@ commit = "e3b5f3d9988df3174531f8c6c2d197da67cf7610"
 commits = ["c5632fd63d13727a21881b330f94b1d64a7fa6cc", "e3b5f3d9988df3174531f8c6c2d197da67cf7610"]
 why = "Macs whose ANE platform check declines (an M2 Air on a 13.5 stub, an M3 Pro on 14.7 OS firmware, omacom/linux-aurora#678): ane_t6021 failed to load, and apple-isp, which links against it, failed with it, so the built-in camera was gone from -14 on. ane_t6021 now stays loaded without registering, and the camera runs without the ANE"
 note = "merged to main as c220787ea91a, after rtb-1; applied as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6925"
+commit = "57f6dc9188e8a8f5cf7bcb414fb559eac13b2a6e"
+deps = ["aurora-silicon/linux#6644"]
+why = "M1 (T8103) on 27.2 OS firmware: #6644 read header word 0x234 as 64 bits and took in the 0x40 at 0x238, so apple-pmp-t8103 failed to probe with -EINVAL; read the 32-bit __DATA offset, as -21's driver already worked on 27.2"
+note = "Fixes #6644; merged to main, after rtb-1; applied as is; drops at the sync that brings it in"
