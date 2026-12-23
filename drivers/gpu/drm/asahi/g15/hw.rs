@@ -617,7 +617,6 @@ pub(crate) mod sizes {
     pub(crate) const COMPUTE_SLOTS: usize = 16;
     pub(crate) const RENDER_SLOTS: usize = 16;
     pub(crate) const CT_BUFS: usize = 2 * RENDER_SLOTS;
-    pub(crate) const CLUSTER_PB_PAGES: u32 = 0x3c;
     pub(crate) const MAX_ATTACHMENTS: usize = 16;
     pub(crate) const MAX_CLIENT: usize = 320;
     pub(crate) const PB_PAGES: u32 = 16384;
@@ -676,7 +675,7 @@ pub(crate) mod tuning {
     pub(crate) const SUBMIT_AHEAD: bool = true;
     /// Computes and renders in one prefix.
     pub(crate) const MIXED_PREFIX: bool = true;
-    /// Two-cluster vertex clustering.
+    /// Vertex work on all clusters.
     pub(crate) const VERTEX_CLUSTERING: bool = true;
     /// Background zeroing of retired storage; also zero aux, heap and scene-user.
     pub(crate) const CT_ASYNC: bool = true;
