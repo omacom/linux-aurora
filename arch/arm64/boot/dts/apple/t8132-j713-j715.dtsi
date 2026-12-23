@@ -506,6 +506,8 @@
 	iommus = <&aop_dart 8>;
 };
 
+#include "t8132-dispext-pmp.dtsi"
+
 /*
  * SWDF/SWUF can stay busy without end in CMD1 on the SN201202x Type-C PD
  * controllers (reproduced against a dual-role PD partner), wedging
