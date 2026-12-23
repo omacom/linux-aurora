@@ -304,8 +304,11 @@ static inline bool dcp_bl_fade_step(struct dcp_backlight_state *state,
 
 static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 {
-	if (!state->ready)
+	if (!state->ready) {
+		/* Kept for the registration: dcp_bl_start_off(). */
+		state->dpms_off = !on;
 		return -ENODATA;
+	}
 	state->controlled = true;
 	state->retries = 0;
 	if (state->dpms_off != !on) {
@@ -313,6 +316,19 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 		dcp_bl_jump(state);
 	}
 	return 0;
+}
+
+/*
+ * The CRTC went off before the level was registered, as at a start with the
+ * lid closed.  The panel is dark, and no present will say so: that needs the
+ * CRTC on.  So the level is known, 0, and the target waits for DPMS on.
+ */
+static inline void dcp_bl_start_off(struct dcp_backlight_state *state)
+{
+	state->controlled = true;
+	state->dpms_off = true;
+	state->actual = 0;
+	state->level_known = true;
 }
 
 /*
