@@ -570,8 +570,11 @@ impl Slots {
     }
 
     /// Allocates the compute slots, the pass slots, the compute slots' barriers, the clustering
-    /// buffers and the scrub workqueue.
-    pub(crate) fn new(objects: &mut Objects) -> Result<Self> {
+    /// buffers and the scrub workqueue. Only a two-cluster GPU gets clustering buffers: the
+    /// encoded layout and register values are those of two clusters, and with the four clusters
+    /// of a T6034 they corrupt the vertex output and leak PB blocks until the GPU faults.
+    /// Without a buffer a render runs its vertex work on one cluster ([`Self::claim_ct`]).
+    pub(crate) fn new(objects: &mut Objects, num_clusters: u32) -> Result<Self> {
         // Clustered tiling needs three records in each preemption buffer (two per-cluster plus
         // an aggregate), each buffer then spanning two pages from the same payload offset.
         let pre_records = if tuning::VERTEX_CLUSTERING { 3 } else { 2 };
@@ -593,7 +596,7 @@ impl Slots {
             compute.push(part.with_barrier(barrier), GFP_KERNEL)?;
         }
         // Clustering storage: GPU-cached client view and shared upper alias.
-        if pre_records == 3 {
+        if tuning::VERTEX_CLUSTERING && num_clusters == 2 {
             for k in 0..sizes::CT_BUFS as u64 {
                 let ct = alloc(
                     objects,
