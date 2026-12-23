@@ -17,7 +17,15 @@ MUTATIONS = {
     # The PM core takes deep sleep whatever the platform says.
     "core-ignores-veto": ("pm_suspend", "state = PM_SUSPEND_TO_IDLE;", ";"),
     # Only the sleep driver's own check counts, no driver's veto.
-    "drivers-ignored": ("apple_sleep_deep_vetoed", "veto->vetoes(veto->dev)", "false"),
+    "drivers-ignored": ("apple_sleep_driver_vetoes_deep", "veto->vetoes(veto->dev)", "false"),
+    # The M4 Max's sleep driver asks only for the enclave, not the driver list.
+    "t6041-drivers-ignored": (
+        "t6041_sleep_deep_vetoed",
+        "t6041_sleep && apple_sleep_driver_vetoes_deep(t6041_sleep->dev)",
+        "false",
+    ),
+    # The M4 Max's sleep driver takes deep sleep without the enclave.
+    "t6041-enclave-ignored": ("t6041_sleep_deep_vetoed", "!apple_sleep_enclave_is_bound()", "false"),
     # SoCs that require apple_sep skip the pre-freeze deep veto while unbound.
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
     # SoCs whose gate list names the SEP skip the pre-freeze veto while it is unbound.
@@ -58,10 +66,13 @@ functions |= {
         "apple_sleep_enclave_bound",
         "apple_sleep_deep_veto_drop",
         "devm_apple_sleep_deep_veto",
+        "apple_sleep_enclave_is_bound",
+        "apple_sleep_driver_vetoes_deep",
         "apple_sleep_deep_vetoed",
         "apple_sleep_gates_sep",
     )
 }
+t6041 = (root / "drivers/soc/apple/t6041-sleep.c").read_text()
 functions |= {
     name: function(pm_shim, name)
     for name in (
@@ -71,6 +82,7 @@ functions |= {
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
+functions["t6041_sleep_deep_vetoed"] = function(t6041, "t6041_sleep_deep_vetoed")
 # Read for what they must contain, not built.
 static = {"apple_sleep_probe": function(sleep, "apple_sleep_probe")}
 
@@ -125,6 +137,12 @@ t6040_soc = re.search(
     re.M | re.S,
 )
 assert t6040_soc and ".require_enclave = true," in t6040_soc[1], "t6040_sleep_soc"
+
+# The M4 Max's sleep driver answers the PM core through its own check.
+t6041_ops = re.search(
+    r"^static const struct platform_suspend_ops t6041_sleep_ops = \{(.*?)^\};", t6041, re.M | re.S
+)
+assert t6041_ops and ".deep_vetoed = t6041_sleep_deep_vetoed," in t6041_ops[1], "t6041_sleep_ops"
 
 fixture = Path(__file__).with_suffix(".c").read_text()
 actual = structure(sleep, "apple_sleep_deep_veto") + "".join(functions.values())
