@@ -15,6 +15,8 @@ MUTATIONS = {
     ),
     # The M5 backend no longer vetoes.
     "m5-no-veto": ("probe_m5", "            veto_deep_sleep(pdev);\n", ""),
+    # The G15 driver no longer vetoes, or vetoes only after its firmware has started.
+    "g15-no-veto": ("probe_g15", "        veto_deep_sleep(pdev);\n", ""),
     # The veto asks nothing at sleep time: it counts only while a callback says so.
     "veto-with-callback": ("veto_deep_sleep", "None", "Some(always)"),
 }
@@ -65,5 +67,11 @@ check(
 check(
     re.search(r"crate::m5::probe\(.*?\)\?;.*?veto_deep_sleep\(pdev\);", fns["probe_m5"], re.S),
     "probe_m5() doesn't veto after the backend probes",
+)
+# G15: no firmware restart, so no deep sleep; vetoed before the firmware starts, so a probe
+# that fails after the start (and keeps the device bound) keeps the veto too.
+check(
+    re.search(r"sleep_pd_init\(pdev\.as_ref\(\)\)\?;.*?veto_deep_sleep\(pdev\);", fns["probe_g15"], re.S),
+    "probe_g15() doesn't veto after its power domain is set up",
 )
 print("ok - GPU deep-sleep vetoes at probe")
