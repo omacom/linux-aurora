@@ -186,16 +186,50 @@ static void dpm_save_errno(int error)
 	saved_errno = error;
 }
 
+/* A DT node, and the sleep driver's lookup of a gate's node: each found one is referenced. */
+struct device_node {
+	const char *name;
+	int refs;
+};
+
+struct apple_sleep_gate_coproc {
+	struct device_node *node;
+};
+
+static struct device_node *sleep_gate_node(const struct apple_sleep_gate_coproc *g)
+{
+	if (g->node)
+		g->node->refs++;
+	return g->node;
+}
+
+/* The node name up to its unit address, as the kernel's helper compares it. */
+static bool __maybe_unused of_node_name_eq(const struct device_node *np, const char *name)
+{
+	size_t len = strcspn(np->name, "@");
+
+	return strlen(name) == len && !strncmp(np->name, name, len);
+}
+
+static void __maybe_unused of_node_put(struct device_node *np)
+{
+	if (np)
+		np->refs--;
+}
+
 /* The sleep driver. */
 struct apple_sleep_soc {
 	bool apcie_ports_host;
 	bool require_enclave;
+	const struct apple_sleep_gate_coproc *gate_coprocs;
+	unsigned int ngate_coprocs;
 };
 
 struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
 	bool apcie_ports_unowned;
+	bool sep_gated;
 };
 
 static struct apple_sleep *apple_sleep;
@@ -441,6 +475,39 @@ int main(void)
 	sep_pm_unregister();
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "enclave unregistered again: s2idle");
 	s.soc = &other;
+
+	/* Which SoCs that is: a gate list with a node named "sep", whatever its unit address. */
+	{
+		struct device_node sep = { .name = "sep@242400000" };
+		struct device_node aop = { .name = "aop@24ac00000" };
+		struct device_node sepos = { .name = "sepos@0" };
+		const struct apple_sleep_gate_coproc with_sep[] = {
+			{ .node = &aop }, { .node = NULL }, { .node = &sep },
+		};
+		const struct apple_sleep_gate_coproc without[] = {
+			{ .node = &aop }, { .node = &sepos }, { .node = NULL },
+		};
+		const struct apple_sleep_soc gated = { .gate_coprocs = with_sep, .ngate_coprocs = 3 };
+		const struct apple_sleep_soc ungated = { .gate_coprocs = without, .ngate_coprocs = 3 };
+		const struct apple_sleep_soc no_gates = { 0 };
+
+		assert(apple_sleep_gates_sep(&gated));
+		assert(!apple_sleep_gates_sep(&ungated));
+		assert(!apple_sleep_gates_sep(&no_gates));
+		assert(!sep.refs && !aop.refs && !sepos.refs);
+		printf("ok - gate lists naming the SEP\n");
+	}
+
+	/* Any other SoC whose gate list names the SEP: its gate refuses an unbound one late. */
+	s.sep_gated = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "SEP gate, unbound enclave: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));
+	assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL, NULL) == 0);
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "SEP gate, registered enclave: deep");
+	sep_pm_unregister();
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "SEP gate, enclave gone again: s2idle");
+	s.sep_gated = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "no SEP gate, no enclave: deep");
 
 	/* A USB4 port asks its PCIe tunnel each time. */
 	port.drvdata = &acio;

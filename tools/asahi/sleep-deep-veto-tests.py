@@ -20,8 +20,16 @@ MUTATIONS = {
     "drivers-ignored": ("apple_sleep_deep_vetoed", "veto->vetoes(veto->dev)", "false"),
     # SoCs that require apple_sep skip the pre-freeze deep veto while unbound.
     "enclave-missing-ignored": ("sleep_enclave_missing_for", "!bound", "false"),
+    # SoCs whose gate list names the SEP skip the pre-freeze veto while it is unbound.
+    "sep-gate-ignored": ("sleep_enclave_missing", "s->sep_gated", "false"),
     # Cold hibernation restore leaves stale enclave_bound set until async rebind.
     "cold-restore-keeps-enclave": ("sep_pm_notify", "apple_sleep_enclave_bound(false);", ";"),
+    # A gate on any node counts as the SEP's, so every SoC with a gate list falls back.
+    "gates-sep-any-node": ("apple_sleep_gates_sep", 'np && of_node_name_eq(np, "sep")', "np"),
+    # The gate's node reference is kept after the check.
+    "gates-sep-leaks": ("apple_sleep_gates_sep", "of_node_put(np);", ";"),
+    # Probe never records that the gate list names the SEP: the fallback never runs.
+    "sep-gated-unset": ("apple_sleep_probe", "s->sep_gated = apple_sleep_gates_sep(s->soc);", ""),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
 }
@@ -34,6 +42,7 @@ resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
 sleep_t6040 = (root / "drivers/soc/apple/sleep-t6040.h").read_text()
+sleep_t8103 = (root / "drivers/soc/apple/sleep-t8103.h").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
@@ -50,6 +59,7 @@ functions |= {
         "apple_sleep_deep_veto_drop",
         "devm_apple_sleep_deep_veto",
         "apple_sleep_deep_vetoed",
+        "apple_sleep_gates_sep",
     )
 }
 functions |= {
@@ -61,11 +71,36 @@ functions |= {
     )
 }
 functions["apple_cio_deep_vetoed"] = function(acio, "apple_cio_deep_vetoed")
+# Read for what they must contain, not built.
+static = {"apple_sleep_probe": function(sleep, "apple_sleep_probe")}
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
-    assert functions[name].count(old) == 1, args.mutation
-    functions[name] = functions[name].replace(old, new)
+    target = static if name in static else functions
+    assert target[name].count(old) == 1, args.mutation
+    target[name] = target[name].replace(old, new)
+
+
+def check(ok, what):
+    """A failed source check, reported the way the built test reports one."""
+    if not ok:
+        print(f"FAIL line {sys._getframe(1).f_lineno}: {what}")
+        sys.exit(1)
+
+
+# Probe records once whether the SoC's gate list names the SEP; the veto reads only that.
+check(
+    "s->sep_gated = apple_sleep_gates_sep(s->soc);" in static["apple_sleep_probe"],
+    "apple_sleep_probe() doesn't set sep_gated",
+)
+
+# T8103 (M1) is covered through its gate list, not require_enclave.
+t8103_gates = re.search(
+    r"^static const struct apple_sleep_gate_coproc t8103_gate_coprocs\[\] = \{(.*?)^\};",
+    sleep_t8103,
+    re.M | re.S,
+)
+check(t8103_gates and '.compatible = "apple,sep"' in t8103_gates[1], "T8103 gate list lost the SEP")
 
 # Both of the sleep driver's tables answer the PM core.
 for table in ("apple_sleep_ops", "apple_sleep_early_ops"):
