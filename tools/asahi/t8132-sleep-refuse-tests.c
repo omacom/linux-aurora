@@ -43,7 +43,7 @@ struct apple_sleep_soc {
 struct apple_sleep {
 	const struct apple_sleep_soc *soc;
 	struct device *dev;
-	bool untested, dry_run, apcie_ports_unowned;
+	bool untested, dry_run, apcie_ports_unowned, sep_gated;
 	bool apcie_port_stopped, usb_down_ran, smc_woke_alone, smc_lid_wake_alone;
 	bool wd1_saved, mbox_lost;
 	u32 wd1_saved_ctl, wd1_saved_bite;

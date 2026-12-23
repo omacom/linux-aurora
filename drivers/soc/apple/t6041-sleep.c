@@ -1808,8 +1808,22 @@ static int t6041_sleep_begin(suspend_state_t state)
 	return 0;
 }
 
+/*
+ * Asked before anything is frozen: .enter refuses a sleep the enclave has no request
+ * for, after every device has suspended. Without apple_sep, go to s2idle instead.
+ */
+static bool t6041_sleep_deep_vetoed(void)
+{
+	if (apple_sleep_enclave_is_bound())
+		return false;
+	if (t6041_sleep)
+		dev_info(t6041_sleep->dev, "deep sleep vetoed: apple_sep PM is not registered\n");
+	return true;
+}
+
 static const struct platform_suspend_ops t6041_sleep_ops = {
 	.valid = suspend_valid_only_mem,
+	.deep_vetoed = t6041_sleep_deep_vetoed,
 	.begin = t6041_sleep_begin,
 	.wake = t6041_sleep_wake,
 	.end = t6041_sleep_end,
