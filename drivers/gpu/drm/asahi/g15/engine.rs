@@ -23,10 +23,12 @@
 //! Compute share budget: holding a job of another VM behind published flights marks the engine
 //! *contended* for [`SHARE_WINDOW_NS`]. The signal is symmetric: the compute VM waiting behind
 //! another VM's flight also refreshes it, so "contended" means two VMs overlapped within
-//! [`SHARE_WINDOW_NS`]. While contended, nothing is published behind a flight with computes, and
-//! a prefix's computes, horizon included, are capped at [`SHARE_BUDGET_NS`] over the queue's mean
-//! compute command time (an EWMA of CDM stage times read at retirement), at least one while a
-//! compute slot is free. So a waiting VM waits for one budgeted prefix and the drain rather than
+//! [`SHARE_WINDOW_NS`]. While contended, a prefix's computes, horizon included, are capped at
+//! [`SHARE_BUDGET_NS`] over the queue's mean compute command time (an EWMA of CDM stage times read
+//! at retirement), at least one while a compute slot is free. A further prefix follows a flight
+//! with computes only while no job of another VM is pending and the published computes are
+//! estimated under the budget; it gets what they leave of it.
+//! So a waiting VM waits for one budgeted prefix and the drain rather than
 //! every published horizon (one render prefix more when a VM's render-only flight precedes its
 //! compute prefix). Render-only flights are not budgeted and keep
 //! [`super::hw::tuning::MAX_INFLIGHT`]. Policy only: the encoding, barriers, stamps, slots, the
@@ -529,6 +531,20 @@ impl Engine {
         }
     }
 
+    /// Estimated GPU time of the computes in published prefixes, ns: `u64::MAX` while a queue
+    /// with published computes has no estimate yet.
+    fn published_compute_ns(&self) -> u64 {
+        self.flights
+            .iter()
+            .filter(|f| f.computes != 0)
+            .fold(0u64, |sum, f| {
+                match f.job.queue.avg_compute_ns.load(Ordering::Relaxed) {
+                    0 => u64::MAX,
+                    avg => sum.saturating_add(avg.saturating_mul(f.computes as u64)),
+                }
+            })
+    }
+
     /// Index in `pending` of the next ready job: highest queue priority, then the queue served
     /// least recently, then submission order. `QueueState::priority` is
     /// `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it, so a smaller value
@@ -703,7 +719,7 @@ impl Firmware {
     /// queue WRITE advanced, or a partly sent job): the caller latches the fail-stop.
     pub(crate) fn publish(&mut self, done: &mut Completions) -> Result {
         // The share budget is sampled once per pass; a hold below ends the pass.
-        self.engine.share_ns = self.engine.share_budget(now_ns());
+        let budget = self.engine.share_budget(now_ns());
         let max_inflight = tuning::MAX_INFLIGHT.clamp(1, sizes::FLIGHTS as u32) as usize;
         let mut result = Ok(());
 
@@ -719,13 +735,29 @@ impl Firmware {
                 break;
             };
             let now = now_ns();
-            // Under the share budget nothing follows a flight with computes; a render-only
-            // flight (not budgeted) takes the usual limit. Passing the gated limit into
-            // `pick_affine` ensures a short-prefix compute VM does not override another VM's
-            // pick (and hide the contention hold) while contended.
-            let inflight = if self.engine.share_ns != 0
-                && self.engine.flights.last().is_some_and(|t| t.computes != 0)
-            {
+            // The published computes and the next prefix's share one budget.
+            let published_ns = if budget != 0 {
+                self.engine.published_compute_ns()
+            } else {
+                0
+            };
+            let fits = published_ns < budget;
+            self.engine.share_ns = if fits { budget - published_ns } else { budget };
+            // Under the share budget a flight with computes is followed only while its computes
+            // leave some of the budget and no other VM waits; a render-only flight (not
+            // budgeted) takes the usual limit. Passing the gated limit into `pick_affine`
+            // ensures a short-prefix compute VM does not override another VM's pick (and hide
+            // the contention hold) while contended.
+            let inflight = if budget != 0
+                && self.engine.flights.last().is_some_and(|t| {
+                    t.computes != 0
+                        && (!fits
+                            || self
+                                .engine
+                                .pending
+                                .iter()
+                                .any(|j| !Arc::ptr_eq(&j.vm, &t.job.vm)))
+                }) {
                 1
             } else {
                 max_inflight
