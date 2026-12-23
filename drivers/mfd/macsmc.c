@@ -1396,7 +1396,12 @@ static unsigned int apple_smc_wake_irq(const struct apple_smc *smc)
 	return apple_rtkit_rx_irq(smc->rtk);
 }
 
-#define SMC_DARK_WAKES_MAX		128
+/*
+ * One until the cause is known: an M5 Pro that sleeps again after its second dark wake in a row
+ * resets some seconds later, also with minutes between the two. No other chip has been seen doing
+ * a second one at all. The next wake is a full one, which starts the count again.
+ */
+#define SMC_DARK_WAKES_MAX		1
 #define SMC_RADIO_DARK_WAKES_MAX	8
 
 /*
@@ -1520,7 +1525,7 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 		smc->radio_dark_wakes++;
 	dev_info(smc->dev, "woken for %s alone after %lld.%03lld s asleep: dark wake %u (at most %u in a row)\n",
 		 why, asleep_ms / 1000, asleep_ms % 1000, smc->dark_wakes,
-		 is_radio ? SMC_RADIO_DARK_WAKES_MAX : SMC_DARK_WAKES_MAX);
+		 is_radio ? min(SMC_RADIO_DARK_WAKES_MAX, SMC_DARK_WAKES_MAX) : SMC_DARK_WAKES_MAX);
 	pm_set_dark_wake_irq(apple_smc_wake_irq(smc));
 }
 
