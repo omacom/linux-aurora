@@ -444,7 +444,8 @@ ASAHI_TESTS = {
     't8122-apcie-wake-tests.py': [([], PASS)],
     # The GPU backends that can never take a deep sleep say so at probe.
     'gpu-sleep-veto-tests.py': [([], PASS)]
-        + mutations('--mutation', ('m3-no-veto', 'm5-no-veto', 'veto-with-callback'), []),
+        + mutations('--mutation', ('m3-no-veto', 'm5-no-veto', 'g15-no-veto',
+                                   'veto-with-callback'), []),
     'm3-stamp-admission-tests.py': [(out(), PASS),
                                      (out() + ['--mutation', 'live-reseed'], KILL)],
     'm3-batch-select-tests.py': [(out(), PASS),
