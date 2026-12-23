@@ -230,3 +230,9 @@ commit = "67fd4b2b9b15f7c8db2eda1b1ffff546b4546e2d"
 deps = ["sleep-sep-prefreeze-veto"]
 why = "M4 Max MacBook Pros (J614c, J616c): their own sleep driver never asked the drivers that object to a deep sleep, so with a disk in use on a USB port that can't keep it powered, or behind a Thunderbolt PCIe tunnel that can't be removed, a deep sleep went ahead and lost the disk or was refused after the freeze. It now falls back to s2idle before the freeze"
 upstream = "the T6041 half of aurora-silicon/linux#7585 (merged to main as a39bdb073d82), rebuilt on sleep-sep-prefreeze-veto's check; drops at the sync that brings #7585 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7190"
+commit = "3e08b1114fdc27268a0d619d66a13a558862b133"
+why = "Macs whose NVMe powers off in s2idle (T8132, T8140, T8142, T6040, T8152; J604, J713, J715, J700, J614s and J616s among the opt-in Macs): after a suspend aborted between the NVMe suspend and the ANS power-off, the next deep sleep restored a stale SART snapshot or refused with -ESTALE"
+note = "merged to main as b007276a4556, after rtb-1; applied as is; drops at the sync that brings it in"
