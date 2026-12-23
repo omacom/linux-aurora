@@ -969,6 +969,8 @@ struct apple_sleep {
 	bool fewer_cpus;
 	/* soc->untested, unless the node has apple,sleep-tested: the opt-ins below apply. */
 	bool untested;
+	/* A gate_coprocs entry is the SEP: apple_sleep_gate_failed() refuses it unbound. */
+	bool sep_gated;
 	/* A GP PCIe host whose wake tables the loader didn't publish: a deep sleep is refused */
 	bool gp_pcie_undescribed;
 	struct apple_sleep_region_state *region;
@@ -1625,7 +1627,9 @@ static bool sleep_enclave_missing_for(const struct apple_sleep_soc *soc, bool bo
 
 static bool sleep_enclave_missing(const struct apple_sleep *s)
 {
-	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound));
+	/* A SEP gate would refuse it at .enter, after every device has suspended. */
+	return sleep_enclave_missing_for(s->soc, READ_ONCE(enclave_bound)) ||
+	       (s->sep_gated && !READ_ONCE(enclave_bound));
 }
 
 void apple_sleep_enclave_bound(bool bound)
@@ -1633,6 +1637,12 @@ void apple_sleep_enclave_bound(bool bound)
 	WRITE_ONCE(enclave_bound, bound);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_enclave_bound);
+
+bool apple_sleep_enclave_is_bound(void)
+{
+	return READ_ONCE(enclave_bound);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_enclave_is_bound);
 
 /*
  * A driver that knows, before a sleep starts, that it would refuse a deep one. Kept out of
@@ -4560,6 +4570,22 @@ static struct device_node *sleep_gate_node(const struct apple_sleep_gate_coproc 
 				return np;
 	}
 	return NULL;
+}
+
+/* Whether the SoC's gate list names the SEP node, as apple_sleep_gate_prepare() finds it. */
+static bool apple_sleep_gates_sep(const struct apple_sleep_soc *soc)
+{
+	unsigned int i;
+
+	for (i = 0; i < soc->ngate_coprocs; i++) {
+		struct device_node *np = sleep_gate_node(&soc->gate_coprocs[i]);
+		bool sep = np && of_node_name_eq(np, "sep");
+
+		of_node_put(np);
+		if (sep)
+			return true;
+	}
+	return false;
 }
 
 static void apple_sleep_gate_prepare(struct apple_sleep *s)
@@ -10908,6 +10934,7 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	 */
 	s->untested = s->soc->untested &&
 		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
+	s->sep_gated = apple_sleep_gates_sep(s->soc);
 	s->smc_late_notice = sleep_smc_late_notice_described();
 	if (s->soc->spmi_gen4) {
 		s->spmi_status = SPMI4_STATUS;
