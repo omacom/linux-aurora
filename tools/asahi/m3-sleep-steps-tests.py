@@ -31,6 +31,11 @@ MUTATIONS = {
         '            raise_ps: stopped || domain_lowered,',
         '            raise_ps: stopped,',
     ),
+    # Offer deep sleep on the legacy (14.x) firmware profile, which has no commit-time stop.
+    'deep-on-legacy-profile': (
+        '    t8122 && extended\n',
+        '    t8122\n',
+    ),
     # Lower PS_GFX during an s2idle while already held instead of KeepHeld.
     'lower-domain-on-s2idle-while-held': (
         '    } else if deep {\n'

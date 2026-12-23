@@ -30,6 +30,13 @@ pub(crate) enum PrepareAction {
     KeepHeld,
 }
 
+/// Whether a firmware-driven (deep) sleep can work at all: only the T8122 on the extended
+/// firmware profile has the commit-time stop. Both are fixed at probe, so `.prepare()` refuses
+/// a deep sleep on the same answer that the GPU gives the sleep driver before the freeze.
+pub(crate) fn deep_sleep_supported(t8122: bool, extended: bool) -> bool {
+    t8122 && extended
+}
+
 /// Decides `.prepare()` work from whether the firmware is already held stopped and whether the
 /// target sleep is firmware-driven (`deep`).
 pub(crate) fn prepare_action(held: bool, deep: bool) -> PrepareAction {
@@ -174,6 +181,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn deep_sleep_needs_the_t8122_on_extended_firmware() {
+        assert!(deep_sleep_supported(true, true));
+        // A T8122 on 14.x firmware (the legacy profile), or another chip on this backend.
+        assert!(!deep_sleep_supported(true, false));
+        assert!(!deep_sleep_supported(false, true));
+        assert!(!deep_sleep_supported(false, false));
     }
 
     #[test]

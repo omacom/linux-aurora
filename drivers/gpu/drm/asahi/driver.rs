@@ -339,6 +339,37 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
 #[cfg(CONFIG_APPLE_SOC_SLEEP)]
 extern "C" {
     fn apple_sleep_dry_run() -> bool;
+    fn devm_apple_sleep_deep_veto(
+        dev: *mut core::ffi::c_void,
+        vetoes: Option<unsafe extern "C" fn(*mut core::ffi::c_void) -> bool>,
+    ) -> core::ffi::c_int;
+}
+
+/// For a GPU whose `.prepare` refuses every deep sleep, which it can only do after the freeze:
+/// the sleep driver turns a deep sleep request into suspend-to-idle before anything is frozen
+/// instead. Without a callback the veto always applies; it goes with the device's devres.
+#[cfg(any(CONFIG_DRM_ASAHI_M3_T8122, CONFIG_DRM_ASAHI_M5))]
+fn veto_deep_sleep(pdev: &platform::Device<Core<'_>>) {
+    #[cfg(CONFIG_APPLE_SOC_SLEEP)]
+    {
+        // SAFETY: `pdev` is being probed, so its device is valid, and the veto has no callback
+        // that could outlive the driver data.
+        let ret = unsafe { devm_apple_sleep_deep_veto(pdev.as_ref().as_raw().cast(), None) };
+        if ret == 0 {
+            dev_info!(
+                pdev.as_ref(),
+                "GPU: no deep sleep with this firmware: deep sleep requests suspend to idle\n"
+            );
+        } else {
+            dev_warn!(
+                pdev.as_ref(),
+                "GPU: deep sleep veto not registered ({}): deep sleeps are refused instead\n",
+                ret
+            );
+        }
+    }
+    #[cfg(not(CONFIG_APPLE_SOC_SLEEP))]
+    let _ = pdev;
 }
 
 /// Whether this firmware-driven sleep stops before its commit.
@@ -973,6 +1004,9 @@ impl AsahiPlatformDriver {
             }
         };
         dev_info!(pdev.as_ref(), "M3: firmware ready; common DRM GEM/VM frontend registered\n");
+        if !backend.deep_sleep_supported() {
+            veto_deep_sleep(pdev);
+        }
         Ok(AsahiPlatformDriverData {
             binding,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
@@ -1103,6 +1137,8 @@ impl AsahiPlatformDriver {
             // probe errors drop this local owner while the bound callback is live.
             let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
             let gpu = crate::m5::probe(pdev, &drm, res)?;
+            // This backend has no deep-sleep support: `.prepare` refuses every deep sleep.
+            veto_deep_sleep(pdev);
             let data = try_pin_init!(AsahiDrmRegistrationData {
                 gpu: gpu as Arc<dyn gpu::Gpu>,
                 resources,
