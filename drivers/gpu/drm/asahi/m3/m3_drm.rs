@@ -237,11 +237,20 @@ impl Backend {
         self.holds_pd_in_firmware.load(Ordering::Acquire)
     }
 
+    /// Whether this GPU can take a firmware-driven sleep at all
+    /// ([`crate::m3::m3_sleep_steps::deep_sleep_supported`]).
+    pub(crate) fn deep_sleep_supported(&self) -> bool {
+        crate::m3::m3_sleep_steps::deep_sleep_supported(
+            self.soc.chip_id == 0x8122,
+            self.profile == super::m3_profile::Profile::Extended,
+        )
+    }
+
     /// Closes new GPU publication, waits for active work to retire, and for a firmware-driven
     /// sleep registers the commit-time coprocessor stop.
     pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {
         if deep {
-            if self.soc.chip_id != 0x8122 || self.profile != super::m3_profile::Profile::Extended {
+            if !self.deep_sleep_supported() {
                 return Err(EBUSY);
             }
             // SAFETY: Reads global sleep-controller state.
