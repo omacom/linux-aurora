@@ -233,6 +233,13 @@ struct apple_sleep {
 };
 
 static struct apple_sleep *apple_sleep;
+
+/* The M4 Max's own sleep driver, which has its own suspend ops. */
+struct t6041_sleep {
+	struct device *dev;
+};
+
+static struct t6041_sleep *t6041_sleep;
 static LIST_HEAD(sleep_deep_vetoes);
 static DEFINE_MUTEX(sleep_deep_veto_lock);
 static bool apcie_ports_host_owned;
@@ -362,6 +369,7 @@ static bool counted_vetoed(void)
 }
 
 static const struct platform_suspend_ops apple_ops = { .deep_vetoed = counted_vetoed };
+static const struct platform_suspend_ops t6041_ops = { .deep_vetoed = t6041_sleep_deep_vetoed };
 static const struct platform_suspend_ops other_ops = { 0 };
 
 #define sleep_as(state, expect, why) sleep_as_at(state, expect, why, __LINE__)
@@ -539,5 +547,30 @@ int main(void)
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "port unbound: deep");
 
 	assert(!tunnel_refs && !acio.lock.held && !acio.pcie_tunnel_lock.held);
+
+	/* The M4 Max: its sleep driver asks for the enclave and then the same driver list. */
+	{
+		struct device t6041_dev = { .name = "5023a0000.sleep" };
+		struct t6041_sleep t = { .dev = &t6041_dev };
+		struct device dwc3 = { .name = "702280000.usb" };
+
+		t6041_sleep = &t;
+		suspend_ops = &t6041_ops;
+		sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T6041, unbound enclave: s2idle");
+		assert(strstr(logged, "deep sleep vetoed: apple_sep PM is not registered"));
+		assert(sep_pm_register(NULL, test_sep_event, test_sep_hib, NULL, NULL, NULL,
+				       NULL) == 0);
+		sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T6041, registered enclave: deep");
+		assert(devm_apple_sleep_deep_veto(&dwc3, NULL) == 0);
+		sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "T6041, a driver vetoes: s2idle");
+		assert(strstr(logged, "5023a0000.sleep: deep sleep vetoed by 702280000.usb"));
+		unbind(&dwc3);
+		sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "T6041, veto gone: deep");
+		sep_pm_unregister();
+		t6041_sleep = NULL;
+		sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE,
+			 "T6041 driver gone, unbound enclave: s2idle");
+		suspend_ops = &apple_ops;
+	}
 	return 0;
 }

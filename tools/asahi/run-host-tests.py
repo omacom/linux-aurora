@@ -1558,7 +1558,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('core-ignores-veto', 'drivers-ignored',
                                    'enclave-missing-ignored', 'sep-gate-ignored',
                                    'cold-restore-keeps-enclave', 'acio-silent',
-                                   'gates-sep-any-node', 'gates-sep-leaks', 'sep-gated-unset'), []),
+                                   'gates-sep-any-node', 'gates-sep-leaks', 'sep-gated-unset',
+                                   't6041-drivers-ignored', 't6041-enclave-ignored'), []),
     # A board whose ADT can't give the power-word lists keeps the driver; only deep sleep goes.
     'sleep-adt-unread-tests.py': [([], PASS)]
         + mutations('--mutation', ('unread-fails-probe', 'deep-still-offered', 'unread-silent',
