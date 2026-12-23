@@ -15,13 +15,13 @@
 #include "t603x-j514-j516.dtsi"
 #include "qspi-nvram.dtsi"
 #include "t6031-j514c-j516c.dtsi"
+#include "t6031-hdmi.dtsi"
 
 / {
 	compatible = "apple,j516c", "apple,t6031", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Max, 16 CPU cores, Nov 2023)";
 
 	aliases {
-		atcphy3 = &atcphy3;
 		sep = &sep;
 	};
 };
@@ -183,62 +183,11 @@
 	};
 };
 
-/* The fourth ATC is a DP-only connection to the on-board HDMI converter. */
-&atcphy3 {
-	status = "okay";
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@2 {
-			reg = <2>;
-
-			atcphy3_dp: endpoint {
-				remote-endpoint = <&dcpext0_dpout>;
-			};
-		};
-	};
-};
-
 &dcpext0 {
 	/* J516c on 27.2, DCPEXT0's own A534, A550, and ext272 sleep power. */
 	apple,ext-idle-power = <&dispext_power 0xab4 0xad8>;
 	apple,sleep-power-args = /bits/ 8 <0x01 0x00 0x00 0x01 0x01 0xaa 0xaa 0xaa>;
 	apple,sleep-a500-args = /bits/ 8 <0x00 0x01 0xaa 0xaa 0x00 0x00 0xaa 0xaa>;
-
-	apple,connector-type = "HDMI-A";
-	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
-	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
-	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
-
-	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
-	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
-	phy-names = "dp-phy", "typec0", "typec1", "typec2";
-	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
-		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
-		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
-		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
-		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
-	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
-			    "typec0-dpin0", "typec0-dpin1",
-			    "typec1-dpin0", "typec1-dpin1",
-			    "typec2-dpin0", "typec2-dpin1";
-	mux-index = <0>;
-	apple,dptx-phy = <3>;
-
-	ports {
-		#address-cells = <1>;
-		#size-cells = <0>;
-
-		port@1 {
-			reg = <1>;
-
-			dcpext0_dpout: endpoint {
-				remote-endpoint = <&atcphy3_dp>;
-			};
-		};
-	};
 };
 
 &ane0_dart0 {
@@ -263,7 +212,7 @@
 };
 
 &smc_gpio {
-	/* Keep NFC (0xe), WLAN (19), and add HDMI + DP2HDMI converter power. */
+	/* NFC (0xe), WLAN (19) and the HDMI converter's two power lines (t6031-hdmi.dtsi). */
 	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>,
 				 <19 0x00800000>, <0x1a 0>;
 };

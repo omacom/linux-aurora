@@ -14,6 +14,7 @@
 #include "t603x-j514-j516.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
+#include "t6031-hdmi.dtsi"
 
 / {
 	compatible = "apple,j514m", "apple,t6034", "apple,arm-platform";

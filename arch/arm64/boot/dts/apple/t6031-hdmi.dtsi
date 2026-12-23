@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * HDMI port of the M3 Max MacBook Pros (J514c, J516c, J514m, J516m): dcpext0 drives ATC3 as a
+ * four-lane DP PHY into a DP-to-HDMI converter, and can still lend itself to a USB-C port.
+ *
+ * The macOS 27.2 device trees of the four describe the port alike: atc3-dpphy (port-type 6,
+ * crossbar output 3), dcpext0 on crossbar source 0, and dp2hdmi-gpio0 with hdmi_hpd on AOP GPIO
+ * 42, hdmi_pwr_en on SMC gP0f (template 0x00800000) and dp2hdmi_pwr_en on SMC gP1a (template 0).
+ */
+
+/ {
+	aliases {
+		/* The boot loader fills the PHY's tunables by this alias. */
+		atcphy3 = &atcphy3;
+	};
+};
+
+/* The fourth ATC is a DP-only connection to the on-board HDMI converter. */
+&atcphy3 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy3_dp: endpoint {
+				remote-endpoint = <&dcpext0_dpout>;
+			};
+		};
+	};
+};
+
+&dcpext0 {
+	apple,connector-type = "HDMI-A";
+	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+
+	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
+	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "typec0", "typec1", "typec2";
+	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>,
+		       <&atcphy0_xbar 1>, <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 1>, <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 1>, <&atcphy2_xbar 2>;
+	mux-control-names = "dp-xbar", "typec0", "typec1", "typec2",
+			    "typec0-dpin0", "typec0-dpin1",
+			    "typec1-dpin0", "typec1-dpin1",
+			    "typec2-dpin0", "typec2-dpin1";
+	mux-index = <0>;
+	apple,dptx-phy = <3>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+
+			dcpext0_dpout: endpoint {
+				remote-endpoint = <&atcphy3_dp>;
+			};
+		};
+	};
+};
+
+/* NFC (0xe) and the converter's two power lines */
+&smc_gpio {
+	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>, <0x1a 0>;
+};
