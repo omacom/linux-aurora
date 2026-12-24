@@ -90,6 +90,7 @@
 		clocks = <&clk_disp0>;
 		/* PTD bandwidth request entry 305 in the disp-5 update window. */
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x988>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,display-power = <&dcp_power>;
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -168,6 +169,7 @@
 		power-domains = <&ps_dispext0_cpu>;
 		resets = <&ps_dispext0_cpu>;
 		apple,bw-scratch = <&pmgr_dcp 0 6 0x990>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,ext-idle-power = <&dispext_power 0x36c>;
 		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 		       <&atcphy2 PHY_TYPE_DP>;
@@ -273,6 +275,7 @@
 		power-domains = <&ps_dispext1_cpu>;
 		resets = <&ps_dispext1_cpu>;
 		apple,bw-scratch = <&pmgr_dcp 0 6 0x998>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,ext-idle-power = <&dispext_power 0x6ec>;
 		phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 		       <&atcphy2 PHY_TYPE_DP>;

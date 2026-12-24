@@ -89,6 +89,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 23>;
 		apple,hdcp-channels = <5 6>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		power-domains = <&ps_disp_cpu>;
 		dma-noncoherent;
 		apple,bw-scratch = <&pmgr_dcp 0 4 0>;

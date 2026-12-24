@@ -6585,6 +6585,30 @@ static bool apple_dart_streams_translated(struct apple_dart *dart)
 	return true;
 }
 
+/*
+ * Aura Stage 2 initializes T8152's Gen3 SEP DART stream 0 for SEP CSR
+ * measured-boot handoff before Linux boots, leaving SID 0 enabled in
+ * translation with a valid TTBR and publishing /chosen/aurora,sep-handoff.
+ * Validate that exact state so cold_sep accepts the handed-off stream while
+ * still rejecting unexpected enabled streams when no handoff is present.
+ */
+static bool apple_dart_cold_sep_handoff_valid(struct apple_dart *dart,
+					      bool has_handoff_node)
+{
+	u32 enabled, tcr, ttbr;
+
+	if (!has_handoff_node || !dart->hw->gen3 || !dart->cold_gen3 ||
+	    dart->cold_gen3_sids != BIT(0))
+		return false;
+	enabled = apple_dart_readl(dart, dart->hw->enable_streams);
+	if ((enabled & dart->cold_gen3_sids) != BIT(0))
+		return false;
+	tcr = apple_dart_readl(dart, DART_TCR(dart, 0));
+	ttbr = apple_dart_readl(dart, DART_TTBR(dart, 0, 0));
+	return (tcr & ~dart->hw->tcr_4level) == dart->hw->tcr_enabled &&
+	       (ttbr & dart->hw->ttbr_valid);
+}
+
 static void apple_dart_iounmap_np(void *data)
 {
 	iounmap((__force void __iomem *)data);
@@ -7949,12 +7973,19 @@ params_done:
 	}
 	if (dart->hw->gen3) {
 		struct resource *tlbi;
+		bool cold_sep_handoff = false;
 
 		/* Cold setup only for the instances a T8152 compatible selects. */
 		if (!dart->locked && !dart->cold_gen3) {
 			dev_err(dev, "Gen3 DART is not locked; cold setup is not supported\n");
 			ret = -ENODEV;
 			goto err_clk_disable;
+		}
+		if (cold_sep) {
+			struct device_node *handoff __free(device_node) =
+				of_find_node_by_path("/chosen/aurora,sep-handoff");
+
+			cold_sep_handoff = apple_dart_cold_sep_handoff_valid(dart, handoff != NULL);
 		}
 		if (dart->cold_gen3 &&
 		    (dart->locked || dart->version != 0x300 ||
@@ -7969,7 +8000,8 @@ params_done:
 				   !dev->pm_domain) :
 		      dart->num_streams != 32) ||
 		     (dart->cold_gen3_4level && !dart->four_level) ||
-		     (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids))) {
+		     (!cold_sep_handoff &&
+		      (apple_dart_readl(dart, dart->hw->enable_streams) & dart->cold_gen3_sids)))) {
 			ret = -EINVAL;
 			goto err_clk_disable;
 		}

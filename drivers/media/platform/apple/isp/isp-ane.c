@@ -194,6 +194,9 @@ void isp_ane_attach(struct apple_isp *isp)
 		if (IS_ERR_OR_NULL(ane)) {
 			if (ane)
 				dev_info(isp->dev, "ANE not up yet: no MLVNR this time\n");
+			else
+				dev_warn_once(isp->dev,
+					      "DT missing apple,ane; ANE-accelerated MLVNR disabled\n");
 			return;
 		}
 		WRITE_ONCE(isp->ane, ane);

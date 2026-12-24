@@ -222,15 +222,6 @@
 #include "t6050-isp.dtsi"
 
 /*
- * The ISP firmware runs MLVNR and face detection on the ANE. The K116s ADT's isp0
- * names ane0 as its peer (function-ane_ep_control, ane_data_param_set and
- * ane_data_param_get).
- */
-&isp0 {
-	apple,ane = <&ane0>;
-};
-
-/*
  * The CPU PMU the shared T6050 files turn on for every board (t6050-base.dtsi, measured on
  * the J714s) is held back here until it has been tried on the K116s. To try it, remove
  * this block.

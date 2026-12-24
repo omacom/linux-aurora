@@ -78,6 +78,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext0_dart 23>;
 		apple,hdcp-channels = <7 8>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		power-domains = <&ps_dispext0_cpu>;
 		dma-noncoherent;
 		apple,dcp-index = <1>;
@@ -159,6 +160,7 @@
 		mbox-names = "mbox";
 		iommus = <&dcpext1_dart 23>;
 		apple,hdcp-channels = <9 10>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		power-domains = <&ps_dispext1_cpu>;
 		dma-noncoherent;
 		apple,dcp-index = <2>;
