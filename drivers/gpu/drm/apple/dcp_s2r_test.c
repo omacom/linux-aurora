@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to verify DART wake ordering on s2r_disp_dart_with_dcp pipelines. */
+#include <kunit/device.h>
 #include <kunit/of.h>
 #include <kunit/static_stub.h>
 #include <kunit/test.h>
@@ -1570,6 +1571,77 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 }
 #endif
 
+/* The deep veto answers for an attached display only, by any of its signals. */
+static void dcp_deep_sleep_loses_display_attached_only(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-deep-veto");
+	struct apple_connector *con;
+	struct apple_dcp *dcp;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	dev_set_drvdata(dev, dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	dcp->connector = con;
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	con->connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
+	con->connected = false;
+	dcp->typec_cable_connected = true;
+	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
+	dcp->connector = NULL;
+	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
+	dcp->typec_cable_connected = false;
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	/* A monitor in standby: no hot plug signal, the alt-mode route still held. */
+	dcp->active_typec_route = &dcp->typec_routes[0];
+	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
+	dcp->active_typec_route = NULL;
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	dev_set_drvdata(dev, NULL);
+}
+
+/* Probe puts the processor on the sleep driver's deep veto list only with the property. */
+static void dcp_deep_sleep_veto_registered_by_property(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "dcp-deep-veto-reg");
+	struct property prop = { .name = (char *)"apple,display-lost-in-deep-sleep" };
+	struct device_node np = { .name = "dcp" };
+	struct apple_connector *con;
+	struct apple_dcp *dcp;
+
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
+		kunit_skip(test, "no sleep driver: no deep veto list");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	con = kunit_kzalloc(test, sizeof(*con), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, con);
+	con->connected = true;
+	dcp->connector = con;
+	dev_set_drvdata(dev, dcp);
+	dev->of_node = &np;
+
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(dev));
+	KUNIT_EXPECT_EQ(test, dcp_deep_sleep_veto_init(dev), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(dev));
+
+	np.properties = &prop;
+	KUNIT_EXPECT_EQ(test, dcp_deep_sleep_veto_init(dev), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_driver_vetoes_deep(dev));
+	con->connected = false;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_driver_vetoes_deep(dev));
+
+	/* The devm action drops the entry when the test's device goes. */
+	dev->of_node = NULL;
+	dev_set_drvdata(dev, NULL);
+}
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
@@ -1595,6 +1667,8 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+	KUNIT_CASE(dcp_deep_sleep_loses_display_attached_only),
+	KUNIT_CASE(dcp_deep_sleep_veto_registered_by_property),
 #ifdef CONFIG_HIBERNATION
 	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
 	KUNIT_CASE(dcp_hib_t8103_13_5_can_restart_and_freeze),
