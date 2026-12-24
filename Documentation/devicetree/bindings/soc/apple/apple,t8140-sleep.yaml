@@ -116,10 +116,18 @@ properties:
     description:
       This machine, with the firmware the devicetree describes, has been
       through full sleeps and wakes on its SoC's sleep path. On a SoC whose
-      sleep data the driver still marks untested, deep sleep is then offered,
-      is the default and commits, with no opt-in. Without it, such a SoC's
+      sleep data the driver still marks untested, deep sleep is then offered
+      and commits with no opt-in, and is the default unless
+      apple,sleep-default-s2idle is set. Without it, such a SoC's
       deep sleep is offered only on request and stops before the commit
       unless that is requested too.
+
+  apple,sleep-default-s2idle:
+    type: boolean
+    description:
+      Deep sleep is offered on this machine but left for its owner to choose.
+      s2idle stays the default unless mem_sleep_default=deep is on the kernel
+      command line or user space writes deep to /sys/power/mem_sleep.
 
 required:
   - compatible

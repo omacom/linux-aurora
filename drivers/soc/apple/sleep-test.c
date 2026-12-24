@@ -111,6 +111,21 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 }
 
+/* apple,sleep-default-s2idle sends deep back to s2idle unless the owner asked for deep. */
+static void apple_sleep_test_default_s2idle(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, apple_sleep_keeps_s2idle_default(true, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+	KUNIT_EXPECT_FALSE(test, apple_sleep_keeps_s2idle_default(false, PM_SUSPEND_MEM, PM_SUSPEND_MAX));
+	/* mem_sleep_default=deep on the command line: chosen. */
+	KUNIT_EXPECT_FALSE(test, apple_sleep_keeps_s2idle_default(true, PM_SUSPEND_MEM, PM_SUSPEND_MEM));
+	/* mem_sleep_default=s2idle on the command line: s2idle already, nothing to undo. */
+	KUNIT_EXPECT_FALSE(test, apple_sleep_keeps_s2idle_default(true, PM_SUSPEND_TO_IDLE,
+								 PM_SUSPEND_TO_IDLE));
+	/* Already s2idle by an earlier rule (an untested node, a binned part). */
+	KUNIT_EXPECT_FALSE(test, apple_sleep_keeps_s2idle_default(true, PM_SUSPEND_TO_IDLE,
+								 PM_SUSPEND_MAX));
+}
+
 static void apple_sleep_test_words(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -2054,6 +2069,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_region_rejects_bad_inventory),
 	KUNIT_CASE(apple_sleep_test_t6001_inventory),
 	KUNIT_CASE(apple_sleep_test_known_profiles),
+	KUNIT_CASE(apple_sleep_test_default_s2idle),
 	KUNIT_CASE(apple_sleep_test_ops),
 	KUNIT_CASE(apple_sleep_test_words),
 	KUNIT_CASE(apple_sleep_test_books),

@@ -9019,6 +9019,17 @@ static void apple_sleep_report(void)
 	}
 }
 
+/*
+ * apple,sleep-default-s2idle: deep sleep offered, and its owner's to choose, by
+ * mem_sleep_default=deep or by user space writing deep to /sys/power/mem_sleep. Whether
+ * the default this boot came to (@cur, @def as mem_sleep_default) goes back to s2idle.
+ */
+static bool apple_sleep_keeps_s2idle_default(bool owner_chooses, suspend_state_t cur,
+					     suspend_state_t def)
+{
+	return owner_chooses && cur == PM_SUSPEND_MEM && def != PM_SUSPEND_MEM;
+}
+
 static int apple_sleep_valid(suspend_state_t state)
 {
 	if (state != PM_SUSPEND_MEM)
@@ -10746,9 +10757,9 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	s->ps_aon_all = s->soc->ps_aon_all;
 	/*
 	 * A machine whose firmware has been through full sleeps and wakes on an untested SoC's
-	 * path says so in its node: deep sleep is offered, is the default, and commits, with the
-	 * steps it ran under the opt-ins. A node without it (an older boot loader's DT among
-	 * them) keeps the opt-ins.
+	 * path says so in its node: deep sleep is offered and commits, with the steps it ran
+	 * under the opt-ins, and is the default unless apple,sleep-default-s2idle leaves it to
+	 * the owner. A node without it (an older boot loader's DT among them) keeps the opt-ins.
 	 */
 	s->untested = s->soc->untested &&
 		      !of_property_read_bool(dev->of_node, "apple,sleep-tested");
@@ -10867,6 +10878,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	/* Not on an untested node: there it is asked for by name. */
 	if (s->untested && mem_sleep_current == PM_SUSPEND_MEM)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	if (apple_sleep_keeps_s2idle_default(of_property_read_bool(dev->of_node,
+								   "apple,sleep-default-s2idle"),
+					     mem_sleep_current, mem_sleep_default)) {
+		mem_sleep_current = PM_SUSPEND_TO_IDLE;
+		dev_info(dev, "deep sleep is offered and s2idle stays the default until deep is chosen\n");
+	}
 	if (s->soc->derived) {
 		sleep_pmu_dump_notes(s);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
