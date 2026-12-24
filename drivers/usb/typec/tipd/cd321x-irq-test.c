@@ -5,6 +5,7 @@
 
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -607,6 +608,70 @@ static void cd321x_complete_preserves_ssps_s0_failure_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)0);
 }
 
+/* A command still in CMD1 blocks setup. Neither IRQ nor work may rush its retries. */
+static void cd321x_test_setup_busy(struct kunit *test, struct cd321x_test *t)
+{
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	memcpy(t->ctrl.cmd1, "SSPS", 4);
+	t->cd.pm.setup_pending = true;
+	t->cd.pm.setup_attempts_left = CD321X_RESUME_ATTEMPTS;
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_ASSERT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&t->cd.resume_work));
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0ULL);
+	flush_delayed_work(&t->cd.resume_work);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->cd.resume_work));
+}
+
+/* Let the delayed retry run on its own once the command register clears. */
+static void cd321x_busy_setup_retry_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+	unsigned int i;
+
+	cd321x_test_setup_busy(test, t);
+	scoped_guard(mutex, &t->cd.tps.lock)
+		memset(t->ctrl.cmd1, 0, sizeof(t->ctrl.cmd1));
+	for (i = 0; i < 100; i++) {
+		msleep(20);
+		guard(mutex)(&t->cd.tps.lock);
+		if (!t->cd.pm.setup_pending) {
+			KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+			return;
+		}
+	}
+	KUNIT_FAIL(test, "setup did not recover after CMD1 cleared");
+}
+
+static void cd321x_busy_setup_prepare_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	cd321x_test_setup_busy(test, t);
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
+	memset(t->ctrl.cmd1, 0, sizeof(t->ctrl.cmd1));
+	tipd_complete(t->cd.tps.dev);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+}
+
+static void cd321x_busy_setup_remove_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	cd321x_test_setup_busy(test, t);
+	cd321x_test_stop(&t->cd);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
+	KUNIT_EXPECT_EQ(test, t->cd.pm.phase, CD321X_PM_REMOVED);
+}
+
 /* A polled controller whose plug event never reached the driver */
 static void cd321x_poll_finds_lost_plug_test(struct kunit *test)
 {
@@ -888,6 +953,9 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
 	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
+	KUNIT_CASE_SLOW(cd321x_busy_setup_retry_test),
+	KUNIT_CASE(cd321x_busy_setup_prepare_test),
+	KUNIT_CASE(cd321x_busy_setup_remove_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),

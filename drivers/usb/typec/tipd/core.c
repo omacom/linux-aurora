@@ -2644,12 +2644,26 @@ static const struct cd321x_setup_ops cd321x_setup_ops = {
 static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 {
 	struct tps6598x *tps = &cd321x->tps;
+	unsigned long now = jiffies;
 	int ret;
 
 	lockdep_assert_held(&tps->lock);
 	if (cd321x->pm.phase == CD321X_PM_REMOVED ||
 	    (!cd321x->pm.setup_pending && !(event & ~cd321x_irq_mask(tps))))
 		return 0;
+	/*
+	 * A timed-out command may still be running. A plug IRQ can enter
+	 * here directly and a router notification can advance resume_work.
+	 * Neither should spend a retry before the busy controller had its
+	 * debounce interval. A fresh setup always gets its first try now.
+	 */
+	if (cd321x->pm.setup_pending && cd321x->pm.setup_attempts_left &&
+	    cd321x->pm.setup_attempts_left < CD321X_RESUME_ATTEMPTS &&
+	    time_before(now, cd321x->setup_retry_at)) {
+		mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
+				 cd321x->setup_retry_at - now);
+		return -EAGAIN;
+	}
 	ret = cd321x_setup_run(&cd321x->pm, event, cd321x_irq_mask(tps),
 			       &cd321x_setup_ops, cd321x);
 	/*
@@ -2662,11 +2676,14 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 	    cd321x->pm.phase == CD321X_PM_INITIALIZING)
 		return 0;
 	if (ret < 0) {
-		if (cd321x->pm.setup_attempts_left)
-			mod_delayed_work(system_freezable_wq, &cd321x->resume_work,
-					 msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
-		else
+		if (cd321x->pm.setup_attempts_left) {
+			unsigned long retry = msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS);
+
+			cd321x->setup_retry_at = jiffies + (ret == -EBUSY ? retry : 0);
+			mod_delayed_work(system_freezable_wq, &cd321x->resume_work, retry);
+		} else {
 			dev_err(tps->dev, "controller setup recovery exhausted: %d\n", ret);
+		}
 		return ret;
 	}
 	if (ret && cd321x->reset_by_cut)
