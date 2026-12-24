@@ -11,6 +11,7 @@
 #include <linux/regmap.h>
 
 #include "tps6598x.h"
+#include "cd321x-setup.h"
 
 #define TEST_REG_CMD1		0x08
 #define TEST_REG_DATA1		0x09
@@ -59,6 +60,8 @@ struct cd321x_test_ctrl {
 struct cd321x_test {
 	struct cd321x cd;
 	struct cd321x_test_ctrl ctrl;
+	unsigned int refreshes;
+	unsigned int invalidations;
 };
 
 static void cd321x_test_raise(struct cd321x_test_ctrl *ctrl, u64 event)
@@ -628,6 +631,102 @@ static void cd321x_test_setup_busy(struct kunit *test, struct cd321x_test *t)
 	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->cd.resume_work));
 }
 
+static void cd321x_test_refresh(struct tps6598x *tps)
+{
+	struct cd321x *cd = container_of(tps, struct cd321x, tps);
+	struct cd321x_test *t = container_of(cd, struct cd321x_test, cd);
+
+	t->refreshes++;
+}
+
+static void cd321x_test_invalidate(struct tps6598x *tps)
+{
+	struct cd321x *cd = container_of(tps, struct cd321x, tps);
+	struct cd321x_test *t = container_of(cd, struct cd321x_test, cd);
+
+	t->invalidations++;
+}
+
+static const struct tipd_contaminant_ops cd321x_refresh_ops = {
+	.invalidate = cd321x_test_invalidate,
+	.refresh = cd321x_test_refresh,
+};
+
+static void cd321x_deferred_detector_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.contaminant_ops = &cd321x_refresh_ops;
+	cd321x_test_setup_busy(test, t);
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_LDCM_UPDATE);
+	KUNIT_EXPECT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->refreshes, 1U);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+}
+
+static void cd321x_busy_detector_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.contaminant_ops = &cd321x_refresh_ops;
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	memcpy(t->ctrl.cmd1, "SSPS", 4);
+	cd321x_setup_restart(&t->cd.pm);
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->invalidations, 0U);
+	KUNIT_EXPECT_EQ(test, t->refreshes, 1U);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+}
+
+static void cd321x_latched_detector_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	KUNIT_ASSERT_EQ(test, tipd_prepare(t->cd.tps.dev), 0);
+	t->cd.tps.contaminant_ops = &cd321x_refresh_ops;
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_LDCM_UPDATE);
+	tipd_complete(t->cd.tps.dev);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->refreshes, 1U);
+}
+
+static void cd321x_setup_mask_history_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.contaminant_ops = &cd321x_refresh_ops;
+	t->ctrl.failing_mask_reads = 1;
+	t->ctrl.int_mask = 0;
+	cd321x_setup_restart(&t->cd.pm);
+	cd321x_test_raise(&t->ctrl, SN201202X_INT_LDCM_UPDATE);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->invalidations, 0U);
+	KUNIT_EXPECT_EQ(test, t->refreshes, 1U);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.setup_pending);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->invalidations, 1U);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, t->cd.tps.data->irq_mask1);
+}
+
+static void cd321x_s0_detector_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->cd.tps.contaminant_ops = &cd321x_refresh_ops;
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	cd321x_setup_restart(&t->cd.pm);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)TPS_SYSTEM_POWER_STATE_S0);
+	KUNIT_EXPECT_EQ(test, t->invalidations, 0U);
+}
+
 /* Let the delayed retry run on its own once the command register clears. */
 static void cd321x_busy_setup_retry_test(struct kunit *test)
 {
@@ -956,6 +1055,11 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE_SLOW(cd321x_busy_setup_retry_test),
 	KUNIT_CASE(cd321x_busy_setup_prepare_test),
 	KUNIT_CASE(cd321x_busy_setup_remove_test),
+	KUNIT_CASE(cd321x_deferred_detector_test),
+	KUNIT_CASE(cd321x_latched_detector_test),
+	KUNIT_CASE(cd321x_busy_detector_test),
+	KUNIT_CASE(cd321x_setup_mask_history_test),
+	KUNIT_CASE(cd321x_s0_detector_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),
