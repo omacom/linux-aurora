@@ -68,6 +68,7 @@
 #define T6000_ACC_DVFS_BUSY		BIT_ULL(7)
 #define T6000_ACC_DVFS_RELOCK		0x100101ULL
 #define T6000_ACC_DVFS_APSC		0x40000500101ULL
+#define T6000_ACC_APSC_SNOOZE		0x000f8
 #define T6000_ACC_PERF_CTL		0x00660
 #define T6000_ACC_PERF_EN		0x15ULL
 #define T6000_ACC_LLC_THRTL		0x20240
@@ -293,6 +294,7 @@ enum {
 	T6000_ACCR_AMX,
 	T6000_ACCR_LLC,
 	T6000_ACCR_PPT,
+	T6000_ACCR_SNOOZE,
 	T6000_ACCR_DVFS,
 	T6000_ACCR_N,
 };
@@ -303,16 +305,18 @@ static const u32 t6000_acc_regs[T6000_ACCR_N] = {
 	[T6000_ACCR_AMX]    = T6000_ACC_AMX_THRTL,
 	[T6000_ACCR_LLC]    = T6000_ACC_LLC_THRTL,
 	[T6000_ACCR_PPT]    = T6000_ACC_PPT_THRTL,
+	[T6000_ACCR_SNOOZE] = T6000_ACC_APSC_SNOOZE,
 	[T6000_ACCR_DVFS]   = T6000_ACC_DVFS_CMD,
 };
 
-/* What the quiesce clears in each of the first five */
+/* Enable bits cleared before sleep (0 = save and restore only) */
 static const u64 t6000_acc_enable[T6000_ACCR_DVFS] = {
 	[T6000_ACCR_PERF]   = T6000_ACC_PERF_EN,
 	[T6000_ACCR_ENERGY] = T6000_ACC_ENERGY_EN,
 	[T6000_ACCR_AMX]    = T6000_ACC_THRTL_EN,
 	[T6000_ACCR_LLC]    = T6000_ACC_THRTL_EN,
 	[T6000_ACCR_PPT]    = T6000_ACC_THRTL_EN,
+	[T6000_ACCR_SNOOZE] = 0,
 };
 
 /* In "clkgen": muxes parked onto refclk before PLL0 off, late sleep muxes, and off muxes */
