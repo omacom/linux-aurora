@@ -182,7 +182,6 @@ allOf:
         - apple,wake-enable
         - apple,pinctrl
       properties:
-        apple,sleep-tested: false
         reg:
           minItems: 27
           maxItems: 27
