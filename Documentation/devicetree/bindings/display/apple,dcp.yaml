@@ -469,6 +469,14 @@ properties:
       before the sleep commit, and the internal one restarted after the wake.
       The firmware doesn't take the display down for the sleep itself.
 
+  apple,display-lost-in-deep-sleep:
+    type: boolean
+    description:
+      A display attached to this coprocessor is not known to come back from a
+      deep sleep. While one is attached (a DisplayPort alt-mode route held for
+      it, a USB-C display link, or a connector that reports a display), the
+      system sleeps in s2idle instead.
+
   apple,typec-hybrid-first:
     type: boolean
     description:

@@ -11088,6 +11088,36 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 		(fw27 && dcp->hw.fw27_xrgb_x_alpha);
 }
 
+/*
+ * apple,display-lost-in-deep-sleep: a display attached to this processor is not
+ * known to come back from a deep sleep. While one is, a deep sleep becomes s2idle
+ * before anything is frozen (the sleep driver's deep veto list). Attached means a
+ * DisplayPort alt-mode route held for it, a USB-C display link, or a connector that
+ * reports a display: a monitor in standby drops its hot plug signal but keeps the
+ * route.
+ */
+static bool dcp_deep_sleep_loses_display(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct apple_connector *con;
+
+	if (!dcp)
+		return false;
+	con = READ_ONCE(dcp->connector);
+	if (!READ_ONCE(dcp->active_typec_route) && !READ_ONCE(dcp->typec_cable_connected) &&
+	    !(con && READ_ONCE(con->connected)))
+		return false;
+	dev_info(dev, "a display is attached and would not come back from a deep sleep\n");
+	return true;
+}
+
+static int dcp_deep_sleep_veto_init(struct device *dev)
+{
+	if (!of_property_read_bool(dev->of_node, "apple,display-lost-in-deep-sleep"))
+		return 0;
+	return devm_apple_sleep_deep_veto(dev, dcp_deep_sleep_loses_display);
+}
+
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
@@ -11531,6 +11561,10 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, dcp);
+
+	ret = dcp_deep_sleep_veto_init(dev);
+	if (ret)
+		return ret;
 
 	if (iomfb_is_m4(dcp)) {
 		dcp->fixed_connector_type = DRM_MODE_CONNECTOR_eDP;
