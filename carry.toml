@@ -307,3 +307,10 @@ commit = "b3e7faff8657fdff91038d0a3a14c01235c32866"
 commits = ["b3e7faff8657fdff91038d0a3a14c01235c32866"]
 why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep cleared the APSC snooze bit in all three CPU complexes and the wake never restored it, so idle power stayed higher until a reboot"
 note = "merged to main as 64efd49cf866, after rtb-1; backported to rtb-1 from 8a2217550b41, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8040"
+commit = "eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"
+commits = ["eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"]
+why = "M1 Pro and M1 Max (T6000, T6001): the GPU teardown at sleep entry left the AFR power domain with a floor of 4, and the wake wrote that floor back, so AFR never auto-gated again until a reboot. AFR is now saved before the GPU teardown"
+note = "merged to main as 38eced29e2e2, after rtb-1; backported to rtb-1 from 290c481aac78, applies as is; drops at the sync that brings it in"
