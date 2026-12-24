@@ -352,3 +352,11 @@ commit = "91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"
 commits = ["91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"]
 why = "14-inch M1 Max (J314c): with ASPM L1 on the SD card reader's link (the kernel's devicetree default; the boot loader leaves it off), large reads from the card log bad TLPs and DLLPs, then a malformed TLP, and the reader stays dead until a restart, with or without a sleep. aspm-no-l1 on the reader, which the ASPM core already honors: raw reads 5/5 identical after a fresh boot and 5/5 after a deep sleep, no link error, L1 still off after the relink. Costs the idle L1 saving while awake (the GL9755 has no runtime PM)"
 upstream = "aurora-silicon/linux with the J314c results, and the other boards with this reader once each is tested; drops when upstream marks the reader"
+
+[[carry]]
+ours = "dcp-veto-comment"
+commit = "fa6c404a6009fd1005f6adf0cef3dcbf929c4293"
+commits = ["fa6c404a6009fd1005f6adf0cef3dcbf929c4293"]
+deps = ["t8112-dcpext-deep-veto"]
+why = "Comment only: the display veto's comment said a monitor in standby keeps the route; a USB-C monitor switched off with its button left the port on a J415, and the sleep stayed deep. The comment says so, as the veto's commit message does"
+upstream = "folds into the veto when it goes upstream"
