@@ -345,3 +345,10 @@ commit = "86575df58199bcc23e4b80e6736adcdcf81c21db"
 commits = ["86575df58199bcc23e4b80e6736adcdcf81c21db"]
 why = "PCIe hosts whose links a deep sleep cuts (apple_pcie_deep_cuts_links(): a conventional host set up again at the wake, or a host with managed SIDs whose other ports the radio's recovery trains again; not tunnelled): a disk in use below one, such as a mounted SD card on the 14-inch M1 Max or the 14-inch M4 MacBook Pro, has its link set up from scratch under its file system by a deep sleep (and on the 14-inch M1 Max is power-cycled too). A disk in use (mounted, LUKS, LVM or open) turns the sleep into s2idle before the freeze, as dwc3-apple does for a USB disk; a disk only attached does not. Needed before deep sleep can be the default on Macs with an SD card reader"
 upstream = "aurora-silicon/linux, with the KUnit cases; drops when upstream has an equivalent check"
+
+[[carry]]
+ours = "j314c-sd-aspm-no-l1"
+commit = "91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"
+commits = ["91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"]
+why = "14-inch M1 Max (J314c): with ASPM L1 on the SD card reader's link (the kernel's devicetree default; the boot loader leaves it off), large reads from the card log bad TLPs and DLLPs, then a malformed TLP, and the reader stays dead until a restart, with or without a sleep. aspm-no-l1 on the reader, which the ASPM core already honors: raw reads 5/5 identical after a fresh boot and 5/5 after a deep sleep, no link error, L1 still off after the relink. Costs the idle L1 saving while awake (the GL9755 has no runtime PM)"
+upstream = "aurora-silicon/linux with the J314c results, and the other boards with this reader once each is tested; drops when upstream marks the reader"
