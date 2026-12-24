@@ -27,6 +27,7 @@
 #include <linux/seq_buf.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
+#include <linux/umh.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -1247,6 +1248,25 @@ static void macsmc_dbg_work(struct work_struct *wrk)
 		schedule_delayed_work(&power->dbg_log_work, POWER_LOG_INTERVAL);
 }
 
+/*
+ * From the freezer to the thaw no helper can run: orderly_poweroff() would fail
+ * to start /sbin/poweroff and cut the power at once. The event ended the sleep,
+ * so user space is back shortly. Go on without it if it is not.
+ */
+#define MACSMC_USERSPACE_WAIT	(10 * HZ)
+
+static void macsmc_power_wait_userspace(void)
+{
+	if (usermodehelper_read_lock_wait(MACSMC_USERSPACE_WAIT) > 0)
+		usermodehelper_read_unlock();
+}
+
+static void macsmc_power_orderly_poweroff(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(macsmc_power_orderly_poweroff);
+	orderly_poweroff(true);
+}
+
 static void macsmc_power_critical_work(struct work_struct *wrk)
 {
 	struct macsmc_power *power = container_of(wrk, struct macsmc_power, critical_work);
@@ -1255,6 +1275,10 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
 
 	if (!power->batt)
 		return;
+
+	/* Not when shutting down: helpers are off for good then. */
+	if (system_state <= SYSTEM_RUNNING || system_state == SYSTEM_SUSPEND)
+		macsmc_power_wait_userspace();
 
 	/*
 	 * Avoid duplicate atempts at emergency shutdown
@@ -1298,7 +1322,7 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
 	if (macsmc_battery_read_bcf0(power, &bcf0) == 0 && bcf0 != 0) {
 		power->orderly_shutdown_triggered = true;
 		dev_crit(power->dev, "Battery critical (empty flag set). Triggering orderly shutdown.\n");
-		orderly_poweroff(true);
+		macsmc_power_orderly_poweroff();
 	}
 }
 
@@ -1320,9 +1344,11 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
 			power_supply_changed(power->ac);
 		return NOTIFY_OK;
 	} else if (event == 0x71020000) {
-		/* Critical battery warning */
-		if (power->batt)
+		/* Critical battery warning. It ends a sleep, to shut down properly. */
+		if (power->batt) {
+			pm_system_wakeup();
 			schedule_work(&power->critical_work);
+		}
 		return NOTIFY_OK;
 	} else if ((event & 0xffff0000) == 0x72010000) {
 		/* Button event handled by macsmc-hid, but let's do a debug print */
