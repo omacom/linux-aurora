@@ -1868,6 +1868,7 @@ static int t6000_sleep_display_off(struct apple_sleep *s)
 
 	/* Every PMGR domain as the drivers left it, before the steps below lower any */
 	t6000_domains_save(false);
+	t->afr_saved = readl(s->ps + T6000_PS_AFR);
 
 	/* The internal display's coprocessor, if its driver left it powered: its CPU off */
 	if (s->display[0].asc &&
@@ -2502,7 +2503,6 @@ static void t6000_sleep_commit_regs(struct apple_sleep *s)
 	} else {
 		t->incomplete |= T6000_INCOMPLETE_DCS_KEPT;
 	}
-	t->afr_saved = readl(s->ps + T6000_PS_AFR);
 	t->afr_done = true;
 	writel(0, s->ps + T6000_PS_AFR);
 	readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val, !(val & PS_ACTUAL), 1, 8000);
@@ -2761,10 +2761,14 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 	t->disp2_cluster_valid = false;
 
 	if (t->afr_done) {
-		writel(t->afr_saved, s->ps + T6000_PS_AFR);
-		readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val,
-					  FIELD_GET(PS_ACTUAL, val) == FIELD_GET(PS_TARGET, val),
-					  1, 8000);
+		val = t->afr_saved & ~(T6000_PS_LATCHES | PS_ACTUAL);
+		writel(val, s->ps + T6000_PS_AFR);
+		/* Under AUTO_ENABLE, idle AFR stays gated so PS_ACTUAL reads 0. */
+		if (!(val & PS_AUTO_ENABLE))
+			readl_poll_timeout_atomic(s->ps + T6000_PS_AFR, val,
+						  FIELD_GET(PS_ACTUAL, val) ==
+						  FIELD_GET(PS_TARGET, val),
+						  1, 8000);
 		t->afr_done = false;
 	}
 	if (t->dcs_done) {
