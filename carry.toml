@@ -293,3 +293,10 @@ commit = "de7add850964872d10c6eae8ab864d7ecd5a08a2"
 commits = ["de7add850964872d10c6eae8ab864d7ecd5a08a2"]
 why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep powered the system level cache down and the wake never turned it back on, so memory bandwidth stayed lower until a reboot. Each memory controller's boot way count is now restored on wake"
 note = "merged to main as 3430540060db, after rtb-1; backported to rtb-1 from befb2cd22eb7, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8030"
+commit = "68579c839596bd866b834e16502b1f3ee671c4e1"
+commits = ["68579c839596bd866b834e16502b1f3ee671c4e1"]
+why = "M1 Pro and M1 Max (T6000, T6001): every wake from deep sleep stalled about 63 ms polling the SEP's power domain, which the power manager keeps gated under AUTO_ENABLE. The poll is skipped then, as on the M2 Pro"
+note = "merged to main as dd18e89a547f, after rtb-1; backported to rtb-1 from 8e5b12534ee2, applies as is; drops at the sync that brings it in"
