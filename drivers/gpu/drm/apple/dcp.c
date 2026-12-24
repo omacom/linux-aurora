@@ -11093,8 +11093,8 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
  * known to come back from a deep sleep. While one is, a deep sleep becomes s2idle
  * before anything is frozen (the sleep driver's deep veto list). Attached means a
  * DisplayPort alt-mode route held for it, a USB-C display link, or a connector that
- * reports a display: a monitor in standby drops its hot plug signal but keeps the
- * route.
+ * reports a display. A monitor that leaves the port when it is switched off or put in
+ * standby takes all three with it, as an unplug does, and the sleep stays deep.
  */
 static bool dcp_deep_sleep_loses_display(struct device *dev)
 {
