@@ -323,7 +323,7 @@
 	apple,camera-privacy-led;
 };
 
-/* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */
+/* Touch ID */
 &spi2 {
 	status = "okay";
 };
@@ -332,6 +332,9 @@
 	status = "okay";
 	/* Sensor power is an AP GPIO here, not the Airs' nub GPIO 29. */
 	enable-gpios = <&pinctrl_ap 200 GPIO_ACTIVE_HIGH>;
+	/* ADT spi2/mesa: data ready on AP GPIO 199, as on J613 */
+	interrupt-parent = <&pinctrl_ap>;
+	interrupts = <199 IRQ_TYPE_EDGE_RISING>;
 	spi-cs-setup-delay-ns = <20>;
 	spi-cs-hold-delay-ns = <20>;
 	/* Per-device factory data from this Mac's own iBoot system container. */
