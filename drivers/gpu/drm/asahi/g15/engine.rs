@@ -14,7 +14,7 @@
 //! records, then doorbells (compute, FS, TA). A compute-only job that ends its prefix pulls
 //! further ready compute-only jobs of the same queue and VM into a *horizon* (up to 16, posted
 //! ahead at the observed depth). At most [`super::hw::sizes::FLIGHTS`] prefixes are in flight,
-//! the second only of the same VM, posted behind the first's unconsumed records
+//! all of the same VM, each posted behind the unconsumed records of the one before
 //! (submit-ahead). Ordering is a total order, which satisfies the header barriers and
 //! EXACT_PRIOR ordinals validated at submission. Priming: after a recovered abort and for the
 //! first render prefix after boot, an exclusive one-render prefix rebuilds the render
@@ -23,10 +23,12 @@
 //! Compute share budget: holding a job of another VM behind published flights marks the engine
 //! *contended* for [`SHARE_WINDOW_NS`]. The signal is symmetric: the compute VM waiting behind
 //! another VM's flight also refreshes it, so "contended" means two VMs overlapped within
-//! [`SHARE_WINDOW_NS`]. While contended, nothing is published behind a flight with computes, and
-//! a prefix's computes, horizon included, are capped at [`SHARE_BUDGET_NS`] over the queue's mean
-//! compute command time (an EWMA of CDM stage times read at retirement), at least one while a
-//! compute slot is free. So a waiting VM waits for one budgeted prefix and the drain rather than
+//! [`SHARE_WINDOW_NS`]. While contended, a prefix's computes, horizon included, are capped at
+//! [`SHARE_BUDGET_NS`] over the queue's mean compute command time (an EWMA of CDM stage times read
+//! at retirement), at least one while a compute slot is free. A further prefix follows a flight
+//! with computes only while no job of another VM is pending and the published computes are
+//! estimated under the budget; it gets what they leave of it.
+//! So a waiting VM waits for one budgeted prefix and the drain rather than
 //! every published horizon (one render prefix more when a VM's render-only flight precedes its
 //! compute prefix). Render-only flights are not budgeted and keep
 //! [`super::hw::tuning::MAX_INFLIGHT`]. Policy only: the encoding, barriers, stamps, slots, the
@@ -304,7 +306,7 @@ pub(crate) struct Stats {
     pub(crate) hz_stop: [u64; 5],
     pub(crate) hz_behind: u64,
     pub(crate) hz_ahead: u64,
-    /// Why ready jobs stayed unpublished: the flight limit reached (both flights, or one with
+    /// Why ready jobs stayed unpublished: the flight limit reached (all flights, or one with
     /// computes under the share budget), a channel record unconsumed, no free slot, a job of
     /// another VM behind published flights (the first counts it too when the limit is also
     /// reached).
@@ -529,6 +531,20 @@ impl Engine {
         }
     }
 
+    /// Estimated GPU time of the computes in published prefixes, ns: `u64::MAX` while a queue
+    /// with published computes has no estimate yet.
+    fn published_compute_ns(&self) -> u64 {
+        self.flights
+            .iter()
+            .filter(|f| f.computes != 0)
+            .fold(0u64, |sum, f| {
+                match f.job.queue.avg_compute_ns.load(Ordering::Relaxed) {
+                    0 => u64::MAX,
+                    avg => sum.saturating_add(avg.saturating_mul(f.computes as u64)),
+                }
+            })
+    }
+
     /// Index in `pending` of the next ready job: highest queue priority, then the queue served
     /// least recently, then submission order. `QueueState::priority` is
     /// `DRM_ASAHI_PRIORITY_REALTIME - priority` as `file.rs` passes it, so a smaller value
@@ -703,7 +719,7 @@ impl Firmware {
     /// queue WRITE advanced, or a partly sent job): the caller latches the fail-stop.
     pub(crate) fn publish(&mut self, done: &mut Completions) -> Result {
         // The share budget is sampled once per pass; a hold below ends the pass.
-        self.engine.share_ns = self.engine.share_budget(now_ns());
+        let budget = self.engine.share_budget(now_ns());
         let max_inflight = tuning::MAX_INFLIGHT.clamp(1, sizes::FLIGHTS as u32) as usize;
         let mut result = Ok(());
 
@@ -719,13 +735,29 @@ impl Firmware {
                 break;
             };
             let now = now_ns();
-            // Under the share budget nothing follows a flight with computes; a render-only
-            // flight (not budgeted) takes the usual second one. Passing the gated limit into
-            // `pick_affine` ensures a short-prefix compute VM does not override another VM's
-            // pick (and hide the contention hold) while contended.
-            let inflight = if self.engine.share_ns != 0
-                && self.engine.flights.last().is_some_and(|t| t.computes != 0)
-            {
+            // The published computes and the next prefix's share one budget.
+            let published_ns = if budget != 0 {
+                self.engine.published_compute_ns()
+            } else {
+                0
+            };
+            let fits = published_ns < budget;
+            self.engine.share_ns = if fits { budget - published_ns } else { budget };
+            // Under the share budget a flight with computes is followed only while its computes
+            // leave some of the budget and no other VM waits; a render-only flight (not
+            // budgeted) takes the usual limit. Passing the gated limit into `pick_affine`
+            // ensures a short-prefix compute VM does not override another VM's pick (and hide
+            // the contention hold) while contended.
+            let inflight = if budget != 0
+                && self.engine.flights.last().is_some_and(|t| {
+                    t.computes != 0
+                        && (!fits
+                            || self
+                                .engine
+                                .pending
+                                .iter()
+                                .any(|j| !Arc::ptr_eq(&j.vm, &t.job.vm)))
+                }) {
                 1
             } else {
                 max_inflight
@@ -1638,15 +1670,18 @@ impl Firmware {
         let p = &scrub.passes[k];
         let pass = p.refs();
         let mut lap = Lap::start();
-        let geo = Geometry::new(u, pass.heap_gva);
+        let mut geo = Geometry::new(u, pass.heap_gva);
         // Clustered tiling: one layer, one sample, 32x32 utiles, unless the submission asked
         // for single-cluster vertex work, and a zeroed buffer holds this geometry.
         let mut cl = None;
         if encode::cluster_eligible(u, &geo) {
-            let bytes = ClusterLayout::new(&geo, 0).bytes;
+            let clusters = self.cfg.num_clusters;
+            let bytes = ClusterLayout::new(&geo, 0, clusters).bytes;
             if let Some(c) = self.slots.claim_ct(&mut f.claims, bytes)? {
                 let base = scrub.cts[c].gva.unwrap_or(0);
-                cl = Some(ClusterLayout::new(&geo, base));
+                let layout = ClusterLayout::new(&geo, base, clusters);
+                geo.tpc_bytes = layout.tpc_bytes;
+                cl = Some(layout);
             }
         }
         lap.lap(&mut self.engine.prof.claim_ns);
