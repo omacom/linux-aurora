@@ -2195,7 +2195,11 @@ static int cd321x_ack_events(struct tps6598x *tps)
 	if (event & APPLE_CD_REG_INT_PLUG_EVENT)
 		cd321x->wake_apply = false;
 
-	return tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	ret = tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	/* The cable snapshot does not read the detector. */
+	if (!ret && (event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
+		tps->contaminant_ops->refresh(tps);
+	return ret;
 }
 
 /* Recover events that an interrupt could not read, acknowledge or apply. */
@@ -2614,8 +2618,12 @@ static int cd321x_setup_read_state(void *ctx, u8 *state)
 static int cd321x_setup_read_mask(void *ctx, u64 *mask)
 {
 	struct cd321x *cd321x = ctx;
+	int ret;
 
-	return tps6598x_read64(&cd321x->tps, TPS_REG_INT_MASK1, mask);
+	ret = tps6598x_read64(&cd321x->tps, TPS_REG_INT_MASK1, mask);
+	if (!ret)
+		cd321x->setup_mask_changed = *mask != cd321x_irq_mask(&cd321x->tps);
+	return ret;
 }
 
 static int cd321x_setup_set_s0(void *ctx)
@@ -2664,13 +2672,15 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 				 cd321x->setup_retry_at - now);
 		return -EAGAIN;
 	}
+	cd321x->setup_mask_changed = false;
 	ret = cd321x_setup_run(&cd321x->pm, event, cd321x_irq_mask(tps),
 			       &cd321x_setup_ops, cd321x);
 	/*
-	 * A controller that had to be restored was reset, which also removed
-	 * its contaminant mitigation. An intact controller kept it.
+	 * A reset clears the interrupt mask and removes the contaminant
+	 * mitigation. With the mask intact, only S0 was recovered or a command
+	 * failed: the controller kept its mitigation and its liquid result.
 	 */
-	if (ret && tps->contaminant_ops)
+	if (ret && cd321x->setup_mask_changed && tps->contaminant_ops)
 		tps->contaminant_ops->invalidate(tps);
 	if (cd321x->pm.phase == CD321X_PM_PREPARED ||
 	    cd321x->pm.phase == CD321X_PM_INITIALIZING)
@@ -2880,11 +2890,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		dev_err(tps->dev, "%s: failed to clear events\n", __func__);
 		goto err_lost;
 	}
-	if (cd321x_check_setup(container_of(tps, struct cd321x, tps), event) < 0)
-		goto err_unlock;
-	/* Read the new detector result before the cable state is applied. */
-	if (event & SN201202X_INT_LDCM_UPDATE && tps->contaminant_ops)
+	ret = cd321x_check_setup(cd321x, event);
+	/* Even a failed setup cannot replay the detector event just cleared. */
+	if ((event & SN201202X_INT_LDCM_UPDATE) && tps->contaminant_ops)
 		tps->contaminant_ops->refresh(tps);
+	if (ret < 0)
+		goto err_unlock;
 
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
