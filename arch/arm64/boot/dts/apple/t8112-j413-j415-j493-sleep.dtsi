@@ -32,3 +32,11 @@
 &sleep {
 	apple,wake-enable = <14 26 27 44 51 53 54 58 69 73 81 86 147 154 155 156 157 229 231 248>;
 };
+
+/*
+ * A USB-C display across a deep sleep: untested on 13.5.0, and on 27.2 the
+ * J413 has been seen to cold-boot on the wake. Sleep lightly while one is attached.
+ */
+&dcpext {
+	apple,display-lost-in-deep-sleep;
+};
