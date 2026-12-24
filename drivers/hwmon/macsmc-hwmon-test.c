@@ -1018,6 +1018,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 		fan_test_key(&t->fans[i].set, keys[i][3], flt);
 		fan_test_key(&t->fans[i].mode, keys[i][4], ui8);
 		t->fans[i].manual_control = true;
+		t->fans[i].user_control = true;
 		t->mode[i] = MACSMC_FAN_MODE_SYSTEM;
 	}
 	t->hwmon.smc = &t->smc;
@@ -1404,6 +1405,7 @@ static void macsmc_fan_test_not_manual(struct kunit *test)
 	struct macsmc_fan_test *t = test->priv;
 
 	t->fans[0].manual_control = false;
+	t->fans[0].user_control = false;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, t->writes, 0);
 
@@ -2418,17 +2420,25 @@ static void macsmc_fan_test_guard_none_present(struct kunit *test)
 	fan_test_released(test, t);
 }
 
-/* Without guard keys in the device tree there is no temperature guard (the lease still applies). */
+/* Without guard keys nothing watches a manual fan: userspace may not set one. */
 static void macsmc_fan_test_no_guard_keys(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 
-	t->temp[0] = FAN_TEST_T95;
+	t->fans[0].attrs = t->fans[1].attrs = BIT(hwmon_fan_target);
+	macsmc_hwmon_fans_init_user_control(&t->hwmon);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_is_visible(&t->fans[0], hwmon_fan_target), 0444);
+
+	fan_test_guard(t);
+	t->fans[1].manual_control = false;
+	macsmc_hwmon_fans_init_user_control(&t->hwmon);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_is_visible(&t->fans[0], hwmon_fan_target), 0644);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fan_is_visible(&t->fans[1], hwmon_fan_target), 0444);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), -EOPNOTSUPP);
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
-	fan_test_watch(t);
-	KUNIT_EXPECT_TRUE(test, t->fans[0].manual);
-	t->fans[0].lease_until = jiffies - 1;
-	fan_test_watch(t);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
 	fan_test_released(test, t);
 }
 

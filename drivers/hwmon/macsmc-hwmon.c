@@ -129,8 +129,10 @@ struct macsmc_hwmon_fan {
 	bool manual;
 	/* The request ended, but the hardware mode is uncertain. */
 	bool release_pending;
-	/* The device tree allows a manual speed from userspace. */
+	/* The device tree says that the SMC takes a manual speed for this fan. */
 	bool manual_control;
+	/* Userspace may set it: manual_control, on a machine with guard keys. */
+	bool user_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
@@ -879,11 +881,32 @@ mode_result:
 
 /*
  * Whether userspace may set this fan's speed: only fans whose device tree
- * node has apple,fan-manual-control. On other fans fanX_target is read-only.
+ * node has apple,fan-manual-control, and only with apple,fan-guard-keys. On
+ * other fans fanX_target is read-only.
  */
 static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 {
-	return fan->mode.macsmc_key && fan->manual_control;
+	return fan->mode.macsmc_key && fan->user_control;
+}
+
+/*
+ * The SMC does no thermal management of a manual fan, so without guard keys
+ * nothing would raise a fan that userspace holds low on a hot machine. Kernel
+ * requests only ever add cooling and don't need the guard.
+ */
+static void macsmc_hwmon_fans_init_user_control(struct macsmc_hwmon *hwmon)
+{
+	bool refused = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		fan->user_control = fan->manual_control && hwmon->fan.guard_listed;
+		refused |= fan->manual_control && !fan->user_control;
+	}
+	if (refused)
+		dev_info(hwmon->dev, "no apple,fan-guard-keys: fan speeds are read-only\n");
 }
 
 /*
@@ -3607,8 +3630,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	}
 
 	/* Before the channels are described: the guard keys gain a tempN_crit. */
-	if (hwmon->fan.count)
+	if (hwmon->fan.count) {
 		macsmc_hwmon_parse_guard_keys(hwmon);
+		macsmc_hwmon_fans_init_user_control(hwmon);
+	}
 
 	macsmc_hwmon_parse_groups(hwmon);
 	ret = macsmc_hwmon_create_infos(hwmon);
