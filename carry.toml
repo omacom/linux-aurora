@@ -314,3 +314,11 @@ commit = "eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"
 commits = ["eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"]
 why = "M1 Pro and M1 Max (T6000, T6001): the GPU teardown at sleep entry left the AFR power domain with a floor of 4, and the wake wrote that floor back, so AFR never auto-gated again until a reboot. AFR is now saved before the GPU teardown"
 note = "merged to main as 38eced29e2e2, after rtb-1; backported to rtb-1 from 290c481aac78, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+ours = "t6001-j314c-sleep-tested"
+commit = "828e267d0ae56e9b6827340bdf6c7db1fc48c6ba"
+commits = ["57d853e1f9e4a48adf4688b791f44d42b751813f", "903d25c5a2c38ee33135b4086b0041a0085d54a8", "828e267d0ae56e9b6827340bdf6c7db1fc48c6ba"]
+deps = ["aurora-silicon/linux#8040"]
+why = "14-inch M1 Max (J314c) on the 13.5 stub: deep sleep only with apple_sleep.deep=1 and apple_sleep.untested_commit=1, because T6001's inventory refused apple,sleep-tested. J314c has been through committed deep sleeps and wakes, one an hour long, with the four T6000 wake fixes and a read-only SEP. Add apple,sleep-default-s2idle (deep sleep offered and committing, s2idle the default until user space or the command line chooses deep), accept apple,sleep-tested on T6001, and set both on J314c in one commit. Without a bound SEP the kernel still turns a deep request into s2idle (require_enclave)"
+upstream = "aurora-silicon/linux as a binding proposal (apple,sleep-default-s2idle) and a T6001 graduation PR with our J314c results; drops when upstream has both"
