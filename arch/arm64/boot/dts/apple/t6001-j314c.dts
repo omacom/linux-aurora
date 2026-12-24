@@ -41,6 +41,18 @@
 	apple,sleep-low-pins = <26>;
 };
 
+/*
+ * Keep the SD card reader's link out of ASPM L1. With L1 on, large reads
+ * from the card log bad TLPs and DLLPs on this link, then a malformed TLP,
+ * and the reader stops responding until a restart, with or without a
+ * sleep. With L1 off, the same reads complete without a link error.
+ * The boot loader leaves L1 off here; the kernel's devicetree default
+ * turns it on.
+ */
+&sdhci0 {
+	aspm-no-l1;
+};
+
 &pmp {
 	/* T6000's extent, kept and written back across the sleep */
 	apple,sram-keep = <0x0 0x100000>;
