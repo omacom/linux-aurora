@@ -278,3 +278,11 @@ commit = "5edd0b2b290c60a1027cb9587d6dea1588b4af71"
 commits = ["f8862018e525072c3dc209c63a42a068bac41242", "16003aa7713c70596d774862155c6d84cef67ee4", "7b5ba201d943107680f2da21481d26a32cf80c01", "5edd0b2b290c60a1027cb9587d6dea1588b4af71"]
 why = "M2 MacBook Airs on the 13.5 stub (J413; J415 through j415-deep-13-5): the internal display came back dark after a deep sleep, so deep sleep was not the default. The 13.5 DCP is now stopped and restarted across a deep sleep, and J413 defaults to deep. The M2 Mac mini (J473) stays on s2idle on 13.5 until its HDMI is verified"
 note = "open against main; rtb-1 backport of f2680e37885d, its four commits picked in order, each applies as is. At this head: CI green, the review bot's verdict is MERGE, and J413 hardware rows from the author and from an owner on 27.3 system firmware. A change request from b28f9177 (J473 promoted to deep with HDMI dark on wake) is addressed at this head and awaits that reviewer's re-review; drops at the sync that brings it in"
+
+[[carry]]
+ours = "j415-deep-13-5"
+commit = "20cb5a8387519ed9264dea4a18ff0542b89ae01b"
+commits = ["20cb5a8387519ed9264dea4a18ff0542b89ae01b"]
+deps = ["aurora-silicon/linux#7344"]
+why = "15-inch M2 MacBook Air (J415) on the 13.5 stub: deep sleep by default, as #7344 gives J413, whose sleep data J415 shares. Without a bound SEP the kernel turns a deep request into s2idle before the freeze, so only owners with Touch ID or the read-only SEP loader get deep sleep"
+upstream = "a J415 row on aurora-silicon/linux#7344, or a follow-up PR once it merges, with our J415 results; drops when upstream's t8112-j415.dts has apple,sleep-tested"
