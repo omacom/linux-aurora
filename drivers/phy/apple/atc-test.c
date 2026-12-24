@@ -1601,9 +1601,33 @@ static void atcphy_test_t8132_system_suspend(struct kunit *test)
 	atcphy->t8132_ss = true;
 	dev_set_drvdata(atcphy->dev, atcphy);
 
+	/* A charger's cable sets an orientation and no mode: nothing to finish */
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_DUMMY;
+	KUNIT_ASSERT_EQ(test, atcphy_set_orientation(atcphy, atcphy->swap_lanes ?
+						     TYPEC_ORIENTATION_NORMAL :
+						     TYPEC_ORIENTATION_REVERSE), 0);
+	KUNIT_ASSERT_TRUE(test, atcphy->mode_dirty);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_resume(atcphy->dev), 0);
+
+	/* A mode still to be entered, a PIPE failure or a powered block is */
 	atcphy->mode_dirty = true;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3;
 	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->pipe_dirty = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	atcphy->pipe_dirty = false;
+	atcphy->t8132_common_owned = true;
+	KUNIT_EXPECT_EQ(test, atcphy_suspend(atcphy->dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, atcphy->t8132_suspended);
+	atcphy->t8132_common_owned = false;
 	atcphy->mode_dirty = false;
 
 	/* With DWC3 held in reset, nothing holds the domain */

@@ -10665,8 +10665,18 @@ static int atcphy_suspend(struct device *dev)
 
 	guard(mutex)(&atcphy->lock);
 	atcphy->pd_hold_sleep = false;
-	/* An incomplete common epoch has no qualified sleep handoff. */
-	if (atcphy->mode_dirty)
+	/*
+	 * An incomplete common epoch has no qualified sleep handoff. A cable's
+	 * orientation alone also marks the mode dirty, for the mode change that
+	 * follows. None follows a cable without data, such as a charger's:
+	 * nothing is powered then, and nothing is left to finish.
+	 */
+	if (atcphy->mode_dirty &&
+	    (atcphy->mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->typec_mode != APPLE_ATCPHY_MODE_OFF ||
+	     atcphy->t8132_common_owned || atcphy->t8132_failed ||
+	     atcphy->pipe_dirty || atcphy->pipe_pending ||
+	     atcphy->pipe_state != ATCPHY_PIPEHANDLER_STATE_DUMMY))
 		return -EBUSY;
 	if (atcphy->cio_sleep.prepared) {
 		atcphy->t8132_suspended = true;
