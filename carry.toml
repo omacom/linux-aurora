@@ -300,3 +300,10 @@ commit = "68579c839596bd866b834e16502b1f3ee671c4e1"
 commits = ["68579c839596bd866b834e16502b1f3ee671c4e1"]
 why = "M1 Pro and M1 Max (T6000, T6001): every wake from deep sleep stalled about 63 ms polling the SEP's power domain, which the power manager keeps gated under AUTO_ENABLE. The poll is skipped then, as on the M2 Pro"
 note = "merged to main as dd18e89a547f, after rtb-1; backported to rtb-1 from 8e5b12534ee2, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8032"
+commit = "b3e7faff8657fdff91038d0a3a14c01235c32866"
+commits = ["b3e7faff8657fdff91038d0a3a14c01235c32866"]
+why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep cleared the APSC snooze bit in all three CPU complexes and the wake never restored it, so idle power stayed higher until a reboot"
+note = "merged to main as 64efd49cf866, after rtb-1; backported to rtb-1 from 8a2217550b41, applies as is; drops at the sync that brings it in"
