@@ -871,6 +871,8 @@ static int apple_pcie_managed_admit(struct apple_pcie_port *port);
 static struct apple_pcie *apple_pcie_lookup(struct device *dev);
 static int apple_pcie_radio_check_cold(struct apple_pcie_port *port);
 static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie);
+static bool apple_pcie_deep_cuts_links(struct apple_pcie *pcie);
+static bool apple_pcie_deep_loses_disk(struct device *dev);
 static void apple_pcie_pm_state_change(struct pci_host_bridge *bridge,
 				       struct pci_dev *pdev);
 static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
@@ -7687,6 +7689,12 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		bridge->resume_config_unavailable = apple_pcie_t6050_config_unavailable;
 	apple_pcie_t8132_sleep_probe(pdev, pcie);
 
+	if (apple_pcie_deep_cuts_links(pcie)) {
+		ret = devm_apple_sleep_deep_veto(dev, apple_pcie_deep_loses_disk);
+		if (ret)
+			dev_warn(dev, "no deep sleep check for disks below this host: %d\n", ret);
+	}
+
 	apple_radio_register(pdev, pcie);
 	return 0;
 }
@@ -7875,6 +7883,47 @@ static int apple_pcie_tunnel_disk_use(struct device *dev, void *data)
 static int apple_pcie_tunnel_function_disks(struct pci_dev *pdev, void *data)
 {
 	return device_for_each_child(&pdev->dev, data, apple_pcie_tunnel_disk_use);
+}
+
+/*
+ * The disks anywhere below @top, each counted once. pci_walk_bus() would visit a root port
+ * and then the functions below it, and a walk from each would count their disks twice.
+ */
+static void apple_pcie_disks_below(struct device *top, struct apple_pcie_tunnel_use *use)
+{
+	device_for_each_child(top, use, apple_pcie_tunnel_disk_use);
+}
+
+/*
+ * A deep sleep cuts this host's links: a conventional host sets its ports up again at the
+ * wake (apple_pcie_s2r_reinit()), and on a host with managed SIDs the radio's recovery
+ * trains each of its other ports again (apple_radio_port_relink()).
+ */
+static bool apple_pcie_deep_cuts_links(struct apple_pcie *pcie)
+{
+	return apple_pcie_s2r_reinit(pcie) || pcie->managed_sids;
+}
+
+/*
+ * Asked before a deep sleep starts, on a host whose links go down in one
+ * (apple_pcie_deep_cuts_links()): every function below it loses its link.
+ * A disk in use there, such as an SD card in the reader, is not known to survive that, so
+ * the sleep goes to suspend-to-idle instead. A mount, LUKS, LVM and a program that has the
+ * disk open count as use; a disk that is only attached does not.
+ */
+static bool apple_pcie_deep_loses_disk(struct device *dev)
+{
+	struct pci_host_bridge *bridge = dev_get_drvdata(dev);
+	struct apple_pcie_tunnel_use use = { .bridge = bridge };
+
+	if (!bridge)
+		return false;
+	apple_pcie_disks_below(&bridge->dev, &use);
+	if (!use.open)
+		return false;
+	dev_info(dev, "%u of %u disk(s) below this host in use, and a deep sleep cuts their link\n",
+		 use.open, use.disks);
+	return true;
 }
 
 /* Only drivers known not to touch the PM notifier chain in their remove are removed there. */
