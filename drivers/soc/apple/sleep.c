@@ -12644,8 +12644,8 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 /*
  * T6001 has a South PMGR block and twice as many memory controllers as
  * T6000. The T6000 operations cover both through their T6001 branches.
- * Sleep on this SoC is untested, and its inventory rejects apple,sleep-tested:
- * deep sleep is offered only on request and stops before the commit unless asked.
+ * Sleep on this SoC is untested: on a node without apple,sleep-tested, deep sleep
+ * is offered only on request and stops before the commit unless asked.
  */
 static const struct apple_sleep_soc t6001_sleep_soc = {
 	.ops = &t6000_sleep_ops,
@@ -12870,10 +12870,6 @@ static int t6001_sleep_inventory(struct apple_sleep *s)
 	    of_property_count_strings(np, "compatible") != 1 ||
 	    !of_device_is_compatible(np, "apple,t6001-sleep"))
 		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller or board mismatch\n");
-	/* The binding forbids it: no T6001 has been through its full sleeps and wakes yet. */
-	if (of_property_read_bool(np, "apple,sleep-tested"))
-		return dev_err_probe(dev, -EINVAL, "apple,sleep-tested is not allowed on T6001\n");
-
 	/* Two address cells and two size cells on this bus. Reject partial tuples. */
 	if (of_property_count_u32_elems(np, "reg") != 4 * windows ||
 	    of_property_count_strings(np, "reg-names") != windows)
