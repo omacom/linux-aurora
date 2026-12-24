@@ -24,13 +24,15 @@
 };
 
 /*
- * The driver keeps this SoC's sleep untested: deep sleep needs
- * apple_sleep.deep=1 and stops before the commit unless
- * apple_sleep.untested_commit=1.
+ * J314c on the 13.5 stub has been through full sleeps and wakes on
+ * T6001's path: deep sleep is offered and commits, and stays the owner's
+ * choice (s2idle by default). It still needs a bound SEP (require_enclave).
  */
 &sleep {
 	/* J314c GPIO0 no-restore pins. */
 	apple,pinctrl-skip-pins = <114 115 119>;
+	apple,sleep-tested;
+	apple,sleep-default-s2idle;
 	status = "okay";
 };
 
