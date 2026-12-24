@@ -338,3 +338,10 @@ commits = ["7971ed882870f7f4786bff9f100b3b7d67180405"]
 deps = ["j415-deep-13-5", "t6001-j314c-sleep-tested", "t8112-dcpext-deep-veto"]
 why = "J413 and J415 on 13.5 (from #7344 and j415-deep-13-5) would get deep sleep as the kernel default, so a Mac with Touch ID on, or an omarchy-mac older than the read-only SEP loader, would sleep deeply without its owner choosing it. apple,sleep-default-s2idle keeps it offered but s2idle the default until user space writes deep to /sys/power/mem_sleep or mem_sleep_default=deep is on the command line. J413 and J415 on 27.2, already deep by default, are unchanged"
 upstream = "with t6001-j314c-sleep-tested's binding proposal; drops when upstream decides how deep sleep stays the owner's choice on these boards"
+
+[[carry]]
+ours = "pcie-disk-deep-veto"
+commit = "86575df58199bcc23e4b80e6736adcdcf81c21db"
+commits = ["86575df58199bcc23e4b80e6736adcdcf81c21db"]
+why = "PCIe hosts whose links a deep sleep cuts (apple_pcie_deep_cuts_links(): a conventional host set up again at the wake, or a host with managed SIDs whose other ports the radio's recovery trains again; not tunnelled): a disk in use below one, such as a mounted SD card on the 14-inch M1 Max or the 14-inch M4 MacBook Pro, has its link set up from scratch under its file system by a deep sleep (and on the 14-inch M1 Max is power-cycled too). A disk in use (mounted, LUKS, LVM or open) turns the sleep into s2idle before the freeze, as dwc3-apple does for a USB disk; a disk only attached does not. Needed before deep sleep can be the default on Macs with an SD card reader"
+upstream = "aurora-silicon/linux, with the KUnit cases; drops when upstream has an equivalent check"
