@@ -271,3 +271,10 @@ commit = "f5ce170816d6679ae60d28a7e8e65cd5a4dd67c3"
 commits = ["f5ce170816d6679ae60d28a7e8e65cd5a4dd67c3"]
 why = "MacBook Neo (J700, MT7932): wait up to 2 s for command-ring room and buffer wrap, and restart the radio if a post-startup regulatory pass partially fails instead of latching REGULATORY_BLOCKED on AU 6 GHz tables (rtb-1 backport of aurora-silicon/linux#7666 / #7665)"
 note = "c2b337066cfa (aurora-silicon/linux#7666, merged on main) applied as is, in place of #7989's rtb-1 backport b689e1af46f0: that one drops the mt7932 test helpers #7499 adds, so it doesn't apply after #7499 here. The driver change is the same. Drops once #7989 lands on rtb-1 and intake advances"
+
+[[carry]]
+pr = "aurora-silicon/linux#5721"
+commit = "4ff4c0b035a80a2908d15a679b96f95f4581a43b"
+commits = ["6693d3ab9fea6b85963e5df2028dcf149ffef53a", "4ff4c0b035a80a2908d15a679b96f95f4581a43b"]
+why = "External HDMI 2.0 HDR (all Apple Silicon Macs): fall back to 12-bit YCbCr 4:2:2 (YCBCR422 / YCBCR422_HDMI) for PQ HDR when no <= max_bpc mode exists and Wayland compositors cap max_bpc at 10 (or 11), keeping SDR, HLG, DisplayPort 4:2:2, and max_bpc < 10 strictly capped"
+note = "merged to aurora-silicon/linux main as 51c11a208ea4 (not yet on rtb-1); drops at the sync that brings #5721 in"
