@@ -336,9 +336,13 @@
 #include "t8112-j415-peripherals.dtsi"
 #include "t8112-j413-j415-j493-sleep.dtsi"
 
-/* Deep sleep by default on J415 (13.5.0 and 27.2), as on J413. */
+/*
+ * Through full sleeps and wakes, as J413. On 13.5.0 deep sleep is offered and
+ * stays the owner's choice; the 27.2 DT keeps it the default.
+ */
 &sleep {
 	apple,sleep-tested;
+	apple,sleep-default-s2idle;
 };
 
 #include "macbook-air-15-camera-cutout.dtsi"

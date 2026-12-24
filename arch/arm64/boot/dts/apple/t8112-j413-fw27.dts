@@ -3,3 +3,8 @@
 #include "t8112-j413.dts"
 #include "t8112-mtp-fw27.dtsi"
 #include "t8112-ane-fw27.dtsi"
+
+/* Deep sleep has been the default on 27.2: it stays so. */
+&sleep {
+	/delete-property/ apple,sleep-default-s2idle;
+};
