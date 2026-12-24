@@ -135,6 +135,8 @@ struct macsmc_hwmon_fan {
 	bool kernel;
 	/* Both GPU request APIs address the same policy, with different masks. */
 	unsigned int gpu_permille;
+	/* Its step in rpm: a target that moves by less is kept, also by the watch. */
+	unsigned int gpu_step;
 	/* SMC target/speed floor captured before taking manual control. */
 	long smc_floor;
 	/* A userspace target lapses here unless it is written again. */
@@ -1288,7 +1290,7 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		}
 		if (!fan->manual && !macsmc_hwmon_fan_wanted(hwmon, fan))
 			continue;
-		if (macsmc_hwmon_fan_apply(hwmon, fan, 0) < 0 ||
+		if (macsmc_hwmon_fan_apply(hwmon, fan, fan->gpu_permille ? fan->gpu_step : 0) < 0 ||
 		    macsmc_hwmon_fan_ramping(hwmon, fan))
 			retry = true;
 	}
@@ -1406,6 +1408,7 @@ static int __macsmc_hwmon_fans_request(struct device *dev, unsigned int permille
 			continue;
 
 		macsmc_hwmon_fan_set_gpu(hwmon, fan, permille);
+		fan->gpu_step = min_step_rpm;
 		err = macsmc_hwmon_fan_apply(hwmon, fan, min_step_rpm);
 		if (err < 0) {
 			fan->gpu_permille = 0;

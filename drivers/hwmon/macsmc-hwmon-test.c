@@ -1672,6 +1672,32 @@ static void macsmc_fan_test_ramp_user_lease(struct kunit *test)
 	}
 }
 
+/*
+ * A governor that asks again every second with a step keeps its fan target while
+ * the request moves by less than the step, also when the watch runs in between.
+ */
+static void macsmc_fan_test_ramp_keeps_step(struct kunit *test)
+{
+	static const unsigned int next[] = { 490, 495, 490, 495 };
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+	int target_writes;
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	fan_test_enable_controllable(t);
+	t->hwmon.fan.ramp_ms = MACSMC_FAN_RAMP_DOWN_MS;
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, 500, 0), 0);
+	target_writes = t->target_writes;
+
+	for (int i = 0; i < ARRAY_SIZE(next); i++) {
+		fan_test_elapse(t, 1000);
+		if ((i & 1) && delayed_work_pending(&t->hwmon.fan.watch))
+			fan_test_run_retry(t);
+		KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, next[i], 150), 0);
+	}
+	KUNIT_EXPECT_EQ(test, t->target_writes, target_writes);
+}
+
 /* A failed relock write leaves unlocked set so the next release retries. */
 static void macsmc_fan_test_relock_write_fails(struct kunit *test)
 {
@@ -3508,6 +3534,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_ramp_user_release),
 	KUNIT_CASE(macsmc_fan_test_ramp_after_hold),
 	KUNIT_CASE(macsmc_fan_test_ramp_user_lease),
+	KUNIT_CASE(macsmc_fan_test_ramp_keeps_step),
 	KUNIT_CASE(macsmc_fan_test_relock_write_fails),
 	KUNIT_CASE(macsmc_fan_test_relock_readback_fails),
 	KUNIT_CASE_SLOW(macsmc_fan_test_relock_timeout),
