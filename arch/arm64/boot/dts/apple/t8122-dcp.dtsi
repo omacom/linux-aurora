@@ -100,6 +100,7 @@
 		 * for the scratch word (offset 0x908, dcpext's is 0x910).
 		 */
 		apple,bw-scratch = <&pmgr_dcp 0 5 0x908>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		/* The 14.x firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
 		apple,display-power = <&dcp_power>;

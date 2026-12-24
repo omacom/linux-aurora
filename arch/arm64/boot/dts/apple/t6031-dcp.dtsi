@@ -106,6 +106,7 @@
 		clocks = <&clk_disp0>;
 		/* PTD bandwidth request entry 577 in the disp-4 update window. */
 		apple,bw-scratch = <&pmgr_dcp 0 4 0x1208>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		/* The 14.x/27.2 firmware runs once the PMP acknowledges this request. */
 		apple,pmp-report = <&pmp_report_disp>;
 		apple,display-power = <&dcp_power>;

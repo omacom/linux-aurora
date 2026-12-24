@@ -7,7 +7,7 @@ name: Device tree checks
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, rtb-1]
     paths:
       - 'arch/arm64/boot/dts/apple/**'
       - 'Documentation/devicetree/bindings/**'
@@ -17,7 +17,7 @@ on:
       - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   push:
-    branches: [main]
+    branches: [main, rtb-1]
     paths:
       - 'arch/arm64/boot/dts/apple/**'
       - 'Documentation/devicetree/bindings/**'

@@ -522,8 +522,8 @@
 	apple,panel-video-open-delay-us = <10000>;
 	apple,panel-hdcp-open-arg = <3>;
 	/*
-	 * DRM owns swap slots 0 and 1 here (no apple,iomfb-surfaces), so
-	 * the software camera indicator takes slot 3, as verified on J615.
+	 * DRM owns swap slots 0 and 1 here (apple,iomfb-surfaces = <1 1 0 0>),
+	 * so the software camera indicator takes slot 3, as verified on J615.
 	 */
 	apple,camera-indicator-surface = <3>;
 };

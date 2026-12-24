@@ -3700,6 +3700,56 @@ static void apple_dart_test_streams_translated(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
 }
 
+static void apple_dart_test_cold_sep_handoff(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+
+	dart->tunneled = false;
+	dart->hw = &apple_dart_hw_gen3;
+	dart->cold_gen3 = true;
+	dart->cold_gen3_sids = BIT(0);
+	dart->cold_gen3_4level = true;
+	dart->num_streams = 3;
+	dart->four_level = true;
+	dart->version = 0x300;
+
+	/* Stage 2 enabled SID 0 with TRANSLATE_ENABLE and valid TTBR. */
+	writel(BIT(0), dart->regs + dart->hw->enable_streams);
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE, dart->regs + DART_TCR(dart, 0));
+	writel(DART_T8110_TTBR_VALID | 0x10000004U,
+	       dart->regs + DART_TTBR(dart, 0, 0));
+
+	/* Without /chosen/aurora,sep-handoff, enabled SID 0 must be rejected. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, false));
+
+	/* With /chosen/aurora,sep-handoff, both 3-level and 4-level TCR match. */
+	KUNIT_EXPECT_TRUE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL,
+	       dart->regs + DART_TCR(dart, 0));
+	KUNIT_EXPECT_TRUE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+
+	/* Bypass TCR must be rejected. */
+	writel(DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_BYPASS_DAPF,
+	       dart->regs + DART_TCR(dart, 0));
+	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE, dart->regs + DART_TCR(dart, 0));
+
+	/* Invalid TTBR must be rejected. */
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+	writel(DART_T8110_TTBR_VALID | 0x10000004U,
+	       dart->regs + DART_TTBR(dart, 0, 0));
+
+	/* Unenabled SID 0 does not match handoff (normal cold path applies). */
+	writel(0, dart->regs + dart->hw->enable_streams);
+	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+	writel(BIT(0), dart->regs + dart->hw->enable_streams);
+
+	/* Non-SEP cold_gen3 instances (e.g. AVD) must never match. */
+	dart->cold_gen3_sids = 0x7;
+	KUNIT_EXPECT_FALSE(test, apple_dart_cold_sep_handoff_valid(dart, true));
+}
+
 static void apple_dart_test_mtp_narrow_validation(struct kunit *test)
 {
 	struct apple_dart *dart = apple_dart_test_tunnel(test);
@@ -3873,6 +3923,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t6000_display_streams_restore),
 	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
 	KUNIT_CASE(apple_dart_test_streams_translated),
+	KUNIT_CASE(apple_dart_test_cold_sep_handoff),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)

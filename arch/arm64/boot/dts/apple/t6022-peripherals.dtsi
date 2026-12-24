@@ -1939,6 +1939,7 @@
 
 	m2_dcpext6: dcp@48dc00000 {
 		compatible = "apple,t6020-dcpext", "apple,dcpext";
+		apple,iomfb-surfaces = <1 1 0 0>;
 		mbox-names = "mbox";
 		mboxes = <&m2_dcpext6_mbox>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
@@ -2086,6 +2087,7 @@
 
 	m2_dcpext7: dcp@50dc00000 {
 		compatible = "apple,t6020-dcpext", "apple,dcpext";
+		apple,iomfb-surfaces = <1 1 0 0>;
 		mbox-names = "mbox";
 		mboxes = <&m2_dcpext7_mbox>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";

@@ -1218,6 +1218,7 @@
 		dma-coherent;
 		/* ADT pmgr bwr-agent DISP_INT (BIRQ 0x2b, agent 0 -> +0x20000). */
 		apple,bw-scratch = <&dcp_pmc 0 5 0>;
+		apple,iomfb-surfaces = <1 1 0 0>;
 		apple,clock-ids = <361 433>;
 		clocks = <&dcp_fw_clk361>, <&dcp_fw_clk433>;
 		clock-names = "firmware-0", "firmware-1";

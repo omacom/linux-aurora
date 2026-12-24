@@ -37,6 +37,7 @@
 			<&ps_ispsens0>, <&ps_isp_dprx>, <&ps_isp_secure>,
 			<&ps_isp_be>, <&ps_isp_clr>;
 	apple,dart-vm-size = /bits/ 64 <0xde000000>;
+	apple,ane = <&ane0>;
 	apple,center-stage;
 	apple,camera-indicator = <&dcp>;
 	status = "disabled";
@@ -53,7 +54,7 @@
 /*
  * The camera has no light the kernel drives here; the DCP draws the software
  * indicator while the camera streams. DRM owns swap slots 0 and 1 on this DCP
- * (no apple,iomfb-surfaces), so the indicator takes slot 3, as on J714s/J615.
+ * (apple,iomfb-surfaces = <1 1 0 0>), so the indicator takes slot 3, as on J714s/J615.
  */
 &dcp {
 	apple,camera-indicator-surface = <3>;

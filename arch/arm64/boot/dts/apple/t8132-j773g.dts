@@ -278,7 +278,6 @@
 &dcpext0 {
 	apple,pmp-report = <&pmp_report_dispext0>;
 	apple,display-power = <&dcp_power>;
-	apple,iomfb-surfaces = <1 1 0 0>;
 	apple,connector-type = "HDMI-A";
 	hdmi-hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
 	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
