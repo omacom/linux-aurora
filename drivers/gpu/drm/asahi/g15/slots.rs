@@ -408,7 +408,7 @@ pub(crate) struct Scrub {
     /// Clustering buffers: a GPU-cached client view of 64 tilemap segments and four metadata
     /// regions, after the ordinary TPC/tilemap slots.
     pub(crate) cts: KVec<Arc<FwObject>>,
-    /// Preemption records per buffer: 2, 3 with clustering.
+    /// Preemption records per buffer: 2, or with clustering one per cluster and one more.
     pub(crate) pre_records: u32,
     #[pin]
     states: SpinLock<States>,
@@ -571,10 +571,14 @@ impl Slots {
 
     /// Allocates the compute slots, the pass slots, the compute slots' barriers, the clustering
     /// buffers and the scrub workqueue.
-    pub(crate) fn new(objects: &mut Objects) -> Result<Self> {
-        // Clustered tiling needs three records in each preemption buffer (two per-cluster plus
-        // an aggregate), each buffer then spanning two pages from the same payload offset.
-        let pre_records = if tuning::VERTEX_CLUSTERING { 3 } else { 2 };
+    pub(crate) fn new(objects: &mut Objects, num_clusters: u32) -> Result<Self> {
+        // Clustered tiling needs a record per cluster and an aggregate in each preemption buffer,
+        // each buffer then spanning two pages from the same payload offset.
+        let pre_records = if tuning::VERTEX_CLUSTERING {
+            num_clusters + 1
+        } else {
+            2
+        };
         let mut compute = KVec::with_capacity(sizes::COMPUTE_SLOTS, GFP_KERNEL)?;
         let mut passes = KVec::with_capacity(sizes::RENDER_SLOTS, GFP_KERNEL)?;
         let mut cts = KVec::with_capacity(sizes::CT_BUFS, GFP_KERNEL)?;
@@ -593,7 +597,7 @@ impl Slots {
             compute.push(part.with_barrier(barrier), GFP_KERNEL)?;
         }
         // Clustering storage: GPU-cached client view and shared upper alias.
-        if pre_records == 3 {
+        if tuning::VERTEX_CLUSTERING {
             for k in 0..sizes::CT_BUFS as u64 {
                 let ct = alloc(
                     objects,

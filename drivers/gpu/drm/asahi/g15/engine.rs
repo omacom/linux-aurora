@@ -14,7 +14,7 @@
 //! records, then doorbells (compute, FS, TA). A compute-only job that ends its prefix pulls
 //! further ready compute-only jobs of the same queue and VM into a *horizon* (up to 16, posted
 //! ahead at the observed depth). At most [`super::hw::sizes::FLIGHTS`] prefixes are in flight,
-//! the second only of the same VM, posted behind the first's unconsumed records
+//! all of the same VM, each posted behind the unconsumed records of the one before
 //! (submit-ahead). Ordering is a total order, which satisfies the header barriers and
 //! EXACT_PRIOR ordinals validated at submission. Priming: after a recovered abort and for the
 //! first render prefix after boot, an exclusive one-render prefix rebuilds the render
@@ -304,7 +304,7 @@ pub(crate) struct Stats {
     pub(crate) hz_stop: [u64; 5],
     pub(crate) hz_behind: u64,
     pub(crate) hz_ahead: u64,
-    /// Why ready jobs stayed unpublished: the flight limit reached (both flights, or one with
+    /// Why ready jobs stayed unpublished: the flight limit reached (all flights, or one with
     /// computes under the share budget), a channel record unconsumed, no free slot, a job of
     /// another VM behind published flights (the first counts it too when the limit is also
     /// reached).
@@ -720,7 +720,7 @@ impl Firmware {
             };
             let now = now_ns();
             // Under the share budget nothing follows a flight with computes; a render-only
-            // flight (not budgeted) takes the usual second one. Passing the gated limit into
+            // flight (not budgeted) takes the usual limit. Passing the gated limit into
             // `pick_affine` ensures a short-prefix compute VM does not override another VM's
             // pick (and hide the contention hold) while contended.
             let inflight = if self.engine.share_ns != 0
@@ -1638,15 +1638,18 @@ impl Firmware {
         let p = &scrub.passes[k];
         let pass = p.refs();
         let mut lap = Lap::start();
-        let geo = Geometry::new(u, pass.heap_gva);
+        let mut geo = Geometry::new(u, pass.heap_gva);
         // Clustered tiling: one layer, one sample, 32x32 utiles, unless the submission asked
         // for single-cluster vertex work, and a zeroed buffer holds this geometry.
         let mut cl = None;
         if encode::cluster_eligible(u, &geo) {
-            let bytes = ClusterLayout::new(&geo, 0).bytes;
+            let clusters = self.cfg.num_clusters;
+            let bytes = ClusterLayout::new(&geo, 0, clusters).bytes;
             if let Some(c) = self.slots.claim_ct(&mut f.claims, bytes)? {
                 let base = scrub.cts[c].gva.unwrap_or(0);
-                cl = Some(ClusterLayout::new(&geo, base));
+                let layout = ClusterLayout::new(&geo, base, clusters);
+                geo.tpc_bytes = layout.tpc_bytes;
+                cl = Some(layout);
             }
         }
         lap.lap(&mut self.engine.prof.claim_ns);
