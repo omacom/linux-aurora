@@ -322,3 +322,19 @@ commits = ["57d853e1f9e4a48adf4688b791f44d42b751813f", "903d25c5a2c38ee33135b408
 deps = ["aurora-silicon/linux#8040"]
 why = "14-inch M1 Max (J314c) on the 13.5 stub: deep sleep only with apple_sleep.deep=1 and apple_sleep.untested_commit=1, because T6001's inventory refused apple,sleep-tested. J314c has been through committed deep sleeps and wakes, one an hour long, with the four T6000 wake fixes and a read-only SEP. Add apple,sleep-default-s2idle (deep sleep offered and committing, s2idle the default until user space or the command line chooses deep), accept apple,sleep-tested on T6001, and set both on J314c in one commit. Without a bound SEP the kernel still turns a deep request into s2idle (require_enclave)"
 upstream = "aurora-silicon/linux as a binding proposal (apple,sleep-default-s2idle) and a T6001 graduation PR with our J314c results; drops when upstream has both"
+
+[[carry]]
+ours = "t8112-dcpext-deep-veto"
+commit = "297f17ee13de48a3efa87ebce363b2a824a52d51"
+commits = ["297f17ee13de48a3efa87ebce363b2a824a52d51"]
+deps = ["aurora-silicon/linux#7344"]
+why = "M2 MacBook Air and 13-inch M2 MacBook Pro (J413, J415, J493): a deep sleep with a USB-C display attached cold-boots a J413 on 27.2 on the wake (aurora-silicon/linux#7130), and is untested on 13.5. T8112's external display processor never refused the sleep. With apple,display-lost-in-deep-sleep on dcpext, an attached display (an alt-mode route held, a display link, or a connector reporting one) turns the sleep into s2idle before the freeze, as a USB disk in use does. Known limits (in the commit): a display attached during the freeze, one plugged into a closed sleeping laptop (a dark wake goes back without asking), and a monitor that never raised its hot plug signal"
+upstream = "aurora-silicon/linux as a follow-up to #7130; drops when upstream has an equivalent veto or a tested external-display wake on T8112"
+
+[[carry]]
+ours = "sleep-default-s2idle"
+commit = "7971ed882870f7f4786bff9f100b3b7d67180405"
+commits = ["7971ed882870f7f4786bff9f100b3b7d67180405"]
+deps = ["j415-deep-13-5", "t6001-j314c-sleep-tested", "t8112-dcpext-deep-veto"]
+why = "J413 and J415 on 13.5 (from #7344 and j415-deep-13-5) would get deep sleep as the kernel default, so a Mac with Touch ID on, or an omarchy-mac older than the read-only SEP loader, would sleep deeply without its owner choosing it. apple,sleep-default-s2idle keeps it offered but s2idle the default until user space writes deep to /sys/power/mem_sleep or mem_sleep_default=deep is on the command line. J413 and J415 on 27.2, already deep by default, are unchanged"
+upstream = "with t6001-j314c-sleep-tested's binding proposal; drops when upstream decides how deep sleep stays the owner's choice on these boards"
