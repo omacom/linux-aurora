@@ -1023,9 +1023,10 @@ impl Firmware {
 
     /// Renumbers the compute stamp from its seed before it wraps, after 0x3f0000 computes,
     /// where the firmware may stop. Like the TA/FS renumbering only with nothing in flight: the
-    /// compute queue is idle with both stamps at its target. The stamps are written back as
-    /// `ComputeGraph::init()` leaves them with no stamp base, so the next compute is ordinal 1
-    /// on the stamps of a fresh boot.
+    /// compute queue is idle with both stamps at its target. Both stamps go back to the seed, so
+    /// the next compute is ordinal 1. Barriers are taken to compare stamps as signed differences
+    /// (see m3_timeline.rs): a firmware stamp of 0 would already satisfy the stamp wait on the
+    /// first computes after the seed.
     fn renumber_compute_stamps(&mut self) -> Result {
         if !self.compute_renumber_due() {
             return Ok(());
@@ -1033,12 +1034,12 @@ impl Firmware {
         let ordinal = (self.engine.ordinal + self.engine.compute_stamp_base) % encode::STAMP_PERIOD;
         let g = &self.graph.compute;
         g.user_stamp.w32(0, ids::COMPUTE_SEED)?;
-        g.fw_stamp.w32(0, 0)?;
+        g.fw_stamp.w32(0, ids::COMPUTE_SEED)?;
         // The next compute (ordinal + 1) counts as ordinal 1 again.
         let period = encode::STAMP_PERIOD;
         self.engine.compute_stamp_base = (period - self.engine.ordinal % period) % period;
-        self.engine.target = 0;
-        self.engine.tail_ct = 0;
+        self.engine.target = ids::COMPUTE_SEED;
+        self.engine.tail_ct = ids::COMPUTE_SEED;
         dev_info!(
             self.graph.dev.as_ref(),
             "G15: compute stamp renumbered from the seed at compute {} (ordinal {:#x})\n",
