@@ -111,7 +111,7 @@ int main(void)
     assert(!strcmp(gate_soc->fw_uuids, "t6034-fw-uuids"));
     assert(!strcmp(gate_soc->pmp_compat, "apple,t6034-pmp-v2"));
     assert(!strcmp(gate_soc->report_compat, "apple,t6034-pmp-v2-report"));
-    assert(gate_soc->reuse_pmp && !gate_soc->pmp_uuid_alt && !gate_soc->dcpext);
+    assert(gate_soc->reuse_pmp && !gate_soc->pmp_uuid_alt && gate_soc->dcpext);
     assert(gate_marked(&np));
     np.value = 0;
     assert(!gate_marked(&np));
@@ -127,6 +127,7 @@ exercise('gate', gate_source, {
     'wrong-marker': gate_source.replace('.marker = "apple,t6034-handoff"', '.marker = "apple,t6031-handoff"'),
     'nonzero-marker': gate_source.replace('val == 1', 'val != 0'),
     'wrong-pmp-values': gate_source.replace('.pmp_values = "t6034-pmp"', '.pmp_values = "t6031-pmp"'),
+    'no-dcpext': gate_source.replace('.dcpext = true', '.dcpext = false'),
 })
 
 # Compile the production report layout records and OF match table. Matching

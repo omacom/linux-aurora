@@ -12,6 +12,7 @@
 #include "t6034.dtsi"
 #include "t6034-dcp.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "t6034-dcpext.dtsi"
 #include "t6031-j514-j516-sleep.dtsi"
 #include "qspi-nvram.dtsi"
 
@@ -21,6 +22,10 @@
 
 	aliases {
 		sep = &sep;
+	};
+
+	chosen {
+		aurora,t6034-dispext = "1";
 	};
 };
 

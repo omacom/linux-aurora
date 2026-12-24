@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+	};
+};
+
+&soc {
+	/* Aura creates the display DART with inherited page tables. */
+	/delete-node/ iommu@305304000;
+};
+
+&dcpext0_dart {
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&dcpext0_mbox {
+	power-domains = <&ps_dispext0_cpu>;
+};
+
+&atcphy0_xbar {
+	status = "okay";
+};
+
+&atcphy1_xbar {
+	status = "okay";
+};
+
+&atcphy2_xbar {
+	status = "okay";
+};
+
+&dcpext0 {
+	compatible = "apple,t6034-dcpext", "apple,t6030-dcpext", "apple,dcpext";
+	/delete-property/ clocks;
+	/delete-property/ apple,bw-scratch;
+	/delete-property/ apple,iomfb-surfaces;
+	/delete-node/ piodma;
+
+	typec-routes {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		route@0 {
+			reg = <0>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec0: endpoint {
+					remote-endpoint = <&typec0_dcpext0>;
+				};
+			};
+		};
+
+		route@1 {
+			reg = <1>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec1: endpoint {
+					remote-endpoint = <&typec1_dcpext0>;
+				};
+			};
+		};
+
+		route@2 {
+			reg = <2>;
+			mode-switch;
+			status = "disabled";
+
+			port {
+				dcpext0_typec2: endpoint {
+					remote-endpoint = <&typec2_dcpext0>;
+				};
+			};
+		};
+	};
+};
+
+&pmp_report_dispext0 {
+	apple,always-on;
+	apple,defer-startup-ack;
+};
+
+&typec0 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec0_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec0>;
+			};
+		};
+	};
+};
+
+&typec1 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec1_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec1>;
+			};
+		};
+	};
+};
+
+&typec2 {
+	ports {
+		port@3 {
+			reg = <3>;
+
+			typec2_dcpext0: endpoint {
+				remote-endpoint = <&dcpext0_typec2>;
+			};
+		};
+	};
+};

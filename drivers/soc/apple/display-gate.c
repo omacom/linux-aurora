@@ -332,7 +332,7 @@ static const struct gate_soc gate_t6031 __initconst = {
 
 /*
  * T6034 uses the T6031 power states and the 14.x PMP image. Both panel sizes
- * use the T6034 handoff. There is no external display or 27.2 admission here.
+ * use the T6034 handoff. External DisplayPort uses the T6030 handoff markers.
  */
 static const struct gate_soc gate_t6034 __initconst = {
 	.machine = "apple,t6034",
@@ -354,6 +354,7 @@ static const struct gate_soc gate_t6034 __initconst = {
 	.pmp_ps_any_pmgr = true,
 	.describe = true,
 	.fw_uuids = "t6034-fw-uuids",
+	.dcpext = true,
 };
 
 static void __init gate_t6041_run(void);
@@ -2616,8 +2617,17 @@ static void __init gate_run(bool display_driver)
 			panel = true;
 	}
 	/* External processors need the panel's PMP; without it they stay off. */
-	if (gate_soc->dcpext)
-		gate_dcpext(panel ? NULL : "the internal display was not handed over");
+	if (gate_soc->dcpext) {
+		const char *refuse = panel ? NULL : "the internal display was not handed over";
+
+		if (!refuse && gate_soc == &gate_t6034) {
+			if (!display_driver)
+				refuse = "the display driver is not built";
+			else if (IS_ENABLED(CONFIG_VIDEO) && video_firmware_drivers_only())
+				refuse = "nomodeset is on the command line";
+		}
+		gate_dcpext(refuse);
+	}
 	if (gate_soc == &gate_t8122 || gate_soc == &gate_t6031)
 		gate_t8122_dcpext(panel ? np[GATE_DCP] : NULL, display_driver);
 	gate_reuse_put();

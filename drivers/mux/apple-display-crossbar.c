@@ -1670,7 +1670,9 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "cannot power crossbar controls\n");
 	}
-	dpxbar->t6030_dpin = hw->t6030_flow;
+	dpxbar->t6030_dpin = hw->t6030_flow ||
+		(of_device_is_compatible(dev->of_node, "apple,t6031-display-crossbar") &&
+		 of_machine_is_compatible("apple,t6034"));
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
