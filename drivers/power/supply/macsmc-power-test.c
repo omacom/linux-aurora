@@ -1954,7 +1954,65 @@ static void macsmc_battery_nominal_test(struct kunit *test)
 			-EIO);
 }
 
+struct macsmc_critical_test {
+	struct apple_smc smc;
+	struct macsmc_power power;
+	struct delayed_work thaw;
+	int poweroffs;
+	bool userspace;
+};
+
+static int critical_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
+{
+	if (key == SMC_KEY(BCF0) && size == sizeof(u32)) {
+		*(u32 *)buf = 1;
+		return size;
+	}
+	return -EINVAL;
+}
+
+static void critical_test_poweroff(void)
+{
+	struct macsmc_critical_test *t = kunit_get_current_test()->priv;
+
+	t->poweroffs++;
+	t->userspace = !usermodehelper_read_trylock();
+	if (t->userspace)
+		usermodehelper_read_unlock();
+}
+
+static void critical_test_thaw(struct work_struct *work)
+{
+	usermodehelper_enable();
+}
+
+/* The battery runs empty during a sleep: shut down only once helpers can run again. */
+static void macsmc_power_critical_asleep_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	test->priv = t;
+	t->power.smc = &t->smc;
+	/* Only tested for being there. */
+	t->power.batt = kunit_kzalloc(test, sizeof(*t->power.batt), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t->power.batt);
+	kunit_activate_static_stub(test, apple_smc_read, critical_test_read);
+	kunit_activate_static_stub(test, macsmc_power_orderly_poweroff, critical_test_poweroff);
+	INIT_DELAYED_WORK(&t->thaw, critical_test_thaw);
+
+	KUNIT_ASSERT_EQ(test, usermodehelper_disable(), 0);
+	schedule_delayed_work(&t->thaw, msecs_to_jiffies(100));
+	macsmc_power_critical_work(&t->power.critical_work);
+	flush_delayed_work(&t->thaw);
+
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 1);
+	KUNIT_EXPECT_TRUE(test, t->userspace);
+}
+
 static struct kunit_case macsmc_ac_test_cases[] = {
+	KUNIT_CASE(macsmc_power_critical_asleep_test),
 	KUNIT_CASE(macsmc_ac_power_now_test),
 	KUNIT_CASE(macsmc_power_milliwatts_test),
 	KUNIT_CASE(macsmc_battery_cell_scaling_test),
