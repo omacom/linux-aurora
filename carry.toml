@@ -286,3 +286,10 @@ commits = ["20cb5a8387519ed9264dea4a18ff0542b89ae01b"]
 deps = ["aurora-silicon/linux#7344"]
 why = "15-inch M2 MacBook Air (J415) on the 13.5 stub: deep sleep by default, as #7344 gives J413, whose sleep data J415 shares. Without a bound SEP the kernel turns a deep request into s2idle before the freeze, so only owners with Touch ID or the read-only SEP loader get deep sleep"
 upstream = "a J415 row on aurora-silicon/linux#7344, or a follow-up PR once it merges, with our J415 results; drops when upstream's t8112-j415.dts has apple,sleep-tested"
+
+[[carry]]
+pr = "aurora-silicon/linux#8000"
+commit = "de7add850964872d10c6eae8ab864d7ecd5a08a2"
+commits = ["de7add850964872d10c6eae8ab864d7ecd5a08a2"]
+why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep powered the system level cache down and the wake never turned it back on, so memory bandwidth stayed lower until a reboot. Each memory controller's boot way count is now restored on wake"
+note = "merged to main as 3430540060db, after rtb-1; backported to rtb-1 from befb2cd22eb7, applies as is; drops at the sync that brings it in"
