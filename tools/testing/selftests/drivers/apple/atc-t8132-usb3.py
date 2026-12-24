@@ -464,7 +464,11 @@ int main(void)
     assert(atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3)==-ETIMEDOUT);
     assert(a.t8132_common_owned && a.mode_dirty);
     assert(atcphy_suspend(&dev)==-EBUSY);
+    /* Only a cable's new orientation is unsettled, nothing is powered: sleep. */
     init(&a); a.mode_dirty=true;
+    assert(!atcphy_suspend(&dev) && a.t8132_suspended && !atcphy_resume(&dev));
+    /* A mode still to be entered is a transition to finish. */
+    a.mode_dirty=true; a.typec_mode=APPLE_ATCPHY_MODE_USB3;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_common_owned);
     /* Deep sleep tears down an idle non-CIO common epoch once DWC3 is stopped. */
     init(&a);
@@ -879,7 +883,8 @@ int main(void)
         assert host_warn != program
         run(Path(directory), "resume-warn-host-only-negative-control", host_warn, expect_failure=True)
         permissive = program.replace(
-            "if (atcphy->mode_dirty)\n\t\treturn -EBUSY;", "if (false)\n\t\treturn -EBUSY;", 1)
+            "if (atcphy->mode_dirty &&\n\t    (atcphy->mode != ",
+            "if (false &&\n\t    (atcphy->mode != ", 1)
         assert permissive != program
         run(Path(directory), "suspend-negative-control", permissive, expect_failure=True)
         late_admit = program.replace(
