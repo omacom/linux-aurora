@@ -533,9 +533,76 @@ static void t6020_axi2af_tune(void)
 	}
 }
 
+/*
+ * The idle settings of ANS's AXI2AF bridge (ADT /arm-io/ans reg[4]), which the boot loader
+ * programs from the ADT's afc-aiu-ans-dual-tunables. A firmware sleep resets them all, and
+ * without them ps_ans2 never gates on its own again, as on T8103.
+ */
+#define T6020_ANS_AXI2AF	0x349000000ULL
+static const u16 t6020_ans_regs[] = {
+	0x000, 0x00c, 0x010, 0x014, 0x018, 0x01c, 0x020, 0x024, 0x028, 0x02c, 0x030, 0x034,
+	0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124, 0x128, 0x12c, 0x130, 0x134,
+	0x400, 0xa00,
+};
+
+static struct {
+	void __iomem *axi2af;
+	u32 ps, saved[ARRAY_SIZE(t6020_ans_regs)];
+	bool valid;
+	int err;
+} t6020_ans;
+
+static int t6020_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t6020_ans_ps_restore, reg, saved);
+	return sleep_ps_restore(reg, saved);
+}
+
+/* Before the devices suspend, with ANS2's domain held on for the reads if it gated by itself. */
+static void t6020_ans_save(void __iomem *ps_reg)
+{
+	unsigned int i;
+	u32 ps;
+
+	t6020_ans.valid = false;
+	t6020_ans.err = 0;
+	if (!t6020_ans.axi2af)
+		return;
+	ps = readl(ps_reg);
+	if (FIELD_GET(PS_TARGET, ps) != FIELD_MAX(PS_TARGET))
+		return;
+	t6020_ans.err = t6020_ans_ps_restore(ps_reg, ps & ~PS_AUTO_ENABLE);
+	if (!t6020_ans.err) {
+		for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+			t6020_ans.saved[i] = readl(t6020_ans.axi2af + t6020_ans_regs[i]);
+		t6020_ans.ps = ps;
+		t6020_ans.valid = true;
+	}
+	if (ps & PS_AUTO_ENABLE)
+		t6020_ans_ps_restore(ps_reg, ps);
+}
+
+/* At the wake, once ANS2's parents are back: on for the writes, then its word as it was. */
+static void t6020_ans_restore(void __iomem *ps_reg)
+{
+	unsigned int i;
+
+	if (!t6020_ans.valid)
+		return;
+	t6020_ans.valid = false;
+	t6020_ans.err = t6020_ans_ps_restore(ps_reg, t6020_ans.ps & ~PS_AUTO_ENABLE);
+	if (t6020_ans.err)
+		return;
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		writel(t6020_ans.saved[i], t6020_ans.axi2af + t6020_ans_regs[i]);
+	if (t6020_ans.ps & PS_AUTO_ENABLE)
+		t6020_ans_ps_restore(ps_reg, t6020_ans.ps);
+}
+
 static int t6020_sleep_begin(struct apple_sleep *s)
 {
 	t6020_axi2af_tune();
+	t6020_ans_save(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_ANS2));
 	return 0;
 }
 
@@ -660,6 +727,7 @@ static int t6020_sleep_map_regs(struct apple_sleep *s)
 			return -ENOMEM;
 	}
 	t6020_axi2af = t8103_ioremap(s, T6020_AXI2AF, 0x1000);
+	t6020_ans.axi2af = t8103_ioremap(s, T6020_ANS_AXI2AF, 0x1000);
 	t6020_dcpext_asc[0] = t8103_ioremap(s, 0x289c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020_dcpext_asc[1] = t8103_ioremap(s, 0x315c00000ULL, T6020_ASC_I2A_CONTROL + 4);
 	t6020.apcie_rc = t8103_ioremap(s, T6020_APCIE_RC, 8);
@@ -1521,6 +1589,8 @@ static void t6020_sleep_wake(struct apple_sleep *s)
 			writel(t6020.nco_saved[i][0], ch + T6020_NCO_CTRL);
 	}
 
+	t6020_ans_restore(t6020_ps_reg(T6020_PS_EAST, T6020_PSE_ANS2));
+
 pins:
 	s->pins_lost = s->pins_saved_valid;
 	apple_sleep_restore_pins();
@@ -1548,6 +1618,9 @@ static void t6020_sleep_finish(struct apple_sleep *s)
 	if (!t6020.committed)
 		return;
 	t6020.committed = false;
+	if (t6020_ans.err)
+		dev_warn(s->dev, "T6020: ANS's idle settings not put back, its domain stays on: %d\n",
+			 t6020_ans.err);
 	if (t6020.clk_mca_stuck)
 		dev_warn(s->dev, "T6020: %u audio clock muxes did not switch back after the wake\n",
 			 t6020.clk_mca_stuck);

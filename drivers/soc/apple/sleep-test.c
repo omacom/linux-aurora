@@ -2543,6 +2543,87 @@ static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
 }
 
+struct t6020_ans_ps_test_ctx {
+	u32 saved[4];
+	unsigned int calls;
+	int ret;
+};
+
+static int t6020_test_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t6020_ans_ps_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->calls < ARRAY_SIZE(ctx->saved))
+		ctx->saved[ctx->calls] = saved;
+	ctx->calls++;
+	return ctx->ret;
+}
+
+static void t6020_test_ans_reset(void *unused)
+{
+	memset(&t6020_ans, 0, sizeof(t6020_ans));
+}
+
+/* ANS's bridge settings survive a sleep that resets them, and nothing is touched otherwise. */
+static void apple_sleep_test_t6020_ans(struct kunit *test)
+{
+	struct t6020_ans_ps_test_ctx ctx = {};
+	u32 *regs, word = 0x1000030f;
+	void __iomem *ps = (void __iomem *)&word;
+	unsigned int i;
+
+	regs = kunit_kzalloc(test, 0x1000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t6020_test_ans_reset, NULL), 0);
+	t6020_test_ans_reset(NULL);
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t6020_ans_ps_restore, t6020_test_ans_ps_restore);
+
+	/* Not mapped, then a domain that is off: nothing saved, nothing raised. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+	t6020_ans.axi2af = (void __iomem *)regs;
+	word = 0x300;
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* Gated by itself: held on for the reads and the writes, AUTO_ENABLE back after each. */
+	word = 0x1000030f;
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		regs[t6020_ans_regs[i] / 4] = 0x100 + i;
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_TRUE(test, t6020_ans.valid);
+	memset(regs, 0xff, 0x1000);
+	t6020_ans_restore(ps);
+	for (i = 0; i < ARRAY_SIZE(t6020_ans_regs); i++)
+		KUNIT_EXPECT_EQ(test, regs[t6020_ans_regs[i] / 4], 0x100 + i);
+	KUNIT_EXPECT_EQ(test, regs[0x4 / 4], U32_MAX);
+	KUNIT_ASSERT_EQ(test, ctx.calls, 4U);
+	KUNIT_EXPECT_EQ(test, ctx.saved[0], 0x30fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[1], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[2], 0x30fU);
+	KUNIT_EXPECT_EQ(test, ctx.saved[3], 0x1000030fU);
+
+	/* A second restore without a save does nothing. */
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 4U);
+
+	/* A domain that doesn't come on at the wake: reported, and its bridge left alone. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_TRUE(test, t6020_ans.valid);
+	memset(regs, 0xff, 0x1000);
+	ctx.ret = -ETIMEDOUT;
+	t6020_ans_restore(ps);
+	KUNIT_EXPECT_EQ(test, t6020_ans.err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], U32_MAX);
+
+	/* Nor at the save: nothing to put back. */
+	t6020_ans_save(ps);
+	KUNIT_EXPECT_FALSE(test, t6020_ans.valid);
+}
+
 static int apple_sleep_test_smc_checked(void *data)
 {
 	unsigned int *calls = data;
@@ -2826,6 +2907,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 #endif
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t6020_ans),
 	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_engine_reset_power),
 	KUNIT_CASE(apple_sleep_test_layout),
