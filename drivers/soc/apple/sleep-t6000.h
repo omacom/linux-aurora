@@ -2838,8 +2838,10 @@ static void t6000_sleep_wake(struct apple_sleep *s)
 		val = readl(sep_ps);
 		writel((val & ~(T6000_PS_AUTO | PS_DEV_DISABLE | PS_FLAGS)) |
 		       FIELD_PREP(T6000_PS_AUTO, 0xf) | T6000_PS_WAS_CLKGATED | PS_TARGET, sep_ps);
-		readl_poll_timeout_atomic(sep_ps, val, FIELD_GET(PS_ACTUAL, val) == 0xf,
-					  10, 50000);
+		/* Under AUTO_ENABLE, idle SEP stays gated so PS_ACTUAL reads 0. */
+		if (!(val & PS_AUTO_ENABLE))
+			readl_poll_timeout_atomic(sep_ps, val, FIELD_GET(PS_ACTUAL, val) == 0xf,
+						  10, 50000);
 	}
 
 	/* SIO, then GPIO, on before the AP pin state is put back */
