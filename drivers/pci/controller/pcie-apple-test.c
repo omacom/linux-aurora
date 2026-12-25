@@ -196,6 +196,141 @@ static void apple_pcie_disk_in_use_test(struct kunit *test)
 	apple_pcie_disks_below(&port->dev, &use);
 	KUNIT_EXPECT_EQ(test, use.open, 0);
 }
+
+#ifdef CONFIG_SUSPEND
+static void apple_pcie_host_disk_test_bridge_release(struct device *dev)
+{
+}
+
+static void apple_pcie_host_disk_test_bridge_del(void *data)
+{
+	struct device *dev = data;
+
+	device_del(dev);
+	put_device(dev);
+}
+
+static void apple_pcie_host_disk_test_flags(void *data)
+{
+	pm_suspend_global_flags = (unsigned long)data;
+}
+
+#if IS_BUILTIN(CONFIG_PCIE_APPLE)
+static void apple_pcie_host_disk_test_mem_sleep(void *data)
+{
+	mem_sleep_current = (suspend_state_t)(unsigned long)data;
+}
+#endif
+
+/*
+ * The recheck as the sleep is prepared: a disk opened after the veto refuses the deep sleep
+ * and asks for the suspend-to-idle retry; with nothing open it lets the sleep go on.
+ */
+static void apple_pcie_disk_recheck_test(struct kunit *test)
+{
+	struct platform_device *fn, *host, *port;
+	struct pci_host_bridge *bridge;
+	struct apple_pcie *pcie;
+	struct gendisk *disk;
+	struct file *file;
+
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_flags,
+				(void *)(unsigned long)pm_suspend_global_flags), 0);
+	pm_suspend_global_flags = 0;
+
+	bridge = kunit_kzalloc(test, sizeof(*bridge), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, bridge);
+	device_initialize(&bridge->dev);
+	bridge->dev.release = apple_pcie_host_disk_test_bridge_release;
+	KUNIT_ASSERT_EQ(test, dev_set_name(&bridge->dev, "apple-pcie-disk-bridge"), 0);
+	KUNIT_ASSERT_EQ(test, device_add(&bridge->dev), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_bridge_del,
+							&bridge->dev), 0);
+
+	host = kunit_platform_device_alloc(test, "apple-pcie-recheck-host", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, host);
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, host), 0);
+	platform_set_drvdata(host, bridge);
+	pcie = kunit_kzalloc(test, sizeof(*pcie), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pcie);
+	pcie->dev = &host->dev;
+
+	port = kunit_platform_device_alloc(test, "apple-pcie-recheck-port", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, port);
+	port->dev.parent = &bridge->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, port), 0);
+	fn = kunit_platform_device_alloc(test, "apple-pcie-recheck-fn", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fn);
+	fn->dev.parent = &port->dev;
+	KUNIT_ASSERT_EQ(test, kunit_platform_device_add(test, fn), 0);
+
+	disk = blk_alloc_disk(NULL, NUMA_NO_NODE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR_OR_NULL(disk));
+	disk->fops = &apple_pcie_disk_test_fops;
+	strscpy(disk->disk_name, "applepcierecheck", DISK_NAME_LEN);
+	if (device_add_disk(&fn->dev, disk, NULL)) {
+		put_disk(disk);
+		KUNIT_FAIL_AND_ABORT(test, "no test disk");
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_disk_test_remove, disk),
+			0);
+
+	/* Attached but not open: the deep sleep goes on. */
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), 0);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+
+	/* Opened after the veto: refused, with the suspend-to-idle retry asked for. */
+	file = bdev_file_open_by_dev(disk_devt(disk), BLK_OPEN_READ, NULL, NULL);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), -EBUSY);
+	KUNIT_EXPECT_TRUE(test, pm_suspend_fallback_s2idle());
+
+	/* Only PM_SUSPEND_PREPARE is answered. */
+	pm_suspend_global_flags = 0;
+	pcie->disk_check_nb.notifier_call = apple_pcie_disk_check_notify;
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_check_notify(&pcie->disk_check_nb,
+							    PM_POST_SUSPEND, NULL), NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+
+#if IS_BUILTIN(CONFIG_PCIE_APPLE)
+	/*
+	 * The notifier as the suspend core calls it, with deep the default sleep for the test:
+	 * mem_sleep_current, restored after it, is only reachable when the driver is built in.
+	 */
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_pcie_host_disk_test_mem_sleep,
+				(void *)(unsigned long)mem_sleep_current), 0);
+	mem_sleep_current = PM_SUSPEND_MEM;
+
+	/* A deep sleep prepared with the disk open: the chain stops and asks for s2idle. */
+	pm_suspend_global_flags = 0;
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_check_notify(&pcie->disk_check_nb,
+							    PM_SUSPEND_PREPARE, NULL),
+			notifier_from_errno(-EBUSY));
+	KUNIT_EXPECT_TRUE(test, pm_suspend_fallback_s2idle());
+
+	/* No platform sleep ("freeze", or the s2idle retry): never refused. */
+	pm_suspend_global_flags = 0;
+	pm_set_suspend_no_platform();
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_check_notify(&pcie->disk_check_nb,
+							    PM_SUSPEND_PREPARE, NULL), NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+
+	/* s2idle the default: never refused either. */
+	mem_sleep_current = PM_SUSPEND_TO_IDLE;
+	pm_suspend_global_flags = 0;
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_check_notify(&pcie->disk_check_nb,
+							    PM_SUSPEND_PREPARE, NULL), NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, pm_suspend_fallback_s2idle());
+#endif
+
+	bdev_fput(file);
+	flush_delayed_fput();
+	KUNIT_EXPECT_EQ(test, apple_pcie_disk_recheck(pcie->dev), 0);
+#if !IS_BUILTIN(CONFIG_PCIE_APPLE)
+	kunit_mark_skipped(test, "notifier with deep the default: needs the driver built in");
+#endif
+}
+#endif /* CONFIG_SUSPEND */
 #endif
 
 static void apple_pcie_shutdown_quiesces_sleep_works_test(struct kunit *test)
@@ -431,6 +566,9 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_disk_veto_hosts_test),
 #ifdef CONFIG_BLOCK
 	KUNIT_CASE(apple_pcie_disk_in_use_test),
+#ifdef CONFIG_SUSPEND
+	KUNIT_CASE(apple_pcie_disk_recheck_test),
+#endif
 #endif
 	KUNIT_CASE(apple_pcie_remove_quiesces_neo_sleep_test),
 	KUNIT_CASE(apple_pcie_remove_quiesces_t6050_sleep_test),
