@@ -78,6 +78,16 @@
 
 #include "t6000-j314-j316-sleep.dtsi"
 
+/*
+ * Keep the SD card reader's link out of ASPM L1, as on J314c, which has the
+ * same reader on the same port. There, with L1 on, large reads from the card
+ * log bad TLPs and DLLPs on this link, then a malformed TLP, and the reader
+ * stops responding until a restart. This board hasn't had that test.
+ */
+&sdhci0 {
+	aspm-no-l1;
+};
+
 &aop_audio {
 	apple,chassis-name = "J316";
 	apple,machine-kind = "MacBook Pro";
