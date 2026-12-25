@@ -380,6 +380,35 @@ static void apple_pcie_t8112_s2r_noirq_match_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t8112->max_rid2sid, fallback->max_rid2sid);
 }
 
+static void apple_pcie_t8122_s2r_noirq_match_test(struct kunit *test)
+{
+	const struct of_device_id *id;
+	const struct hw_info *t8122 = NULL, *t602x = NULL;
+	int t8122_idx = -1, t602x_idx = -1, i = 0;
+	struct hw_info expected;
+
+	for (id = apple_pcie_of_match; id->compatible[0]; id++, i++) {
+		if (!strcmp(id->compatible, "apple,t8122-pcie")) {
+			t8122 = id->data;
+			t8122_idx = i;
+		} else if (!strcmp(id->compatible, "apple,t6020-pcie")) {
+			t602x = id->data;
+			t602x_idx = i;
+		}
+	}
+
+	KUNIT_ASSERT_NOT_NULL(test, t8122);
+	KUNIT_ASSERT_NOT_NULL(test, t602x);
+	KUNIT_EXPECT_LT(test, t8122_idx, t602x_idx);
+	KUNIT_EXPECT_TRUE(test, t8122->s2r_noirq);
+	KUNIT_EXPECT_FALSE(test, t602x->s2r_noirq);
+
+	/* Nothing else may differ from the fallback the T8122 used before. */
+	expected = *t602x;
+	expected.s2r_noirq = true;
+	KUNIT_EXPECT_MEMEQ(test, t8122, &expected, sizeof(expected));
+}
+
 static void apple_pcie_t8103_pciec_s2idle_hold_test(struct kunit *test)
 {
 	const struct of_device_id *id;
@@ -410,6 +439,7 @@ static struct kunit_case apple_pcie_sleep_test_cases[] = {
 	KUNIT_CASE(apple_pcie_pme_turn_off_offset_test),
 	KUNIT_CASE(apple_pcie_t8103_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8112_s2r_noirq_match_test),
+	KUNIT_CASE(apple_pcie_t8122_s2r_noirq_match_test),
 	KUNIT_CASE(apple_pcie_t8103_pciec_s2idle_hold_test),
 	{}
 };
