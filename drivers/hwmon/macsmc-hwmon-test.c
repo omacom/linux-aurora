@@ -3273,6 +3273,64 @@ static void macsmc_fan_test_firmware_reclaim_reacquire(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->refused, 0);
 }
 
+/* A fan that firmware reclaims while the guard holds it goes back to its maximum. */
+static void macsmc_fan_test_firmware_reclaim_guard(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	int writes;
+
+	fan_test_guard(t);
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+
+	/* A fan that is still ours is left alone. */
+	writes = t->writes;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, t->writes, writes);
+
+	/* Both fans back to SYSTEM and locked, below the limit but not yet released. */
+	t->temp[0] = FAN_TEST_T89;
+	t->ftst = 0;
+	t->mode[0] = MACSMC_FAN_MODE_SYSTEM;
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[0] = 0;
+	t->target[1] = 0;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, t->ftst, 1);
+
+	/* One fan back to AUTO while the guard temperature cannot be read. */
+	t->temp_fails = true;
+	t->mode[1] = MACSMC_FAN_MODE_AUTO;
+	t->target[1] = FAN_TEST_F1350;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp_fails = false;
+
+	/* A refused unlock leaves the fan with firmware, and the next tick tries again. */
+	t->mode[1] = MACSMC_FAN_MODE_SYSTEM;
+	t->target[1] = 0;
+	t->fail_unlock = true;
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_EQ(test, t->mode[0], MACSMC_FAN_MODE_MANUAL);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].guard_held);
+	t->fail_unlock = false;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+
+	/* Cool: both go back to firmware as before. */
+	t->temp[0] = FAN_TEST_T79;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
 /*
  * Taking a release_pending fan into guard hold must clear release_pending so a
  * sibling fan's unlock failure does not think no fans are active and relock Ftst.
@@ -3421,6 +3479,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_suspend_dual_sibling),
 	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_release),
 	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_reacquire),
+	KUNIT_CASE(macsmc_fan_test_firmware_reclaim_guard),
 	KUNIT_CASE(macsmc_fan_test_guard_pending_no_relock),
 	KUNIT_CASE(macsmc_fan_test_guard_blocks_kernel_partial),
 	{}

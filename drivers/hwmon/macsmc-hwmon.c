@@ -989,6 +989,21 @@ static bool macsmc_hwmon_fan_guarded(const struct macsmc_hwmon_fan *fan)
 	return fan->mode.macsmc_key && (fan->manual_control || fan->manual);
 }
 
+/*
+ * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
+ * reclaim one on its own, and a pending release may have ended manual mode.
+ */
+static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
+{
+	u8 mode;
+
+	if (!fan->manual || fan->release_pending)
+		return false;
+	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
+	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
+	       mode == MACSMC_FAN_MODE_MANUAL;
+}
+
 /* One fan to its maximum for the guard. Called with the fan lock held. */
 static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
 				      struct macsmc_hwmon_fan *fan)
@@ -1038,7 +1053,10 @@ static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
 		int ret;
 
-		if (fan->guard_held || !macsmc_hwmon_fan_guarded(fan))
+		if (!macsmc_hwmon_fan_guarded(fan))
+			continue;
+		/* Firmware may have reclaimed a held fan: it ignores the maximum then. */
+		if (fan->guard_held && macsmc_hwmon_fan_held(hwmon, fan))
 			continue;
 		ret = macsmc_hwmon_fan_guard_max(hwmon, fan);
 		if (ret) {
@@ -1111,21 +1129,6 @@ static bool macsmc_hwmon_fan_ramping(const struct macsmc_hwmon *hwmon,
 	unsigned int wanted = macsmc_hwmon_fan_wanted(hwmon, fan);
 
 	return fan->kernel && (!wanted || fan->ramp_permille > wanted);
-}
-
-/*
- * Whether a fan is in manual mode for us, as far as the SMC tells. Firmware can
- * reclaim one on its own, and a pending release may have ended manual mode.
- */
-static bool macsmc_hwmon_fan_held(struct macsmc_hwmon *hwmon, struct macsmc_hwmon_fan *fan)
-{
-	u8 mode;
-
-	if (!fan->manual || fan->release_pending)
-		return false;
-	return !(fan->mode.info.flags & APPLE_SMC_READABLE) ||
-	       macsmc_hwmon_fan_read_mode(hwmon, fan, &mode) ||
-	       mode == MACSMC_FAN_MODE_MANUAL;
 }
 
 /* Called under fan.lock, only after resolving leases and guard ownership. */
