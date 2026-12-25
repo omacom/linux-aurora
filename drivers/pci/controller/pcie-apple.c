@@ -387,6 +387,23 @@ static const struct hw_info t602x_hw = {
 	.max_rid2sid		= 512,
 };
 
+/*
+ * T8122: the T602x layout, with ports set up again in the noirq resume after a
+ * sleep. The sleep driver has the port clocks back before that phase, so the
+ * DARTs need no help from this host.
+ */
+static const struct hw_info t8122_hw = {
+	.phy_lane_ctl		= 0,
+	.port_msiaddr		= PORT_T602X_MSIADDR,
+	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
+	.port_refclk		= 0,
+	.port_perst		= PORT_T602X_PERST,
+	.port_rid2sid		= PORT_T602X_RID2SID,
+	.port_msimap		= PORT_T602X_MSIMAP,
+	.max_rid2sid		= 512,
+	.s2r_noirq		= true,
+};
+
 static const struct hw_info t6030_hw = {
 	.phy_lane_ctl		= 0,
 	.port_msiaddr		= PORT_T602X_MSIADDR,
@@ -12049,6 +12066,7 @@ static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6041-pcie",	.data = &t6041_hw },
 	{ .compatible = "apple,t6030-pcie",	.data = &t6030_hw },
 	{ .compatible = "apple,t6031-pcie",	.data = &t6030_hw },
+	{ .compatible = "apple,t8122-pcie",	.data = &t8122_hw },
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
 	{ .compatible = "apple,t8140-pcie",	.data = &t8140_hw },
 	{ .compatible = "apple,t6050-pcie",	.data = &t6050_hw },
