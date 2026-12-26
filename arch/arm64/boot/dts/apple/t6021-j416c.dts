@@ -70,6 +70,11 @@
 	firmware-name = "apple/tpmtfw-j416c.bin";
 };
 
+&sleep {
+	apple,sleep-tested;
+	status = "okay";
+};
+
 #include "t6021-peripherals.dtsi"
 
 &smc_hwmon {
