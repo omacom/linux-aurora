@@ -216,11 +216,20 @@ static bool macsmc_input_lid_wake_ok(struct macsmc_input *smcin, unsigned long e
 	return true;
 }
 
-static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event)
+static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long event,
+				   const u64 *received_ns)
 {
 	u8 lid_state = !!((event >> 8) & 0xff);
 
 	guard(mutex)(&smcin->lid_lock);
+
+	/*
+	 * A lid notification received before wakeup_mode closed is stale once
+	 * full resume has resynchronised SW_LID from live MSLD.
+	 */
+	if (!smcin->wakeup_mode &&
+	    macsmc_input_is_wake_event(smcin, received_ns))
+		return;
 
 	if (smcin->wakeup_mode && !lid_state &&
 	    !macsmc_input_lid_wake_ok(smcin, event)) {
@@ -248,7 +257,7 @@ static int macsmc_input_event(struct notifier_block *nb, unsigned long event, vo
 		macsmc_input_event_button(smcin, event, data);
 		return NOTIFY_OK;
 	case SMC_EV_LID:
-		macsmc_input_event_lid(smcin, event);
+		macsmc_input_event_lid(smcin, event, data);
 		return NOTIFY_OK;
 	default:
 		/* SMC event meant for another driver */
@@ -446,9 +455,9 @@ static int macsmc_input_pm_prepare(struct device *dev)
 			return -EBUSY;
 		}
 	}
-	smcin->sleep_start = ktime_get_boottime();
-	smcin->lid_held = false;
 	if (!smcin->wakeup_mode) {
+		smcin->sleep_start = ktime_get_boottime();
+		smcin->lid_held = false;
 		smcin->power_wake_held = false;
 		smcin->wake_end_ns = 0;
 	}
@@ -466,7 +475,8 @@ static void macsmc_input_pm_complete(struct device *dev)
 	guard(mutex)(&smcin->lid_lock);
 	/* Keep the wake window and held lid event through an automatic dark re-sleep. */
 	if (pm_dark_wake()) {
-		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 || lid;
+		smcin->dark = apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &lid) < 0 ||
+			      lid || test_bit(SW_LID, smcin->input->sw);
 		return;
 	}
 	macsmc_input_end_wakeup(smcin);
