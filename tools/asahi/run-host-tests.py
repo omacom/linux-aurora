@@ -1529,6 +1529,10 @@ ASAHI_TESTS = {
     't8132-apcie-sleep-tests.py': [([], PASS)],
     't8132-display-gate-tests.py': [([], PASS)],
     't8132-sleep-refuse-tests.py': [([], PASS)],
+    'tipd-charger-veto-tests.py': [([], PASS)]
+        + mutations('--mutation', ('role-ignored', 'connection-ignored', 'never-vetoes',
+                                   'drvdata-unchecked', 'property-ignored', 'not-registered',
+                                   'dt-missing'), []),
     'sleep-s2idle-fallback-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-fallback', 'drop-no-platform',
                                    'fallback-any-error', 'drop-precheck-priority'), []),

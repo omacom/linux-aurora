@@ -62,6 +62,14 @@ properties:
       Tell the controller the system's power state (SSPS) around a
       firmware-driven suspend, S3 before it and S0 after.
 
+  apple,charger-lost-in-deep-sleep:
+    type: boolean
+    description:
+      A charger on this port stops supplying the system during a deep sleep
+      (suspend-to-RAM), and its return wakes the system. While a charger
+      supplies the system through this port, sleep lightly (suspend-to-idle)
+      instead.
+
   firmware-name:
     description: |
       Should contain the name of the default patch binary
@@ -106,6 +114,7 @@ allOf:
     then:
       properties:
         apple,sleep-ssps: false
+        apple,charger-lost-in-deep-sleep: false
 
 additionalProperties: false
 
