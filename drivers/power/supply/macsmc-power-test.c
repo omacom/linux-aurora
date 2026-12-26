@@ -114,6 +114,8 @@ static void macsmc_log_test_cleanup(void *data)
 	disable_delayed_work_sync(&lctx->power2.dbg_log_work);
 	cancel_work_sync(&lctx->power1.critical_work);
 	cancel_work_sync(&lctx->power2.critical_work);
+	cancel_delayed_work_sync(&lctx->power1.critical_retry);
+	cancel_delayed_work_sync(&lctx->power2.critical_retry);
 	mutex_lock(&macsmc_power_dbg_lock);
 	g_power = lctx->saved_g_power;
 	WRITE_ONCE(log_power, lctx->saved_log_power);
@@ -138,12 +140,14 @@ static void macsmc_power_log_param_lifecycle_test(struct kunit *test)
 	lctx->power1.dev = lctx->dev1;
 	lctx->power1.smc = &lctx->smc1;
 	INIT_WORK(&lctx->power1.critical_work, macsmc_power_critical_work);
+	INIT_DELAYED_WORK(&lctx->power1.critical_retry, macsmc_power_critical_retry);
 	INIT_DELAYED_WORK(&lctx->power1.dbg_log_work, macsmc_log_test_noop_work);
 	dev_set_drvdata(&lctx->pdev1.dev, &lctx->power1);
 
 	lctx->power2.dev = lctx->dev2;
 	lctx->power2.smc = &lctx->smc2;
 	INIT_WORK(&lctx->power2.critical_work, macsmc_power_critical_work);
+	INIT_DELAYED_WORK(&lctx->power2.critical_retry, macsmc_power_critical_retry);
 	INIT_DELAYED_WORK(&lctx->power2.dbg_log_work, macsmc_log_test_noop_work);
 	dev_set_drvdata(&lctx->pdev2.dev, &lctx->power2);
 
@@ -1957,16 +1961,31 @@ static void macsmc_battery_nominal_test(struct kunit *test)
 struct macsmc_critical_test {
 	struct apple_smc smc;
 	struct macsmc_power power;
+	struct platform_device pdev;
 	struct delayed_work thaw;
-	int poweroffs;
+	int poweroffs, asks;
 	bool userspace;
+	u32 bcf0, chis;
+	u8 charge;
+	int bcf0_ret, chis_ret, charge_ret;
 };
 
 static int critical_test_read(struct apple_smc *smc, smc_key key, void *buf, size_t size)
 {
+	struct macsmc_critical_test *t = kunit_get_current_test()->priv;
+
 	if (key == SMC_KEY(BCF0) && size == sizeof(u32)) {
-		*(u32 *)buf = 1;
-		return size;
+		/* A failed read leaves the buffer as it was: make that look set. */
+		*(u32 *)buf = t->bcf0_ret ? 1 : t->bcf0;
+		return t->bcf0_ret ? t->bcf0_ret : (int)size;
+	}
+	if (key == SMC_KEY(BUIC) && size == sizeof(u8)) {
+		*(u8 *)buf = t->charge_ret ? 0 : t->charge;
+		return t->charge_ret ? t->charge_ret : (int)size;
+	}
+	if (key == SMC_KEY(CHIS) && size == sizeof(u32)) {
+		*(u32 *)buf = t->chis_ret ? 0 : t->chis;
+		return t->chis_ret ? t->chis_ret : (int)size;
 	}
 	return -EINVAL;
 }
@@ -1981,13 +2000,28 @@ static void critical_test_poweroff(void)
 		usermodehelper_read_unlock();
 }
 
+static void critical_test_ask_again(void)
+{
+	struct macsmc_critical_test *t = kunit_get_current_test()->priv;
+
+	t->asks++;
+}
+
 static void critical_test_thaw(struct work_struct *work)
 {
 	usermodehelper_enable();
 }
 
-/* The battery runs empty during a sleep: shut down only once helpers can run again. */
-static void macsmc_power_critical_asleep_test(struct kunit *test)
+static void critical_test_cleanup(void *data)
+{
+	struct macsmc_critical_test *t = data;
+
+	cancel_work_sync(&t->power.critical_work);
+	cancel_delayed_work_sync(&t->power.critical_retry);
+}
+
+/* An empty battery at 1% with no charger, helpers on: what the retry asks again for. */
+static struct macsmc_critical_test *critical_test_setup(struct kunit *test)
 {
 	struct macsmc_critical_test *t;
 
@@ -1995,11 +2029,33 @@ static void macsmc_power_critical_asleep_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, t);
 	test->priv = t;
 	t->power.smc = &t->smc;
+	t->power.dev = kunit_device_register(test, "macsmc-critical");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->power.dev);
 	/* Only tested for being there. */
 	t->power.batt = kunit_kzalloc(test, sizeof(*t->power.batt), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, t->power.batt);
+	t->bcf0 = 1;
+	t->charge = 1;
+	INIT_WORK(&t->power.critical_work, macsmc_power_critical_work);
+	INIT_DELAYED_WORK(&t->power.critical_retry, macsmc_power_critical_retry);
+	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, critical_test_cleanup, t));
 	kunit_activate_static_stub(test, apple_smc_read, critical_test_read);
 	kunit_activate_static_stub(test, macsmc_power_orderly_poweroff, critical_test_poweroff);
+	kunit_activate_static_stub(test, macsmc_power_ask_again, critical_test_ask_again);
+	return t;
+}
+
+static void critical_test_retry(struct macsmc_critical_test *t)
+{
+	cancel_delayed_work_sync(&t->power.critical_retry);
+	macsmc_power_critical_retry(&t->power.critical_retry.work);
+}
+
+/* The battery runs empty during a sleep: shut down only once helpers can run again. */
+static void macsmc_power_critical_asleep_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
 	INIT_DELAYED_WORK(&t->thaw, critical_test_thaw);
 
 	KUNIT_ASSERT_EQ(test, usermodehelper_disable(), 0);
@@ -2009,10 +2065,179 @@ static void macsmc_power_critical_asleep_test(struct kunit *test)
 
 	KUNIT_EXPECT_EQ(test, t->poweroffs, 1);
 	KUNIT_EXPECT_TRUE(test, t->userspace);
+	/* The first request may be refused: the retry asks again. */
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+}
+
+/* Still empty, no charger: ask again, unforced, and keep looking. */
+static void macsmc_power_critical_retry_asks_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 1);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	/* A charger attached: only look. Pulled again while still nearly empty: ask. */
+	t->chis = 1;
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	t->chis = 0;
+	t->charge = 5;
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 3);
+	/* Never the forced request, which cuts the power if it can't start. */
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 0);
+}
+
+/* No request in any of these; it stops only when the flag is clear or a cut is coming. */
+static void macsmc_power_critical_retry_holds_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+	static const struct {
+		const char *what;
+		u32 bcf0, chis;
+		u8 charge;
+		int bcf0_ret, chis_ret, charge_ret;
+		bool emergency, looks;
+	} cases[] = {
+		{ "empty flag clear", 0, 0, 1, 0, 0, 0, false, false },
+		{ "empty flag unreadable", 1, 0, 1, -EIO, 0, 0, false, true },
+		{ "charger attached", 1, 1, 1, 0, 0, 0, false, true },
+		{ "charger unreadable", 1, 0, 1, 0, -EIO, 0, false, true },
+		{ "charged to 6%", 1, 0, 6, 0, 0, 0, false, true },
+		{ "charge unreadable", 1, 0, 1, 0, 0, -EIO, false, true },
+		{ "low-voltage cut under way", 1, 0, 1, 0, 0, 0, true, false },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		t->bcf0 = cases[i].bcf0;
+		t->chis = cases[i].chis;
+		t->charge = cases[i].charge;
+		t->bcf0_ret = cases[i].bcf0_ret;
+		t->chis_ret = cases[i].chis_ret;
+		t->charge_ret = cases[i].charge_ret;
+		t->power.emergency_shutdown_triggered = cases[i].emergency;
+		t->asks = 0;
+		critical_test_retry(t);
+		KUNIT_EXPECT_EQ_MSG(test, t->asks, 0, "%s", cases[i].what);
+		KUNIT_EXPECT_EQ_MSG(test, delayed_work_pending(&t->power.critical_retry),
+				    cases[i].looks, "%s", cases[i].what);
+	}
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 0);
+}
+
+/* Charged again on battery: the next empty battery in the same boot gets its request. */
+static void macsmc_power_critical_retry_rearms_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	macsmc_power_critical_work(&t->power.critical_work);
+	KUNIT_ASSERT_EQ(test, t->poweroffs, 1);
+	t->bcf0 = 0;
+	critical_test_retry(t);
+	KUNIT_EXPECT_FALSE(test, t->power.orderly_shutdown_triggered);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	/* Empty again. */
+	t->bcf0 = 1;
+	macsmc_power_critical_work(&t->power.critical_work);
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 2);
+	KUNIT_EXPECT_EQ(test, t->asks, 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+}
+
+/*
+ * Refused, then back to sleep on a charger, charged for hours and unplugged
+ * before the lid opens: the retry thaws without having seen the charger, and
+ * the flag may still be set. The charge reading keeps it from asking.
+ */
+static void macsmc_power_critical_retry_charged_asleep_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	macsmc_power_critical_work(&t->power.critical_work);
+	KUNIT_ASSERT_EQ(test, t->poweroffs, 1);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	/* The wake: no charger now, the flag still set, the battery at 60%. */
+	t->charge = 60;
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 0);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	/* The flag clears: stop, and a later empty battery asks afresh. */
+	t->bcf0 = 0;
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 0);
+	KUNIT_EXPECT_FALSE(test, t->power.orderly_shutdown_triggered);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 1);
+}
+
+/* No empty flag, or none that reads, at the message: no request, and nothing armed. */
+static void macsmc_power_critical_no_flag_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	t->bcf0 = 0;
+	macsmc_power_critical_work(&t->power.critical_work);
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	t->bcf0 = 1;
+	t->bcf0_ret = -EIO;
+	macsmc_power_critical_work(&t->power.critical_work);
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	KUNIT_EXPECT_FALSE(test, t->power.orderly_shutdown_triggered);
+}
+
+/*
+ * User space still frozen 10 s after the message, as in a long hibernation:
+ * no forced request, which would cut the power; the retry asks after the thaw.
+ */
+static void macsmc_power_critical_frozen_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	KUNIT_ASSERT_EQ(test, usermodehelper_disable(), 0);
+	macsmc_power_critical_work(&t->power.critical_work);
+	usermodehelper_enable();
+	KUNIT_EXPECT_EQ(test, t->poweroffs, 0);
+	KUNIT_EXPECT_TRUE(test, t->power.orderly_shutdown_triggered);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	critical_test_retry(t);
+	KUNIT_EXPECT_EQ(test, t->asks, 1);
+}
+
+/* After remove() nothing can queue the retry again before devm frees the state. */
+static void macsmc_power_critical_retry_remove_test(struct kunit *test)
+{
+	struct macsmc_critical_test *t = critical_test_setup(test);
+
+	BLOCKING_INIT_NOTIFIER_HEAD(&t->smc.event_handlers);
+	INIT_DELAYED_WORK(&t->power.dbg_log_work, macsmc_log_test_noop_work);
+	dev_set_drvdata(&t->pdev.dev, &t->power);
+
+	critical_test_retry(t);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&t->power.critical_retry));
+	macsmc_power_remove(&t->pdev);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	mod_delayed_work(system_freezable_wq, &t->power.critical_retry, 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->power.critical_retry));
+	enable_delayed_work(&t->power.critical_retry);
 }
 
 static struct kunit_case macsmc_ac_test_cases[] = {
 	KUNIT_CASE(macsmc_power_critical_asleep_test),
+	KUNIT_CASE(macsmc_power_critical_retry_asks_test),
+	KUNIT_CASE(macsmc_power_critical_retry_holds_test),
+	KUNIT_CASE(macsmc_power_critical_retry_rearms_test),
+	KUNIT_CASE(macsmc_power_critical_retry_charged_asleep_test),
+	KUNIT_CASE(macsmc_power_critical_no_flag_test),
+	KUNIT_CASE(macsmc_power_critical_frozen_test),
+	KUNIT_CASE(macsmc_power_critical_retry_remove_test),
 	KUNIT_CASE(macsmc_ac_power_now_test),
 	KUNIT_CASE(macsmc_power_milliwatts_test),
 	KUNIT_CASE(macsmc_battery_cell_scaling_test),
