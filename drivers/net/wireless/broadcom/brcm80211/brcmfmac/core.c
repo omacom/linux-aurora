@@ -746,6 +746,7 @@ static int brcmf_netdev_open_awdl(struct net_device *ndev)
 
 	/* Carrier stays off until AWDL is actually running. */
 	netif_carrier_off(ndev);
+	brcmf_proto_open_if(drvr, ifp);
 	return 0;
 }
 
@@ -760,6 +761,7 @@ static int brcmf_netdev_stop_awdl(struct net_device *ndev)
 	 * unresponsive-firmware path as the bring-up.
 	 */
 	brcmf_net_setcarrier(ifp, false);
+	brcmf_proto_stop_if(ifp->drvr, ifp);
 	return 0;
 }
 

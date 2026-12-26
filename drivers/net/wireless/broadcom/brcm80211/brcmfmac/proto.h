@@ -38,6 +38,8 @@ struct brcmf_proto {
 	void (*rxreorder)(struct brcmf_if *ifp, struct sk_buff *skb);
 	void (*add_if)(struct brcmf_if *ifp);
 	void (*del_if)(struct brcmf_if *ifp);
+	void (*open_if)(struct brcmf_if *ifp);
+	void (*stop_if)(struct brcmf_if *ifp);
 	void (*reset_if)(struct brcmf_if *ifp);
 	int (*init_done)(struct brcmf_pub *drvr);
 	void (*debugfs_create)(struct brcmf_pub *drvr);
@@ -141,6 +143,22 @@ brcmf_proto_del_if(struct brcmf_pub *drvr, struct brcmf_if *ifp)
 	if (!drvr->proto->del_if)
 		return;
 	drvr->proto->del_if(ifp);
+}
+
+static inline void
+brcmf_proto_open_if(struct brcmf_pub *drvr, struct brcmf_if *ifp)
+{
+	if (!drvr->proto->open_if)
+		return;
+	drvr->proto->open_if(ifp);
+}
+
+static inline void
+brcmf_proto_stop_if(struct brcmf_pub *drvr, struct brcmf_if *ifp)
+{
+	if (!drvr->proto->stop_if)
+		return;
+	drvr->proto->stop_if(ifp);
 }
 
 static inline void

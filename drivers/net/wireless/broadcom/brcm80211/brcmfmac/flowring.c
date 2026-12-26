@@ -156,6 +156,7 @@ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
 
 		ring->hash_id = hash_idx;
 		ring->status = RING_CLOSED;
+		ring->gen = ++flow->ring_gen;
 		skb_queue_head_init(&ring->skblist);
 		flow->rings[i] = ring;
 
