@@ -47,6 +47,7 @@ struct cd321x_test_ctrl {
 	/* What the command ends with instead of a reset */
 	u8 reset_task;
 	bool cmd1_write_fails;
+	unsigned int failing_cmd1_writes;
 	bool mode_read_fails;
 	u8 data1;
 	/* DATA1 as read */
@@ -169,6 +170,10 @@ static int cd321x_test_write(void *context, const void *data, size_t count)
 	case TEST_REG_CMD1:
 		if (ctrl->cmd1_write_fails)
 			return -EIO;
+		if (ctrl->failing_cmd1_writes) {
+			ctrl->failing_cmd1_writes--;
+			return -EIO;
+		}
 		cd321x_test_command(ctrl, buf + 1);
 		break;
 	}
@@ -559,6 +564,49 @@ static void cd321x_resume_mask_read_error_recovers_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t->ctrl.int_mask, expected);
 }
 
+/*
+ * On a controller with apple,sleep-ssps but without apple,sleep-ssps-rules,
+ * a failed SSPS S0 in complete() must preserve the failure and schedule setup
+ * recovery rather than silently clearing ret.
+ */
+static void cd321x_complete_preserves_ssps_s0_failure_test(struct kunit *test)
+{
+	static const struct property_entry ssps_only_props[] = {
+		PROPERTY_ENTRY_BOOL("apple,sleep-ssps"),
+		{ }
+	};
+	struct cd321x_test *t = cd321x_test_port(test);
+	struct device *dev = t->cd.tps.dev;
+
+	KUNIT_ASSERT_EQ(test,
+			device_create_managed_software_node(dev, ssps_only_props, NULL), 0);
+	KUNIT_ASSERT_TRUE(test, device_property_read_bool(dev, "apple,sleep-ssps"));
+	KUNIT_ASSERT_FALSE(test, device_property_read_bool(dev, "apple,sleep-ssps-rules"));
+
+	/* Failed SSPS S0 must schedule setup recovery and restore S0 via resume_work. */
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->ctrl.power_state = 3;
+	t->cd.ssps_s3_sent = true;
+	t->ctrl.failing_cmd1_writes = 1;
+	tipd_complete(dev);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_EQ(test, t->ctrl.failing_cmd1_writes, 0U);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	KUNIT_EXPECT_TRUE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)0);
+
+	/* Successful SSPS S0 with intact INT_MASK1 keeps setup_pending clear. */
+	t->cd.pm.force_reconnect = false;
+	KUNIT_ASSERT_EQ(test, tipd_prepare(dev), 0);
+	t->ctrl.power_state = 3;
+	t->cd.ssps_s3_sent = true;
+	tipd_complete(dev);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.setup_pending);
+	cd321x_test_recover(test, t);
+	KUNIT_EXPECT_FALSE(test, t->cd.pm.force_reconnect);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, (u8)0);
+}
+
 /* A polled controller whose plug event never reached the driver */
 static void cd321x_poll_finds_lost_plug_test(struct kunit *test)
 {
@@ -839,6 +887,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_acknowledges_events_test),
 	KUNIT_CASE(cd321x_resume_restores_wiped_int_mask_test),
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
+	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_plug_test),
 	KUNIT_CASE(cd321x_poll_finds_lost_unplug_test),
 	KUNIT_CASE(cd321x_poll_same_plug_test),
