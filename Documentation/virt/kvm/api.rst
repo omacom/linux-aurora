@@ -7229,6 +7229,9 @@ Note that KVM does not skip the faulting instruction as it does for
 KVM_EXIT_MMIO, but userspace has to emulate any change to the processing state
 if it decides to decode and emulate the instruction.
 
+A VM that enables KVM_CAP_ARM_NISV_LDST has one class of these accesses
+emulated by KVM instead; see that capability.
+
 This feature isn't available to protected VMs, as userspace does not
 have access to the state that is required to perform the emulation.
 Instead, a data abort exception is directly injected in the guest.
@@ -9055,6 +9058,39 @@ through hugetlbfs can be enabled for a VM. After the capability is
 enabled, cmma can't be enabled anymore and pfmfi and the storage key
 interpretation are disabled. If cmma has already been enabled or the
 hpage_2g module parameter is not set to 1, -EINVAL is returned.
+
+7.48 KVM_CAP_ARM_NISV_LDST
+--------------------------
+
+:Architectures: arm64
+:Target: VM
+:Parameters: none
+:Returns: 0 on success, -EINVAL if the capability is not supported (for
+          example on a protected VM)
+
+Some guests access device memory with instructions for which the CPU
+reports a data abort without a valid instruction syndrome (ISV is 0),
+such as the pre- and post-indexed forms macOS uses. Without this
+capability such an access ends KVM_RUN with KVM_EXIT_ARM_NISV (with
+KVM_CAP_ARM_NISV_TO_USER) or -ENOSYS.
+
+With it, KVM decodes one class of these instructions for the VM: an
+AArch64 single-register load or store (immediate: unsigned offset,
+pre-index or post-index, not LDTR/STTR) whose base register is not SP,
+whose writeback base is not also the transfer register, whose direction
+matches ESR_EL2.WnR and whose address matches the fault. Such an access
+is handled as an ordinary MMIO access: an in-kernel device completes it,
+otherwise userspace gets KVM_EXIT_MMIO. KVM applies the base register
+writeback when the access completes, and not at all if userspace injects
+an external abort or resets the vCPU instead.
+
+KVM reads the instruction from guest memory at the faulting PC, so the
+word it decodes need not be the one the vCPU executed if the guest
+modifies its own code concurrently; the effects stay within the guest.
+Every other access without a syndrome behaves as before. AArch32 guests,
+vCPUs with nested virtualization and protected VMs are never decoded.
+
+The capability is VM-wide and can be enabled at any time.
 
 8. Other capabilities.
 ======================
