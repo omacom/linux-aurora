@@ -872,7 +872,7 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	mt_data_clean_locked(m);
 	slot = q->head;
 	if (!READ_ONCE(m->awdl.slot_open) || m->data_live[slot] ||
-	    q->queued >= q->count - 1) {
+	    mt_data_full(m, q)) {
 		netif_stop_queue(netdev);
 		mt_data_kick_locked(m);
 		spin_unlock_irqrestore(&m->data_lock, flags);
@@ -896,6 +896,7 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	desc->second = 0;
 	desc->info = cpu_to_le32(upper_32_bits(dma));
 	m->data_live[slot] = m->data_token[slot] = true;
+	m->data_held++;
 	m->data_retired[slot] = false;
 	dma_wmb();
 	desc->control = cpu_to_le32((64 << 16) | BIT(30));
@@ -903,7 +904,7 @@ VISIBLE_IF_KUNIT netdev_tx_t mt_awdl_xmit(struct sk_buff *skb,
 	q->queued++;
 	dma_wmb();
 	m->data_unkicked++;
-	if (!netdev_xmit_more() || q->queued >= q->count - 1)
+	if (!netdev_xmit_more() || mt_data_full(m, q))
 		mt_data_kick_locked(m);
 	spin_unlock_irqrestore(&m->data_lock, flags);
 	netdev->stats.tx_packets++;

@@ -61,6 +61,19 @@ struct mt7932_ring {
 	u16 slots, used;
 };
 
+/*
+ * Most TX0 frames the host lets the firmware hold, that is frames handed over
+ * and not yet returned through TX_FREE. With more in flight the firmware can
+ * report event 0x5d and then end the connection (0x44, reason-index 2).
+ *
+ * The value is measured, not read from the firmware: on J700 with W7932_2,
+ * 128 never failed, while 129 and above failed under bursts. Losses also
+ * occurred with only small frames held (240 frames, about 25 KB), so the
+ * limit is a frame count, not the byte size reported in NIC capability tag
+ * 0xa (0x50000). No capability field reports 128. The ring has 512 entries.
+ */
+#define MT7932_TX_HELD_MAX	128
+
 struct mt7932 {
 	struct pci_dev *pdev;
 	void __iomem *bar;
@@ -242,6 +255,8 @@ struct mt7932 {
 	u8 *data_headers, *data_payloads;
 	dma_addr_t data_headers_dma, data_payloads_dma;
 	bool data_live[512], data_token[512], data_retired[512];
+	/* TX0 frames handed to the firmware and not yet returned by TX_FREE. */
+	unsigned int data_held;
 	struct mt7932_duplicate duplicates[17];
 	u64 tx_released, rx_ethernet;
 	/* Lifetime host RX observations, protected by response_lock. */
@@ -422,5 +437,11 @@ void mt_wow_arm(struct mt7932 *m);
 int mt_wow_disarm(struct mt7932 *m);
 void mt_wow_reason_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_wow_work(struct work_struct *work);
+
+/* data_lock held: TX0 can take no further frame. */
+static inline bool mt_data_full(const struct mt7932 *m, const struct mt7932_ring *q)
+{
+	return q->queued >= q->count - 1 || m->data_held >= MT7932_TX_HELD_MAX;
+}
 
 #endif
