@@ -738,6 +738,10 @@ int cd321x_reboot_close(struct cd321x *cd321x);
 int cd321x_reboot_notify(struct notifier_block *nb, unsigned long action,
 			 void *data);
 int cd321x_session_pm(struct notifier_block *nb, unsigned long event, void *unused);
+bool tipd_charger_attached(u16 pwr_status);
+bool cd321x_deep_sleep_loses_charger(struct device *dev);
+int cd321x_deep_veto_register(struct device *dev, bool (*vetoes)(struct device *dev));
+int cd321x_charger_veto_init(struct tps6598x *tps);
 void tipd_shutdown_usb4(struct tps6598x *tps);
 struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
