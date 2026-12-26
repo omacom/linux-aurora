@@ -63,4 +63,17 @@
 #define ACTLR_APPLE_PRSV_SHIFT	6
 #define ACTLR_APPLE_PRSV	BIT(6)
 
+#define SYS_IMP_APL_APCTL_EL1		sys_reg(3, 4, 15, 0, 4)
+#define SYS_IMP_APL_KERNKEYLO_EL1	sys_reg(3, 4, 15, 1, 0)
+#define SYS_IMP_APL_KERNKEYHI_EL1	sys_reg(3, 4, 15, 1, 1)
+#define SYS_IMP_APL_APSTS_EL1		sys_reg(3, 6, 15, 12, 4)
+#define SYS_IMP_APL_APCTL_EL12		sys_reg(3, 6, 15, 15, 0)
+#define SYS_IMP_APL_KERNKEYLO_EL12	sys_reg(3, 6, 15, 2, 3)
+#define SYS_IMP_APL_KERNKEYHI_EL12	sys_reg(3, 6, 15, 2, 4)
+#define SYS_IMP_APL_APSTS_EL12		sys_reg(3, 6, 15, 14, 7)
+#define SYS_IMP_APL_APVMKEYLO_EL2	sys_reg(3, 6, 15, 14, 4)
+#define SYS_IMP_APL_APVMKEYHI_EL2	sys_reg(3, 6, 15, 14, 5)
+
+#define APSTS_APPLE_VM_KEY		BIT(0)
+
 #endif

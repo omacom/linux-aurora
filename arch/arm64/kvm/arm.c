@@ -12,6 +12,7 @@
 #include <linux/kvm_host.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/vmalloc.h>
 #include <linux/fs.h>
 #include <linux/mman.h>
@@ -21,6 +22,8 @@
 #include <linux/irqbypass.h>
 #include <linux/sched/stat.h>
 #include <linux/psci.h>
+#include <linux/random.h>
+#include <linux/string.h>
 #include <trace/events/kvm.h>
 
 #define CREATE_TRACE_POINTS
@@ -150,6 +153,21 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
 		set_bit(KVM_ARCH_FLAG_RETURN_NISV_IO_ABORT_TO_USER,
 			&kvm->arch.flags);
 		break;
+	case KVM_CAP_ARM_NISV_LDST:
+		r = 0;
+		set_bit(KVM_ARCH_FLAG_NISV_LDST, &kvm->arch.flags);
+		break;
+	case KVM_CAP_ARM_APPLE_PAUTH: {
+		guard(mutex)(&kvm->lock);
+		if (!kvm_supports_apple_pauth() || kvm->created_vcpus)
+			break;
+
+		get_random_bytes(kvm->arch.apple_vmkey,
+				 sizeof(kvm->arch.apple_vmkey));
+		set_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &kvm->arch.flags);
+		r = 0;
+		break;
+	}
 	case KVM_CAP_ARM_MTE: {
 		struct kvm_memory_slot *memslot;
 		int bkt;
@@ -343,6 +361,8 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 
 	kvm_destroy_nested(kvm);
 	kvm_arm_teardown_hypercalls(kvm);
+
+	memzero_explicit(kvm->arch.apple_vmkey, sizeof(kvm->arch.apple_vmkey));
 }
 
 static bool kvm_has_full_ptr_auth(void)
@@ -402,6 +422,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_VCPU_EVENTS:
 	case KVM_CAP_ARM_IRQ_LINE_LAYOUT_2:
 	case KVM_CAP_ARM_NISV_TO_USER:
+	case KVM_CAP_ARM_NISV_LDST:
 	case KVM_CAP_ARM_INJECT_EXT_DABT:
 	case KVM_CAP_SET_GUEST_DEBUG:
 	case KVM_CAP_VCPU_ATTRIBUTES:
@@ -412,6 +433,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_ARM_WRITABLE_IMP_ID_REGS:
 	case KVM_CAP_ARM_SEA_TO_USER:
 		r = 1;
+		break;
+	case KVM_CAP_ARM_APPLE_PAUTH:
+		r = kvm_supports_apple_pauth();
 		break;
 	case KVM_CAP_SET_GUEST_DEBUG2:
 		return KVM_GUESTDBG_VALID_MASK;
@@ -1294,6 +1318,8 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		ret = kvm_handle_mmio_return(vcpu);
 		if (ret <= 0)
 			return ret;
+	} else {
+		vcpu->arch.mmio_wb.pending = false;
 	}
 
 	vcpu_load(vcpu);
@@ -3050,6 +3076,19 @@ void kvm_arch_irq_bypass_start(struct irq_bypass_consumer *cons)
 	kvm_arm_resume_guest(irqfd->kvm);
 }
 
+DEFINE_STATIC_KEY_FALSE_RO(kvm_apple_pauth);
+
+static void __init kvm_apple_pauth_init(void)
+{
+	if (!has_vhe() || !cpus_have_final_cap(ARM64_HAS_PAUTH_VIRT_APPLE) ||
+	    !of_machine_is_compatible("apple,arm-platform") ||
+	    arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_NONE)
+		return;
+
+	static_branch_enable(&kvm_apple_pauth);
+	kvm_info("Apple PAuth virtualization state enabled\n");
+}
+
 /* Initialize Hyp-mode and memory mappings on all CPUs */
 static __init int kvm_arm_init(void)
 {
@@ -3108,6 +3147,8 @@ static __init int kvm_arm_init(void)
 	err = init_subsystems();
 	if (err)
 		goto out_hyp;
+
+	kvm_apple_pauth_init();
 
 	kvm_info("%s%sVHE%s mode initialized successfully\n",
 		 in_hyp_mode ? "" : (is_protected_kvm_enabled() ?
