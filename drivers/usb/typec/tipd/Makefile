@@ -15,5 +15,5 @@ sn201202x-y				:= spmi.o
 obj-$(CONFIG_TYPEC_TIPD_KUNIT_TEST) += cd321x-pm-test.o cd321x-tbt-test.o \
 					   cd321x-irq-test.o cd321x-mux-test.o cd321x-dp-test.o \
 					   tipd-key-test.o tipd-pr-swap-test.o \
-					   tipd-pd-contract-test.o
+					   tipd-pd-contract-test.o tipd-charger-veto-test.o
 obj-$(CONFIG_TYPEC_SN201202X_KUNIT_TEST) += sn201202x-pm-test.o

@@ -3426,9 +3426,66 @@ VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long 
 }
 EXPORT_SYMBOL_IF_KUNIT(cd321x_session_pm);
 
+/*
+ * apple,charger-lost-in-deep-sleep: a charger on this port stops supplying the Mac about two
+ * seconds into a deep sleep, and its return wakes the Mac. Seen on the J415's MagSafe port on
+ * 13.5.0: at the wake the controller reads no partner and VBUS at vSafe0V, and the charger comes
+ * back 2 s later. s2idle keeps the charger, and so does a deep sleep on battery. While a charger
+ * supplies the Mac through such a port, a deep sleep becomes s2idle before anything is frozen
+ * (the sleep driver's deep veto list).
+ *
+ * Whether a charger supplies the Mac through this port: a partner, with the Mac the sink. The
+ * same test as the port's power supply "online". The one place the decision is made.
+ */
+VISIBLE_IF_KUNIT bool tipd_charger_attached(u16 pwr_status)
+{
+	return TPS_POWER_STATUS_CONNECTION(pwr_status) &&
+	       TPS_POWER_STATUS_SOURCESINK(pwr_status);
+}
+EXPORT_SYMBOL_IF_KUNIT(tipd_charger_attached);
+
+/*
+ * Asked under the sleep driver's veto lock, so no port lock (a command can hold it for
+ * seconds) and no transfer: the power status as the last interrupt left it. Before the probe
+ * has set the driver data there is no answer yet, and the sleep stays deep.
+ */
+VISIBLE_IF_KUNIT bool cd321x_deep_sleep_loses_charger(struct device *dev)
+{
+	struct tps6598x *tps = dev_get_drvdata(dev);
+
+	if (!tps || !tipd_charger_attached(READ_ONCE(tps->pwr_status)))
+		return false;
+	dev_info(dev, "a charger is attached and a deep sleep loses it: sleeping lightly\n");
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_deep_sleep_loses_charger);
+
+VISIBLE_IF_KUNIT int cd321x_deep_veto_register(struct device *dev,
+					       bool (*vetoes)(struct device *dev))
+{
+	KUNIT_STATIC_STUB_REDIRECT(cd321x_deep_veto_register, dev, vetoes);
+
+	return devm_apple_sleep_deep_veto(dev, vetoes);
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_deep_veto_register);
+
+/* Its unbind takes the veto lock under this device's lock; the veto takes no lock. */
+VISIBLE_IF_KUNIT int cd321x_charger_veto_init(struct tps6598x *tps)
+{
+	if (!device_property_read_bool(tps->dev, "apple,charger-lost-in-deep-sleep"))
+		return 0;
+	return cd321x_deep_veto_register(tps->dev, cd321x_deep_sleep_loses_charger);
+}
+EXPORT_SYMBOL_IF_KUNIT(cd321x_charger_veto_init);
+
 static void cd321x_ready(struct tps6598x *tps)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	int ret;
+
+	ret = cd321x_charger_veto_init(tps);
+	if (ret)
+		dev_warn(tps->dev, "no deep sleep veto for a charger: %d\n", ret);
 
 	/* The switch may bind later; each suspend asks it again. */
 	cd321x->session_pm.notifier_call = cd321x_session_pm;

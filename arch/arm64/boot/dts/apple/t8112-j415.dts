@@ -110,6 +110,8 @@
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
 		apple,sleep-ssps;
+		/* On 13.5.0 a MagSafe charger dropped about 2 s into each deep sleep tried, waking the Mac */
+		apple,charger-lost-in-deep-sleep;
 	};
 };
 
