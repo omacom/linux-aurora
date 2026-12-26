@@ -2222,6 +2222,7 @@ static void dcp_typec_route_waiting(void)
 {
 	struct apple_dcp_typec_port *port;
 	struct apple_dcp_typec_route *route;
+	int ret;
 
 	list_for_each_entry(port, &dcp_typec_ports, link) {
 		struct dcp_fabric_port state = {
@@ -2237,8 +2238,15 @@ static void dcp_typec_route_waiting(void)
 			continue;
 
 		route = dcp_typec_free_route(port);
-		if (!route || dcp_typec_route_activate(route, route->xbar))
+		if (!route)
 			continue;
+		ret = dcp_typec_route_activate(route, route->xbar);
+		if (ret) {
+			/* Not retried on a timer: a freed pipeline, a sink status change or a replug is. */
+			dev_warn(route->dcp->dev, "display on %pOF not routed: activating the pipeline failed: %d\n",
+				 port->connector_np, ret);
+			continue;
+		}
 		port->owner = route;
 		if (port->busy_noted) {
 			const char *label = NULL;
@@ -2404,6 +2412,7 @@ static bool dcp_rebalance_activate(void *data, void *entry)
 	struct dcp_rebalance_context *ctx = data;
 	struct apple_dcp_typec_port *port = entry;
 	struct apple_dcp_typec_route *route = port->target;
+	int ret;
 
 	if (port->owner || !port->dp_wanted || !port->dp_hpd || port == ctx->arriving)
 		return false;
@@ -2411,7 +2420,10 @@ static bool dcp_rebalance_activate(void *data, void *entry)
 		port->applied_valid = false;
 		return false;
 	}
-	if (dcp_typec_route_activate(route, route->xbar)) {
+	ret = dcp_typec_route_activate(route, route->xbar);
+	if (ret) {
+		dev_warn(route->dcp->dev, "display on %pOF not routed: activating the pipeline failed: %d\n",
+			 port->connector_np, ret);
 		port->applied_valid = false;
 		return true;
 	}
