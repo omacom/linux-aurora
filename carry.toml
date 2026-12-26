@@ -360,3 +360,42 @@ commits = ["fa6c404a6009fd1005f6adf0cef3dcbf929c4293"]
 deps = ["t8112-dcpext-deep-veto"]
 why = "Comment only: the display veto's comment said a monitor in standby keeps the route; a USB-C monitor switched off with its button left the port on a J415, and the sleep stayed deep. The comment says so, as the veto's commit message does"
 upstream = "folds into the veto when it goes upstream"
+
+[[carry]]
+pr = "aurora-silicon/linux#7881"
+commit = "c588e657021ad3fec221c5dbc42c12a9e827eed1"
+commits = ["c588e657021ad3fec221c5dbc42c12a9e827eed1"]
+deps = ["aurora-silicon/linux#2148"]
+why = "M3 Max (T6031, T6034): the G15 driver used the two-cluster vertex tiling layout on four clusters; on a T6034 Counter-Strike 2 lost the GPU"
+note = "7.3 backport of b8be9a357879 and 95706daa88d8 (merged to main, after rtb-1), from omacom/linux-aurora#694; drops at the sync that brings #7881 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7909"
+commit = "b95c11feed7254428c15faa5b13618e8fa15718d"
+commits = ["3d22d66d3e17f904f0c46fbab94c0e79ef6e645d", "b95c11feed7254428c15faa5b13618e8fa15718d"]
+deps = ["aurora-silicon/linux#7881"]
+why = "M3 Max: vertex work ran on one of four GPU clusters; the four-cluster layout gives 9 % more frames in Counter-Strike 2"
+note = "7.3 backport of 6fdb7272f03e (merged to main, after rtb-1) and a host test for the layout, from omacom/linux-aurora#695; as is it conflicts only in the hash that g15-zero-words-tests.py pins; drops at the sync that brings #7909 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7910"
+commit = "dc2bfcf301b5391c7c24e64069a8c93a2927e17d"
+commits = ["dc2bfcf301b5391c7c24e64069a8c93a2927e17d"]
+deps = ["aurora-silicon/linux#7909"]
+why = "M3 Pro and M3 Max: at most two prefixes were in flight, so the GPU ran dry between them; four give 4 % more frames in Counter-Strike 2, and 9 % more on top of #7909"
+note = "7.3 backport of 565e9229075e (merged to main, after rtb-1), from omacom/linux-aurora#696; drops at the sync that brings #7910 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7953"
+commit = "e0de450ca00d4ae94470d09ef929254026e753a5"
+commits = ["e0de450ca00d4ae94470d09ef929254026e753a5"]
+deps = ["aurora-silicon/linux#7910"]
+why = "M3 family: with the desktop and a game on the GPU nothing was published behind a prefix with computes; publishing within the 4 ms share budget gives 12 % more frames in Counter-Strike 2"
+note = "7.3 backport of 99b843d846dc (merged to main, after rtb-1), from omacom/linux-aurora#697; drops at the sync that brings #7953 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8219"
+commit = "3f4337c1197e895434bccbff6b3feffc28a24353"
+commits = ["3f4337c1197e895434bccbff6b3feffc28a24353"]
+why = "M3 family: after the compute stamp was renumbered (about every 4 million computes) waits on the first new computes passed at once; on an M3 Max the GPU faulted 1 ms after one and the desktop session was lost"
+note = "merged to main as 83321ec5fe41, after rtb-1; applied as is; drops at the sync that brings it in"
