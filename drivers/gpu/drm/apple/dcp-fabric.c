@@ -3049,8 +3049,12 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 	port->dp_hpd = hpd;
 
 	/*
-	 * Not before the DRM device registers: the display waits as one does
-	 * for a free pipeline, and dcp_typec_reorder() routes it then.
+	 * Not before the DRM device registers: the display waits unrouted,
+	 * and dcp_typec_reorder() routes it then. Unlike a wait for a busy
+	 * pipeline this reports success: the port controller keeps a state
+	 * it failed to set as unknown, and would then pass the first short
+	 * HPD pulse after the routing on as HPD high only, without the low
+	 * half that has the link trained again.
 	 */
 	if (!port->owner && dcp_typec_awaits_drm(port)) {
 		if (!hpd) {
@@ -3065,7 +3069,7 @@ static int dcp_typec_route_apply(struct typec_mux_dev *mux,
 				 label ?: "a USB-C port");
 			port->drm_wait_noted = true;
 		}
-		return -ENOSPC;
+		return 0;
 	}
 
 	/*
