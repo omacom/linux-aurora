@@ -443,6 +443,8 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
     static int of_property_read_string(void *np, const char *name, const char **out) { (void)np; (void)name; (void)out; return -EINVAL; }
     static int infos;
     static void dev_info(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; infos++; }
+    static int warns;
+    static void dev_warn(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; warns++; }
     static bool dcp_typec_keep_order(void) { return false; }
     static void dcp_typec_rebalance_locked(struct apple_dcp_typec_port *p, unsigned dpin) { (void)p; (void)dpin; assert(!"no pairing pass on single-stream wiring"); }
     /* the port's first route nobody has selected */
@@ -451,7 +453,8 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      list_for_each_entry(r, &port->routes, port_link) if (!r->selected) return r;
      return NULL;
     }
-    static int dcp_typec_route_activate(struct apple_dcp_typec_route *r, void *xbar) { (void)xbar; r->selected = true; return 0; }
+    static int activate_error;
+    static int dcp_typec_route_activate(struct apple_dcp_typec_route *r, void *xbar) { (void)xbar; if (activate_error) return activate_error; r->selected = true; return 0; }
     ''' + '\n'.join((block(fabric_core, 'bool dcp_fabric_waiting('),
                      apple_function(ROOT, 'dcp_typec_any_drm'),
                      apple_function(ROOT, 'dcp_typec_awaits_drm'),
@@ -499,12 +502,19 @@ static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return fals
      assert(!pipe_port.owner && connects == 0);
      drm.registered = true;
      assert(!dcp_typec_awaits_drm(&pipe_port));
+     /* The activation at registration fails: the display stays unrouted, and the failure is logged. */
+     activate_error = -EBUSY;
+     dcp_typec_reorder();
+     fprintf(stderr, "failed activation at registration: pipe owner=%p warns=%d connects=%d\n", (void *)pipe_port.owner, warns, connects);
+     assert(!pipe_port.owner && !pipe_route.selected && warns == 1 && connects == 0);
+     /* The next pass (a freed pipeline) routes it. */
+     activate_error = 0;
      dcp_typec_reorder();
      fprintf(stderr, "after registration: pipe owner=%p selected=%d hpd=%d connects=%d\n", (void *)pipe_port.owner, pipe_route.selected, pipe_port.hpd, connects);
      assert(pipe_port.owner == &pipe_route && pipe_route.selected && pipe_port.hpd && connects == 1 && connected[0] == &pipe_pdev.dev && pipe.typec_cable_connected);
      /* Nothing left waiting: a second pass does nothing. */
      dcp_typec_reorder();
-     assert(connects == 1 && infos == 0);
+     assert(connects == 1 && infos == 0 && warns == 1);
      puts("PASS a Type-C display waits only for a DRM device its pipeline joins, and is routed and connected at registration");
      return 0;
     }
