@@ -139,6 +139,7 @@ struct macsmc_power {
 
 	struct notifier_block nb;
 	struct work_struct critical_work;
+	struct delayed_work critical_retry;
 	bool emergency_shutdown_triggered;
 	bool orderly_shutdown_triggered;
 
@@ -1255,10 +1256,12 @@ static void macsmc_dbg_work(struct work_struct *wrk)
  */
 #define MACSMC_USERSPACE_WAIT	(10 * HZ)
 
-static void macsmc_power_wait_userspace(void)
+static bool macsmc_power_wait_userspace(void)
 {
-	if (usermodehelper_read_lock_wait(MACSMC_USERSPACE_WAIT) > 0)
-		usermodehelper_read_unlock();
+	if (usermodehelper_read_lock_wait(MACSMC_USERSPACE_WAIT) <= 0)
+		return false;
+	usermodehelper_read_unlock();
+	return true;
 }
 
 static void macsmc_power_orderly_poweroff(void)
@@ -1267,9 +1270,60 @@ static void macsmc_power_orderly_poweroff(void)
 	orderly_poweroff(true);
 }
 
+/*
+ * The kernel learns only that /sbin/poweroff started, not that the shutdown
+ * was accepted, and logind can refuse one while its suspend job is still
+ * finishing after a wake: when the critical work asks. So look again every
+ * 10 s while the empty flag stays set, and ask again only when the charge
+ * still reads at most 5% and no charger reads attached: when the flag clears
+ * during charging isn't known, and a Mac charged meanwhile, awake or asleep,
+ * must not be shut down by a flag still set. This start isn't forced: if it
+ * fails, as while a sleep starts or ends, nothing happens until the next look.
+ */
+#define MACSMC_POWEROFF_RETRY		(10 * HZ)
+#define MACSMC_POWEROFF_MAX_CHARGE	5
+
+static void macsmc_power_ask_again(void)
+{
+	static char *argv[] = { "/sbin/poweroff", NULL };
+	static char *envp[] = { "HOME=/", "PATH=/sbin:/bin:/usr/sbin:/usr/bin", NULL };
+
+	KUNIT_STATIC_STUB_REDIRECT(macsmc_power_ask_again);
+	call_usermodehelper(argv[0], argv, envp, UMH_WAIT_EXEC);
+}
+
+static void macsmc_power_critical_retry(struct work_struct *wrk)
+{
+	struct macsmc_power *power = container_of(to_delayed_work(wrk), struct macsmc_power,
+						  critical_retry);
+	u32 bcf0, chis;
+	u8 charge;
+	int ret;
+
+	/* Shutting down, or the low-voltage path is cutting the power. */
+	if (system_state > SYSTEM_RUNNING || READ_ONCE(power->emergency_shutdown_triggered))
+		return;
+	ret = macsmc_battery_read_bcf0(power, &bcf0);
+	if (!ret && !bcf0) {
+		/* Charged again: a later empty battery asks afresh. */
+		WRITE_ONCE(power->orderly_shutdown_triggered, false);
+		return;
+	}
+	/* Each read must succeed: a failed one means no request this time. */
+	if (!ret && !apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &charge) &&
+	    charge <= MACSMC_POWEROFF_MAX_CHARGE &&
+	    !apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) && !chis) {
+		dev_crit(power->dev, "Battery empty at %u%%: still running, asking for the shutdown again\n",
+			 charge);
+		macsmc_power_ask_again();
+	}
+	mod_delayed_work(system_freezable_wq, &power->critical_retry, MACSMC_POWEROFF_RETRY);
+}
+
 static void macsmc_power_critical_work(struct work_struct *wrk)
 {
 	struct macsmc_power *power = container_of(wrk, struct macsmc_power, critical_work);
+	bool userspace = true;
 	u16 bitv, b0av;
 	u32 bcf0;
 
@@ -1278,7 +1332,7 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
 
 	/* Not when shutting down: helpers are off for good then. */
 	if (system_state <= SYSTEM_RUNNING || system_state == SYSTEM_SUSPEND)
-		macsmc_power_wait_userspace();
+		userspace = macsmc_power_wait_userspace();
 
 	/*
 	 * Avoid duplicate atempts at emergency shutdown
@@ -1294,7 +1348,7 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
 	if (apple_smc_read_u16(power->smc, SMC_KEY(BITV), &bitv) >= 0 &&
 	    apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &b0av) >= 0 &&
 	    b0av < bitv) {
-		power->emergency_shutdown_triggered = true;
+		WRITE_ONCE(power->emergency_shutdown_triggered, true);
 		dev_emerg(power->dev,
 			  "Battery voltage (%d mV) below design minimum (%d mV)! Emergency shutdown.\n",
 			  b0av, bitv);
@@ -1321,8 +1375,20 @@ static void macsmc_power_critical_work(struct work_struct *wrk)
 	 */
 	if (macsmc_battery_read_bcf0(power, &bcf0) == 0 && bcf0 != 0) {
 		power->orderly_shutdown_triggered = true;
-		dev_crit(power->dev, "Battery critical (empty flag set). Triggering orderly shutdown.\n");
-		macsmc_power_orderly_poweroff();
+		/*
+		 * Still frozen after the wait, as in a long hibernation or a slow
+		 * sleep, a forced request would cut the power at once: leave it
+		 * to the retry after the thaw. A hibernation that completes powers
+		 * the Mac off by itself.
+		 */
+		if (userspace) {
+			dev_crit(power->dev, "Battery critical (empty flag set). Triggering orderly shutdown.\n");
+			macsmc_power_orderly_poweroff();
+		} else {
+			dev_crit(power->dev, "Battery critical (empty flag set), user space still frozen: asking after the thaw.\n");
+		}
+		mod_delayed_work(system_freezable_wq, &power->critical_retry,
+				 MACSMC_POWEROFF_RETRY);
 	}
 }
 
@@ -1417,6 +1483,11 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		return ret;
 	dev_set_drvdata(dev, power);
 
+	/* Released after the critical work's, which can arm it. */
+	ret = devm_delayed_work_autocancel(dev, &power->critical_retry,
+					   macsmc_power_critical_retry);
+	if (ret)
+		return ret;
 	ret = devm_work_autocancel(dev, &power->critical_work, macsmc_power_critical_work);
 	if (ret)
 		return ret;
@@ -1696,6 +1767,8 @@ static void macsmc_power_remove(struct platform_device *pdev)
 
 	disable_delayed_work_sync(&power->dbg_log_work);
 	cancel_work_sync(&power->critical_work);
+	/* The critical work (stopped above) and the retry itself arm it. */
+	disable_delayed_work_sync(&power->critical_retry);
 }
 
 /*
