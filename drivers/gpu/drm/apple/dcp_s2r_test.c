@@ -1572,6 +1572,13 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 #endif
 
 /* The deep veto answers for an attached display only, by any of its signals. */
+static bool dcp_s2r_test_hdmi_high;
+
+static bool dcp_s2r_test_hdmi_attached(struct apple_dcp *dcp)
+{
+	return dcp_s2r_test_hdmi_high;
+}
+
 static void dcp_deep_sleep_loses_display_attached_only(struct kunit *test)
 {
 	struct device *dev = kunit_device_register(test, "dcp-deep-veto");
@@ -1603,6 +1610,15 @@ static void dcp_deep_sleep_loses_display_attached_only(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
 	dcp->active_typec_route = NULL;
 	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	/* An HDMI display whose connector the DRM side hasn't marked yet: the hot plug line. */
+	dcp_s2r_test_hdmi_high = true;
+	kunit_activate_static_stub(test, dcp_deep_sleep_hdmi_attached, dcp_s2r_test_hdmi_attached);
+	KUNIT_EXPECT_TRUE(test, dcp_deep_sleep_loses_display(dev));
+	dcp_s2r_test_hdmi_high = false;
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_loses_display(dev));
+	kunit_deactivate_static_stub(test, dcp_deep_sleep_hdmi_attached);
+	/* No hot plug line at all (a USB-C only processor): never attached by it. */
+	KUNIT_EXPECT_FALSE(test, dcp_deep_sleep_hdmi_attached(dcp));
 	dev_set_drvdata(dev, NULL);
 }
 

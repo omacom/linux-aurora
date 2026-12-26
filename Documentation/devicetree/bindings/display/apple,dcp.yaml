@@ -476,8 +476,8 @@ properties:
     description:
       A display attached to this coprocessor is not known to come back from a
       deep sleep. While one is attached (a DisplayPort alt-mode route held for
-      it, a USB-C display link, or a connector that reports a display), the
-      system sleeps in s2idle instead.
+      it, a USB-C display link, a connector that reports a display, or a high
+      HDMI hot plug line), the system sleeps in s2idle instead.
 
   apple,typec-hybrid-first:
     type: boolean

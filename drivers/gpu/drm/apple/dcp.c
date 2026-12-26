@@ -11170,10 +11170,17 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
  * apple,display-lost-in-deep-sleep: a display attached to this processor is not
  * known to come back from a deep sleep. While one is, a deep sleep becomes s2idle
  * before anything is frozen (the sleep driver's deep veto list). Attached means a
- * DisplayPort alt-mode route held for it, a USB-C display link, or a connector that
- * reports a display. A monitor that leaves the port when it is switched off or put in
- * standby takes all three with it, as an unplug does, and the sleep stays deep.
+ * DisplayPort alt-mode route held for it, a USB-C display link, a connector that
+ * reports a display, or a high HDMI hot plug line. A monitor that leaves the port when
+ * it is switched off or put in standby takes all of them with it, as an unplug does,
+ * and the sleep stays deep.
  */
+static bool dcp_deep_sleep_hdmi_attached(struct apple_dcp *dcp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_deep_sleep_hdmi_attached, dcp);
+	return dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0;
+}
+
 static bool dcp_deep_sleep_loses_display(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -11183,7 +11190,7 @@ static bool dcp_deep_sleep_loses_display(struct device *dev)
 		return false;
 	con = READ_ONCE(dcp->connector);
 	if (!READ_ONCE(dcp->active_typec_route) && !READ_ONCE(dcp->typec_cable_connected) &&
-	    !(con && READ_ONCE(con->connected)))
+	    !(con && READ_ONCE(con->connected)) && !dcp_deep_sleep_hdmi_attached(dcp))
 		return false;
 	dev_info(dev, "a display is attached and would not come back from a deep sleep\n");
 	return true;
