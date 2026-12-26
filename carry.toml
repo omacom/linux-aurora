@@ -271,3 +271,92 @@ commit = "f5ce170816d6679ae60d28a7e8e65cd5a4dd67c3"
 commits = ["f5ce170816d6679ae60d28a7e8e65cd5a4dd67c3"]
 why = "MacBook Neo (J700, MT7932): wait up to 2 s for command-ring room and buffer wrap, and restart the radio if a post-startup regulatory pass partially fails instead of latching REGULATORY_BLOCKED on AU 6 GHz tables (rtb-1 backport of aurora-silicon/linux#7666 / #7665)"
 note = "c2b337066cfa (aurora-silicon/linux#7666, merged on main) applied as is, in place of #7989's rtb-1 backport b689e1af46f0: that one drops the mt7932 test helpers #7499 adds, so it doesn't apply after #7499 here. The driver change is the same. Drops once #7989 lands on rtb-1 and intake advances"
+
+[[carry]]
+pr = "aurora-silicon/linux#7344"
+commit = "5edd0b2b290c60a1027cb9587d6dea1588b4af71"
+commits = ["f8862018e525072c3dc209c63a42a068bac41242", "16003aa7713c70596d774862155c6d84cef67ee4", "7b5ba201d943107680f2da21481d26a32cf80c01", "5edd0b2b290c60a1027cb9587d6dea1588b4af71"]
+why = "M2 MacBook Airs on the 13.5 stub (J413; J415 through j415-deep-13-5): the internal display came back dark after a deep sleep, so deep sleep was not the default. The 13.5 DCP is now stopped and restarted across a deep sleep, and J413 defaults to deep (s2idle stays the default here through sleep-default-s2idle). The M2 Mac mini (J473) stays on s2idle on 13.5 until its HDMI is verified"
+note = "open against main; rtb-1 backport of f2680e37885d, its four commits picked in order, each applies as is. At this head: CI green, the review bot's verdict is MERGE, and J413 hardware rows from the author and from an owner on 27.3 system firmware. A change request from b28f9177 (J473 promoted to deep with HDMI dark on wake) is addressed at this head and awaits that reviewer's re-review; drops at the sync that brings it in"
+
+[[carry]]
+ours = "j415-deep-13-5"
+commit = "20cb5a8387519ed9264dea4a18ff0542b89ae01b"
+commits = ["20cb5a8387519ed9264dea4a18ff0542b89ae01b"]
+deps = ["aurora-silicon/linux#7344"]
+why = "15-inch M2 MacBook Air (J415) on the 13.5 stub: deep sleep offered, as #7344 offers it on J413, whose sleep data J415 shares; s2idle stays the default here through sleep-default-s2idle. Without a bound SEP the kernel turns a deep request into s2idle before the freeze, so only owners with a bound SEP get deep sleep. The read-only SEP loader on omarchy-mac doesn't accept J415 yet"
+upstream = "a J415 row on aurora-silicon/linux#7344, or a follow-up PR once it merges, with our J415 results; drops when upstream's t8112-j415.dts has apple,sleep-tested"
+
+[[carry]]
+pr = "aurora-silicon/linux#8000"
+commit = "de7add850964872d10c6eae8ab864d7ecd5a08a2"
+commits = ["de7add850964872d10c6eae8ab864d7ecd5a08a2"]
+why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep powered the system level cache down and the wake never turned it back on, so memory bandwidth stayed lower until a reboot. Each memory controller's boot way count is now restored on wake"
+note = "merged to main as 3430540060db, after rtb-1; backported to rtb-1 from befb2cd22eb7, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8030"
+commit = "68579c839596bd866b834e16502b1f3ee671c4e1"
+commits = ["68579c839596bd866b834e16502b1f3ee671c4e1"]
+why = "M1 Pro and M1 Max (T6000, T6001): every wake from deep sleep stalled about 63 ms polling the SEP's power domain, which the power manager keeps gated under AUTO_ENABLE. The poll is skipped then, as on the M2 Pro"
+note = "merged to main as dd18e89a547f, after rtb-1; backported to rtb-1 from 8e5b12534ee2, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8032"
+commit = "b3e7faff8657fdff91038d0a3a14c01235c32866"
+commits = ["b3e7faff8657fdff91038d0a3a14c01235c32866"]
+why = "M1 Pro and M1 Max (T6000, T6001): a deep sleep cleared the APSC snooze bit in all three CPU complexes and the wake never restored it, so idle power stayed higher until a reboot"
+note = "merged to main as 64efd49cf866, after rtb-1; backported to rtb-1 from 8a2217550b41, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8040"
+commit = "eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"
+commits = ["eab2a6efdb3337df8a23d1b10156b0011e5ac5d5"]
+why = "M1 Pro and M1 Max (T6000, T6001): the GPU teardown at sleep entry left the AFR power domain with a floor of 4, and the wake wrote that floor back, so AFR never auto-gated again until a reboot. AFR is now saved before the GPU teardown"
+note = "merged to main as 38eced29e2e2, after rtb-1; backported to rtb-1 from 290c481aac78, applies as is; drops at the sync that brings it in"
+
+[[carry]]
+ours = "t6001-j314c-sleep-tested"
+commit = "828e267d0ae56e9b6827340bdf6c7db1fc48c6ba"
+commits = ["57d853e1f9e4a48adf4688b791f44d42b751813f", "903d25c5a2c38ee33135b4086b0041a0085d54a8", "828e267d0ae56e9b6827340bdf6c7db1fc48c6ba"]
+deps = ["aurora-silicon/linux#8000", "aurora-silicon/linux#8030", "aurora-silicon/linux#8032", "aurora-silicon/linux#8040"]
+why = "14-inch M1 Max (J314c) on the 13.5 stub: deep sleep only with apple_sleep.deep=1 and apple_sleep.untested_commit=1, because T6001's inventory refused apple,sleep-tested. J314c has been through committed deep sleeps and wakes, one an hour long, with the four T6000 wake fixes and a read-only SEP. Add apple,sleep-default-s2idle (deep sleep offered and committing, s2idle the default until user space or the command line chooses deep), accept apple,sleep-tested on T6001, and set both on J314c in one commit. Without a bound SEP the kernel still turns a deep request into s2idle (require_enclave)"
+upstream = "aurora-silicon/linux as a binding proposal (apple,sleep-default-s2idle) and a T6001 graduation PR with our J314c results; drops when upstream has both"
+
+[[carry]]
+ours = "t8112-dcpext-deep-veto"
+commit = "297f17ee13de48a3efa87ebce363b2a824a52d51"
+commits = ["297f17ee13de48a3efa87ebce363b2a824a52d51"]
+deps = ["aurora-silicon/linux#7344"]
+why = "M2 MacBook Air and 13-inch M2 MacBook Pro (J413, J415, J493): a deep sleep with a USB-C display attached cold-boots a J413 on 27.2 on the wake (aurora-silicon/linux#7130), and is untested on 13.5. T8112's external display processor never refused the sleep. With apple,display-lost-in-deep-sleep on dcpext, an attached display (an alt-mode route held, a display link, or a connector reporting one) turns the sleep into s2idle before the freeze, as a USB disk in use does. Known limits (in the commit): a display attached during the freeze, one plugged into a closed sleeping laptop (a dark wake goes back without asking), a monitor that never raised its hot plug signal, and a monitor that leaves the port when switched off or put in standby (the route, the link and the connector go with it, as for an unplug)"
+upstream = "aurora-silicon/linux as a follow-up to #7130; drops when upstream has an equivalent veto or a tested external-display wake on T8112"
+
+[[carry]]
+ours = "sleep-default-s2idle"
+commit = "7971ed882870f7f4786bff9f100b3b7d67180405"
+commits = ["7971ed882870f7f4786bff9f100b3b7d67180405"]
+deps = ["j415-deep-13-5", "t6001-j314c-sleep-tested", "t8112-dcpext-deep-veto"]
+why = "J413 and J415 on 13.5 (from #7344 and j415-deep-13-5) would get deep sleep as the kernel default, so a Mac with Touch ID on, or an omarchy-mac older than the read-only SEP loader, would sleep deeply without its owner choosing it. apple,sleep-default-s2idle keeps it offered but s2idle the default until user space writes deep to /sys/power/mem_sleep or mem_sleep_default=deep is on the command line. J413 and J415 on 27.2, already deep by default, are unchanged"
+upstream = "with t6001-j314c-sleep-tested's binding proposal; drops when upstream decides how deep sleep stays the owner's choice on these boards"
+
+[[carry]]
+ours = "pcie-disk-deep-veto"
+commit = "86575df58199bcc23e4b80e6736adcdcf81c21db"
+commits = ["86575df58199bcc23e4b80e6736adcdcf81c21db"]
+why = "PCIe hosts whose links a deep sleep cuts (apple_pcie_deep_cuts_links(): a conventional host set up again at the wake, or a host with managed SIDs whose other ports the radio's recovery trains again; not tunnelled): a disk in use below one, such as a mounted SD card on the 14-inch M1 Max or the 14-inch M4 MacBook Pro, has its link set up from scratch under its file system by a deep sleep (and on the 14-inch M1 Max is power-cycled too). A disk in use (mounted, LUKS, LVM or open) turns the sleep into s2idle before the freeze, as dwc3-apple does for a USB disk; a disk only attached does not. Needed before deep sleep can be the default on Macs with an SD card reader"
+upstream = "aurora-silicon/linux, with the KUnit cases; drops when upstream has an equivalent check"
+
+[[carry]]
+ours = "j314c-sd-aspm-no-l1"
+commit = "91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"
+commits = ["91982aeaacfb8ca0173e9bcc797d9b9ce82f5f0c"]
+why = "14-inch M1 Max (J314c): with ASPM L1 on the SD card reader's link (the kernel's devicetree default; the boot loader leaves it off), large reads from the card log bad TLPs and DLLPs, then a malformed TLP, and the reader stays dead until a restart, with or without a sleep. aspm-no-l1 on the reader, which the ASPM core already honors: raw reads 5/5 identical after a fresh boot and 5/5 after a deep sleep, no link error, L1 still off after the relink. Costs the idle L1 saving while awake (the GL9755 has no runtime PM)"
+upstream = "aurora-silicon/linux with the J314c results, and the other boards with this reader once each is tested; drops when upstream marks the reader"
+
+[[carry]]
+ours = "dcp-veto-comment"
+commit = "fa6c404a6009fd1005f6adf0cef3dcbf929c4293"
+commits = ["fa6c404a6009fd1005f6adf0cef3dcbf929c4293"]
+deps = ["t8112-dcpext-deep-veto"]
+why = "Comment only: the display veto's comment said a monitor in standby keeps the route; a USB-C monitor switched off with its button left the port on a J415, and the sleep stayed deep. The comment says so, as the veto's commit message does"
+upstream = "folds into the veto when it goes upstream"
