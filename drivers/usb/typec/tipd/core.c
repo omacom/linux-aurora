@@ -2554,8 +2554,12 @@ static void cd321x_complete(struct tps6598x *tps)
 		int ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 
 		/* After a sleep or a refused one: never waited for in silence, and never longer */
-		if (!tipd_sleep_ssps_rules(tps))
-			ret = 0;
+		if (!tipd_sleep_ssps_rules(tps) && ret)
+			dev_warn(tps->dev,
+				 "didn't take system power state S0: %d; set up again by its next event\n",
+				 ret);
+		else if (!tipd_sleep_ssps_rules(tps))
+			dev_dbg(tps->dev, "system power state S0\n");
 		else if (ret)
 			dev_warn(tps->dev, "didn't take system power state S0: %d after %lld ms; set up again by its next event\n",
 				 ret, ktime_ms_delta(ktime_get(), start));
