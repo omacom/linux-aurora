@@ -125,6 +125,11 @@
 &dcpext0 {
 	/* enabled by the loader */
 	apple,connector-type = "HDMI-A";
+	/*
+	 * A deep sleep with a display attached to the external processors is
+	 * untested: sleep in s2idle while one is attached.
+	 */
+	apple,display-lost-in-deep-sleep;
 
 	/*  HDMI HPD gpio, used as interrupt*/
 	hdmi-hpd-gpios = <&pinctrl_nub 15 GPIO_ACTIVE_HIGH>;
@@ -229,6 +234,8 @@
 &dcpext1 {
 	status = "okay";
 	apple,connector-type = "USB-C";
+	/* As on dcpext0. */
+	apple,display-lost-in-deep-sleep;
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "typec0", "typec1", "typec2";
