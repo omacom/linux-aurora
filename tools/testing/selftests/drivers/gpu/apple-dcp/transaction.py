@@ -232,7 +232,8 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       puts("PASS a connected sink's IRQ_HPD is passed to the firmware's DPTX port");
      }
      if(argv[1][0]=='w') {
-      /* Before the DRM device registers, a display waits unrouted, as for a busy pipeline; the wait is logged once. */
+      /* Before the DRM device registers, a display waits unrouted; the wait is logged once. The port controller sees
+         success, not -ENOSPC as for a busy pipeline, so it keeps the DP state it sent and later replays an HPD pulse. */
       port.owner=NULL;route.selected=false;drm_unregistered=true;
       struct typec_altmode alt={.svid=USB_TYPEC_DP_SID};
       struct typec_displayport_data data={.status=0};
@@ -243,9 +244,9 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       data.status=DP_STATUS_HPD_STATE;
       ret=typec_mux_set(&mux,&dp);
       fprintf(stderr,"DP before registration: ret=%d owner=%p selected=%d connects=%d wanted=%d dp_hpd=%d noted=%d\n",ret,(void *)port.owner,route.selected,connect_calls,port.dp_wanted,port.dp_hpd,port.drm_wait_noted);
-      assert(ret==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&port.dp_hpd&&port.drm_wait_noted&&!port.applied_valid);
+      assert(ret==0&&!port.owner&&!route.selected&&connect_calls==0&&port.dp_wanted&&port.dp_hpd&&port.drm_wait_noted&&!port.applied_valid);
       data.status=DP_STATUS_HPD_STATE|DP_STATUS_IRQ_HPD;
-      assert(typec_mux_set(&mux,&dp)==-ENOSPC&&!port.owner&&!route.selected&&connect_calls==0&&sink_irqs==0);
+      assert(typec_mux_set(&mux,&dp)==0&&!port.owner&&!route.selected&&connect_calls==0&&sink_irqs==0);
       /* Registered: the next state routes it as before (connecting is not modeled: dcp_typec_port_attach() is a stub). */
       drm_unregistered=false;data.status=DP_STATUS_HPD_STATE;
       ret=typec_mux_set(&mux,&dp);
