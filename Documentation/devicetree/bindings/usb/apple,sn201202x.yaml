@@ -79,6 +79,14 @@ properties:
       polled on their bus and miss or delay a command's end when read back to
       back.
 
+  apple,charger-lost-in-deep-sleep:
+    type: boolean
+    description:
+      A charger on this port stops supplying the system during a deep sleep
+      (suspend-to-RAM), and its return wakes the system. While a charger
+      supplies the system through this port, sleep lightly (suspend-to-idle)
+      instead.
+
   apple,reset-on-failed-probe:
     type: boolean
     description:
