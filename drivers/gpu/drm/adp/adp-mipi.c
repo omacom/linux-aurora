@@ -67,6 +67,7 @@ struct adp_mipi_drv_private {
 	resource_size_t mipi_size;
 	u32 saved_dsi[ARRAY_SIZE(adp_mipi_save_offs)];
 	u32 saved_top[ADP_MIPI_TOP_WORDS];
+	unsigned int top_words;
 	struct adp_dphy_test_entry *dphy_test;
 	size_t dphy_test_len;
 	bool has_saved_state;
@@ -333,6 +334,35 @@ static int adp_mipi_parse_dphy_test(struct device *dev,
 	return 0;
 }
 
+/*
+ * The wrapper's size from the ADT (mipi-top-size), where it is shorter than
+ * the 24 words saved by default: words past it are neither read nor written.
+ * A size that is no whole number of words up to 24, that stops before the PLL
+ * words, or that isn't one u32 saves nothing: the link then isn't restored
+ * after a power loss.
+ */
+static void adp_mipi_parse_top_size(struct device *dev,
+				    struct adp_mipi_drv_private *adp)
+{
+	u32 size;
+
+	adp->top_words = ADP_MIPI_TOP_WORDS;
+	if (!of_property_present(dev->of_node, "apple,mipi-top-size"))
+		return;
+	/* Anything but exactly one u32 is as invalid as a size of zero */
+	if (of_property_count_u32_elems(dev->of_node, "apple,mipi-top-size") != 1 ||
+	    of_property_read_u32(dev->of_node, "apple,mipi-top-size", &size))
+		size = 0;
+	if (size % 4 || size / 4 > ADP_MIPI_TOP_WORDS ||
+	    size / 4 <= ADP_MIPI_TOP_PLL_CTL / 4) {
+		dev_warn(dev, "invalid apple,mipi-top-size %#x: no restore after a power loss\n",
+			 size);
+		adp->top_words = 0;
+		return;
+	}
+	adp->top_words = size / 4;
+}
+
 static void adp_mipi_save_boot_state(struct adp_mipi_drv_private *adp)
 {
 	unsigned int i;
@@ -340,8 +370,9 @@ static void adp_mipi_save_boot_state(struct adp_mipi_drv_private *adp)
 	for (i = 0; i < ARRAY_SIZE(adp_mipi_save_offs); i++)
 		adp->saved_dsi[i] = readl(adp->mipi + adp_mipi_save_offs[i]);
 
-	if (adp->mipi_size >= ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_WORDS * sizeof(u32)) {
-		for (i = 0; i < ADP_MIPI_TOP_WORDS; i++)
+	if (adp->top_words &&
+	    adp->mipi_size >= ADP_MIPI_TOP_OFFSET + adp->top_words * sizeof(u32)) {
+		for (i = 0; i < adp->top_words; i++)
 			adp->saved_top[i] = readl(adp->mipi + ADP_MIPI_TOP_OFFSET + i * 4);
 		adp->has_saved_state = true;
 	}
@@ -393,7 +424,7 @@ static int adp_mipi_resume(struct device *dev)
 
 	writel(top34 & ADP_MIPI_TOP_PLL_EN,
 	       adp->mipi + ADP_MIPI_TOP_OFFSET + ADP_MIPI_TOP_PLL_CFG);
-	for (i = 0; i < ADP_MIPI_TOP_WORDS; i++) {
+	for (i = 0; i < adp->top_words; i++) {
 		if (i == ADP_MIPI_TOP_PLL_CFG / 4 ||
 		    i == ADP_MIPI_TOP_PLL_DIV / 4 ||
 		    i == ADP_MIPI_TOP_PLL_CTL / 4)
@@ -479,6 +510,7 @@ static int adp_mipi_probe(struct platform_device *pdev)
 		return PTR_ERR(adp->mipi);
 	}
 	adp->mipi_size = resource_size(res);
+	adp_mipi_parse_top_size(&pdev->dev, adp);
 	ret = adp_mipi_parse_dphy_test(&pdev->dev, adp);
 	if (ret)
 		return ret;
