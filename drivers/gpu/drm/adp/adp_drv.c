@@ -130,12 +130,13 @@ struct adp_drv_private {
 	struct drm_pending_vblank_event *event;
 	struct mipi_dsi_device *summit;
 	bool command_scanout;
+	bool dcs_after_power_loss;
 };
 
 #define to_adp(x) container_of(x, struct adp_drv_private, drm)
 #define crtc_to_adp(x) container_of(x, struct adp_drv_private, crtc)
 
-static int adp_reinit_video_mode(struct adp_drv_private *adp);
+static bool adp_restore_video_mode(struct adp_drv_private *adp);
 
 static int adp_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *state)
@@ -588,6 +589,8 @@ static int adp_parse_of(struct platform_device *pdev, struct adp_drv_private *ad
 	if (adp->fe_irq < 0)
 		return adp->fe_irq;
 
+	adp->dcs_after_power_loss = of_property_read_bool(dev->of_node,
+							  "apple,dcs-scanout-after-power-loss");
 	return 0;
 }
 
@@ -625,10 +628,11 @@ static int adp_drm_bind(struct device *dev)
 	int err;
 
 	if (adp->summit && readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE) {
-		if (adp_reinit_video_mode(adp) == 0) {
+		if (adp_restore_video_mode(adp)) {
 			drm_info(drm, "video-mode scanout restored after display pipe power loss\n");
 		} else {
 			adp->command_scanout = true;
+			drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
 		}
 	}
 	if (!adp->command_scanout)
@@ -879,6 +883,19 @@ static int adp_reinit_video_mode(struct adp_drv_private *adp)
 	return 0;
 }
 
+/*
+ * After the pipe lost power: true where video-mode scanout was restored, false
+ * where frames go out as DCS command transfers instead. A pipe whose DT asks for
+ * those isn't re-initialized: its re-init can read back right and still send no
+ * frame.
+ */
+static bool adp_restore_video_mode(struct adp_drv_private *adp)
+{
+	if (!adp->summit || adp->dcs_after_power_loss)
+		return false;
+	return adp_reinit_video_mode(adp) == 0;
+}
+
 static void adp_complete(struct device *dev)
 {
 	struct drm_device *drm = dev_get_drvdata(dev);
@@ -889,11 +906,13 @@ static void adp_complete(struct device *dev)
 		return;
 	adp = to_adp(drm);
 	if (readl(adp->fe + ADP_SCREEN_SIZE) != SUMMIT_SCREEN_SIZE) {
-		if (adp->summit && adp_reinit_video_mode(adp) == 0) {
+		if (adp_restore_video_mode(adp)) {
 			drm_info(drm, "video-mode scanout restored after display pipe power loss\n");
 		} else {
+			/* Once: a pipe in DCS mode reads as unconfigured at every wake */
+			if (!adp->command_scanout)
+				drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
 			adp->command_scanout = true;
-			drm_info(drm, "using DCS frame transfers after display pipe power loss\n");
 		}
 	}
 	ret = drm_mode_config_helper_resume(drm);
