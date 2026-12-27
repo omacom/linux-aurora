@@ -37,6 +37,9 @@
 
 #define SPIHID_DEF_WAIT msecs_to_jiffies(1000)
 #define SPIHID_GET_REPORT_ATTEMPTS 3
+/* Silence wanted from the controller before a wakeup suspend */
+#define SPIHID_WAKE_QUIET_MS 20
+#define SPIHID_WAKE_QUIET_TRIES 10
 
 #define SPIHID_MAX_INPUT_REPORT_SIZE 0x800
 
@@ -155,6 +158,12 @@ struct spihid_apple {
 
 	bool irq_enabled;
 	bool irq_wake_enabled;
+	/* Packets read, for the quiet wait before a wakeup suspend */
+	atomic_t irqs;
+	/* The controller went quiet: enable the armed IRQ in suspend_noirq */
+	bool wake_unmask;
+	/* Enabled in suspend_noirq, disabled again in resume_noirq */
+	bool irq_wake_live;
 };
 
 /**
@@ -1079,6 +1088,7 @@ irqreturn_t spihid_apple_core_irq(int irq, void *data)
 	struct spihid_apple *spihid = spi_get_drvdata(spi);
 
 	spihid_read_packet_sync(spihid);
+	atomic_inc(&spihid->irqs);
 
 	return IRQ_HANDLED;
 }
@@ -1138,6 +1148,25 @@ static void spihid_disable_irq(struct spihid_apple *spihid)
 		spihid->irq_enabled = false;
 	}
 }
+
+#ifdef CONFIG_PM_SLEEP
+/*
+ * Wait, a bounded number of times, until the controller has sent nothing
+ * for a while. Returns whether it went quiet.
+ */
+static bool spihid_wait_quiet(struct spihid_apple *spihid)
+{
+	unsigned int tries, seen;
+
+	for (tries = 0; tries < SPIHID_WAKE_QUIET_TRIES; tries++) {
+		seen = atomic_read(&spihid->irqs);
+		msleep(SPIHID_WAKE_QUIET_MS);
+		if (atomic_read(&spihid->irqs) == seen)
+			return true;
+	}
+	return false;
+}
+#endif
 
 static int spihid_register_hid_device(struct spihid_apple *spihid,
 				      struct spihid_interface *iface, u8 device)
@@ -1393,9 +1422,29 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 	 */
 	bool wake = allow_wake && device_may_wakeup(dev) &&
 		    !pm_suspend_via_firmware();
+	bool arm = wake && spihid->ops->enable_irq_wake &&
+		   spihid->ops->disable_irq_wake;
+	bool quiet = false;
 
+	spihid->wake_unmask = false;
 	if (!spihid->irq_enabled)
 		return 0;
+
+	/*
+	 * Input core queued a NumLock-off report on the non-freezable system
+	 * workqueue when the input devices suspended. Deliver it while the
+	 * controller is still powered, or the transfer reads status 00 00 00 00.
+	 */
+	spihid_flush_led_reports(spihid);
+
+	/*
+	 * A controller that wakes the system must have nothing left to send
+	 * when its IRQ is disabled (see spihid_apple_core_suspend_noirq()).
+	 * It answers that report a moment later, and trailing key or trackpad
+	 * reports may follow: read them while the HID drivers still take them.
+	 */
+	if (arm)
+		quiet = spihid_wait_quiet(spihid);
 
 	if (spihid->tp.hid) {
 		ret = hid_driver_suspend(spihid->tp.hid, message);
@@ -1412,14 +1461,6 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 		}
 	}
 
-	/*
-	 * Children suspend first. Input core has queued a NumLock-off
-	 * report on the non-freezable system workqueue. Deliver it
-	 * before the controller is powered down, or the transfer reads
-	 * status 00 00 00 00.
-	 */
-	spihid_flush_led_reports(spihid);
-
 	/* Save some power */
 	spihid_disable_irq(spihid);
 
@@ -1429,11 +1470,11 @@ static int spihid_apple_core_suspend_common(struct device *dev,
 	 * wakes the system. Its state is kept, so resume does not reboot it.
 	 */
 	spihid->irq_wake_enabled = false;
-	if (wake && spihid->ops->enable_irq_wake &&
-	    spihid->ops->disable_irq_wake) {
+	if (arm) {
 		ret = spihid->ops->enable_irq_wake(spihid->ops);
 		if (!ret) {
 			spihid->irq_wake_enabled = true;
+			spihid->wake_unmask = quiet;
 			return 0;
 		}
 		dev_warn(dev, "Failed to enable irq wake: %d\n", ret);
@@ -1523,12 +1564,48 @@ static int spihid_apple_core_resume(struct device *dev)
 
 	return ret_kbd;
 }
+
+/*
+ * The IRQ was disabled in .suspend, and the GPIO irqchip disables lazily: a
+ * packet that came in since then masked the pin, and suspend_device_irqs()
+ * leaves a disabled wake IRQ masked, so no key press could wake the system.
+ * The IRQ is armed now, and an armed IRQ only reports a wakeup, so enable
+ * it: a packet that came in since .suspend aborts the suspend, and a later
+ * one wakes the system. Not for a controller that never went quiet, such
+ * as under a finger resting on the trackpad: it would abort every suspend.
+ * That one sleeps as before, and only the power button or an alarm wakes it.
+ */
+static int spihid_apple_core_suspend_noirq(struct device *dev)
+{
+	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+
+	if (spihid->wake_unmask && !spihid->irq_wake_live &&
+	    !spihid->ops->enable_irq(spihid->ops))
+		spihid->irq_wake_live = true;
+
+	return 0;
+}
+
+static int spihid_apple_core_resume_noirq(struct device *dev)
+{
+	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
+
+	/* .resume enables it again. */
+	if (spihid->irq_wake_live) {
+		spihid->ops->disable_irq(spihid->ops);
+		spihid->irq_wake_live = false;
+	}
+
+	return 0;
+}
 #endif
 
 const struct dev_pm_ops spihid_apple_core_pm = {
 #ifdef CONFIG_PM_SLEEP
 	.suspend = spihid_apple_core_suspend,
 	.resume = spihid_apple_core_resume,
+	.suspend_noirq = spihid_apple_core_suspend_noirq,
+	.resume_noirq = spihid_apple_core_resume_noirq,
 	.freeze = spihid_apple_core_freeze,
 	.thaw = spihid_apple_core_resume,
 	.poweroff = spihid_apple_core_poweroff,
