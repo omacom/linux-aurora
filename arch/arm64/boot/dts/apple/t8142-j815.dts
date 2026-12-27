@@ -359,6 +359,11 @@
 &hpm5 {
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
+	/*
+	 * With the battery full, a charger on this port stopped supplying the Mac at each
+	 * deep sleep's entry and its return woke the Mac, as on J415 (OS firmware 27.2)
+	 */
+	apple,charger-lost-in-deep-sleep;
 };
 
 #include "t8142-j813-j815-sleep.dtsi"

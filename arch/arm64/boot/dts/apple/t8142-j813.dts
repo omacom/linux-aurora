@@ -283,6 +283,11 @@
 &hpm5 {
 	apple,sleep-ssps;
 	apple,sleep-ssps-rules;
+	/*
+	 * The same port controller and wiring as J815, where with the battery full a charger
+	 * on this port stopped supplying the Mac at each deep sleep's entry, as on J415
+	 */
+	apple,charger-lost-in-deep-sleep;
 };
 
 &smc_hwmon {
