@@ -8,8 +8,3 @@
 &sleep {
 	/delete-property/ apple,sleep-default-s2idle;
 };
-
-/* The MagSafe charger drop was seen on 13.5.0 only: no veto on 27.2 without a run showing it. */
-&hpm5 {
-	/delete-property/ apple,charger-lost-in-deep-sleep;
-};

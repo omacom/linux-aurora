@@ -32,6 +32,9 @@ SN_READY = ("\t.tps_struct_size = sizeof(struct sn201202x),\n\t.apple_pd_contrac
             "\t.ready = cd321x_ready,\n")
 J314C = "arch/arm64/boot/dts/apple/t6001-j314c.dts"
 PROPERTY = "apple,charger-lost-in-deep-sleep"
+# The 27.2 trees' last include, and the block that would take the property out again.
+FW27_LAST = '#include "t8112-ane-fw27.dtsi"\n'
+FW27_DROP = "\n&hpm5 {\n\t/delete-property/ " + PROPERTY + ";\n};\n"
 
 BOTH = "TPS_POWER_STATUS_CONNECTION(pwr_status) &&\n\t       TPS_POWER_STATUS_SOURCESINK(pwr_status)"
 ANSWER = "sleeping lightly\\n\");\n\treturn "
@@ -52,12 +55,12 @@ MUTATIONS = {
     "not-registered": (APPLE, "ret = cd321x_charger_veto_init(tps);", "ret = 0;"),
     # J415's MagSafe port doesn't carry the property.
     "dt-missing": (J415, "\t\t" + PROPERTY + ";\n", ""),
-    # J415 on 27.2 keeps the veto it has no evidence for.
-    "fw27-kept": (J415_FW27, "\t/delete-property/ " + PROPERTY + ";\n", ""),
+    # J415 on 27.2 drops the veto it takes from the 13.5 tree.
+    "fw27-dropped": (J415_FW27, FW27_LAST, FW27_LAST + FW27_DROP),
     # J413's MagSafe port, the same controller and wiring as J415's, doesn't carry the property.
     "j413-dt-missing": (J413, "\t\t" + PROPERTY + ";\n", ""),
-    # J413 on 27.2 keeps the veto.
-    "j413-fw27-kept": (J413_FW27, "\t/delete-property/ " + PROPERTY + ";\n", ""),
+    # J413 on 27.2 drops it.
+    "j413-fw27-dropped": (J413_FW27, FW27_LAST, FW27_LAST + FW27_DROP),
     # The M5 Airs' MagSafe port (an SN201202x, hpm5) doesn't carry the property.
     "j815-dt-missing": (J815, "\t" + PROPERTY + ";\n", ""),
     "j813-dt-missing": (J813, "\t" + PROPERTY + ";\n", ""),
@@ -103,18 +106,16 @@ check("ret = cd321x_charger_veto_init(tps);" in function(apple, "cd321x_ready"),
 hpm5 = re.search(r"hpm5: usb-pd@3a \{(.*?)\n\t\};", j415, re.S)
 check(hpm5 and re.search(r"^\s*" + re.escape(PROPERTY) + ";", hpm5[1], re.M),
       "J415's MagSafe port lacks " + PROPERTY)
-# Not on 27.2, which includes the 13.5 tree: the drop was seen on 13.5.0 only.
-hpm5_fw27 = re.search(r"^&hpm5 \{(.*?)^\};", j415_fw27, re.S | re.M)
-check(hpm5_fw27 and re.search(r"^\s*/delete-property/ " + re.escape(PROPERTY) + ";", hpm5_fw27[1], re.M),
-      "J415 on 27.2 doesn't drop " + PROPERTY)
-# J413 the same: its MagSafe port carries it on 13.5, and the 27.2 tree drops it.
+# On 27.2 too: that tree includes the 13.5 one and keeps the property (the M5 Airs drop the
+# charger on 27.2).
+check('#include "t8112-j415.dts"' in j415_fw27 and "/delete-property/ " + PROPERTY not in j415_fw27,
+      "J415 on 27.2 doesn't keep " + PROPERTY)
+# J413 the same: its MagSafe port carries it on 13.5, and the 27.2 tree keeps it.
 hpm5_j413 = re.search(r"hpm5: usb-pd@3a \{(.*?)\n\t\};", j413, re.S)
 check(hpm5_j413 and re.search(r"^\s*" + re.escape(PROPERTY) + ";", hpm5_j413[1], re.M),
       "J413's MagSafe port lacks " + PROPERTY)
-hpm5_j413_fw27 = re.search(r"^&hpm5 \{(.*?)^\};", j413_fw27, re.S | re.M)
-check(hpm5_j413_fw27 and re.search(r"^\s*/delete-property/ " + re.escape(PROPERTY) + ";",
-                                   hpm5_j413_fw27[1], re.M),
-      "J413 on 27.2 doesn't drop " + PROPERTY)
+check('#include "t8112-j413.dts"' in j413_fw27 and "/delete-property/ " + PROPERTY not in j413_fw27,
+      "J413 on 27.2 doesn't keep " + PROPERTY)
 # The M5 Airs: their MagSafe port is an SN201202x on SPMI (hpm5), whose probe ends in the same
 # cd321x_ready(). There is one tree, 27.2, and it carries the property.
 sn_data = re.search(r"^static const struct tipd_data tipd_sn201202x_data = \{(.*?)^\};", apple, re.S | re.M)
