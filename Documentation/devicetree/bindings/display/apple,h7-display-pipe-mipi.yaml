@@ -43,6 +43,16 @@ properties:
       MIPI D-PHY test register writes (from ADT phy-test entries), replayed
       when restoring the D-PHY after display-pipe power loss.
 
+  apple,mipi-top-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Size in bytes of the MIPI wrapper block at +0x80000 (ADT mipi-top-size).
+      Only its words are saved and restored after display-pipe power loss.
+      Without it, 0x60 bytes are.
+    multipleOf: 4
+    minimum: 0x58
+    maximum: 0x60
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
 
