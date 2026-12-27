@@ -13,6 +13,17 @@
 #include "t600x-j314-j316.dtsi"
 #include "t6000-j314-j316-sleep.dtsi"
 
+/*
+ * J316c shares J314c's T6001 sleep path and J314/J316 board wiring; its
+ * skip pins (114, 115, 119) and wake sources match its ADT (aurora-silicon/
+ * linux#4305) and deep sleep passed on 13.5 in aurora-silicon/linux#6634.
+ * Keep s2idle as the kernel default, matching J314c.
+ */
+&sleep {
+	apple,sleep-tested;
+	apple,sleep-default-s2idle;
+};
+
 / {
 	compatible = "apple,j316c", "apple,t6001", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M1 Max, 2021)";
