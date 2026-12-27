@@ -41,6 +41,16 @@
 };
 
 /*
+ * Inferred from the J314c, which shares this reader (GL9755) and its port
+ * (port01): there, with ASPM L1 on, large reads from the card log bad TLPs
+ * and DLLPs and the reader stops responding until a restart, with or
+ * without a sleep. Not yet reproduced or checked on a J316c.
+ */
+&sdhci0 {
+	aspm-no-l1;
+};
+
+/*
  * The J314s/J316s lines, read from those machines' platform device trees
  * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
  * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready
