@@ -56,6 +56,14 @@ properties:
     $ref: /schemas/graph.yaml#/properties/port
     description: Output port. Always connected to apple,h7-display-pipe-mipi
 
+  apple,dcs-scanout-after-power-loss:
+    type: boolean
+    description:
+      After the pipe lost power, as in a deep sleep, send each frame to the
+      panel as DCS memory writes rather than restore video-mode scanout, which
+      isn't known to work on this pipe. Until the next boot, each frame then
+      takes a full transfer over the DSI link.
+
 required:
   - compatible
   - reg
