@@ -2,6 +2,7 @@
 /* Fault injection for the Apple SPI HID command/response path. */
 #include <kunit/device.h>
 #include <kunit/test.h>
+#include <linux/kthread.h>
 
 static const u8 spihid_test_dimensions[] = {
 	0xd9, 0x10, 0x27, 0, 0, 0x70, 0x17, 0, 0,
@@ -415,6 +416,8 @@ struct spihid_test_ops {
 	int power_error;
 	bool hid_at_irq_off;	/* a HID device still existed at disable_irq() */
 	int power_at_irq_off;
+	ktime_t hid_suspended;	/* when the HID driver's suspend ran */
+	ktime_t led_sent;	/* when the queued LED report went out */
 };
 
 #define to_spihid_test_ops(o) container_of(o, struct spihid_test_ops, ops)
@@ -643,6 +646,309 @@ static void spihid_test_hibernation_poweroff(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, t->log, "on irq-on ");
 
 	device_init_wakeup(&spi->dev, false);
+}
+
+static struct spihid_test_ops *spihid_test_wake_setup(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct spi_device *spi = spihid->spidev;
+	struct spihid_test_ops *t = spihid_test_ops_init(test, spi);
+
+	spihid->ops = &t->ops;
+	spi_set_drvdata(spi, spihid);
+	spihid->irq_enabled = true;
+	t->irq_enabled = 1;
+	device_init_wakeup(&spi->dev, true);
+	return t;
+}
+
+static void spihid_test_wake_done(struct kunit *test, struct spihid_test_ops *t)
+{
+	struct spihid_test *ctx = test->priv;
+
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 1);
+	KUNIT_EXPECT_TRUE(test, ctx->spihid->irq_enabled);
+	KUNIT_EXPECT_FALSE(test, ctx->spihid->irq_wake_enabled);
+	KUNIT_EXPECT_FALSE(test, ctx->spihid->irq_wake_live);
+	device_init_wakeup(&ctx->spihid->spidev->dev, false);
+}
+
+static void spihid_test_log_reset(struct spihid_test_ops *t)
+{
+	t->log_len = 0;
+	t->log[0] = '\0';
+}
+
+/*
+ * A quiet controller: the IRQ is disabled in .suspend and enabled again in
+ * suspend_noirq, once the PM core has armed it, so a packet that came in
+ * between ends the sleep instead of masking the pin. resume_noirq disables
+ * it again for .resume to enable.
+ */
+static void spihid_test_wake_noirq(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct device *dev = &ctx->spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on ");
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on irq-on ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 1);
+
+	spihid_test_log_reset(t);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-off irq-on ");
+	spihid_test_wake_done(test, t);
+}
+
+/* A suspend aborted before suspend_noirq still balances the IRQ. */
+static void spihid_test_wake_abort_before_noirq(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct device *dev = &ctx->spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on wake-off irq-on ");
+	spihid_test_wake_done(test, t);
+
+	/* And the next sleep, which reaches suspend_noirq, enables it there. */
+	device_init_wakeup(dev, true);
+	spihid_test_log_reset(t);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on irq-on irq-off wake-off irq-on ");
+	spihid_test_wake_done(test, t);
+}
+
+struct spihid_test_typing {
+	struct hrtimer timer;
+	struct spihid_apple *spihid;
+};
+
+static enum hrtimer_restart spihid_test_typing_fn(struct hrtimer *timer)
+{
+	struct spihid_test_typing *typing =
+		container_of(timer, struct spihid_test_typing, timer);
+
+	atomic_inc(&typing->spihid->irqs);
+	hrtimer_forward_now(timer, ms_to_ktime(1));
+	return HRTIMER_RESTART;
+}
+
+static int spihid_test_hid_suspend(struct hid_device *hdev, pm_message_t message)
+{
+	struct spihid_test_ops *t = hid_get_drvdata(hdev);
+
+	t->hid_suspended = ktime_get();
+	spihid_test_log(t, "hid");
+	return 0;
+}
+
+static struct hid_driver spihid_test_hid_driver = {
+	.name = "spihid-test",
+	.suspend = spihid_test_hid_suspend,
+};
+
+/*
+ * A controller that never goes quiet, as under a resting finger: the wait
+ * is bounded and runs before the HID drivers suspend, the system still
+ * sleeps with the IRQ armed, and suspend_noirq leaves the IRQ disabled, or
+ * every suspend would end at once.
+ */
+static void spihid_test_wake_never_quiet(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct device *dev = &spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+	struct spihid_test_typing typing = { .spihid = spihid };
+	struct hid_device *hdev = hid_allocate_device();
+	ktime_t start;
+	s64 ms;
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(hdev));
+	hdev->driver = &spihid_test_hid_driver;
+	hid_set_drvdata(hdev, t);
+	spihid->tp.hid = hdev;
+
+	hrtimer_setup_on_stack(&typing.timer, spihid_test_typing_fn,
+			       CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	start = ktime_get();
+	hrtimer_start(&typing.timer, ms_to_ktime(1), HRTIMER_MODE_REL);
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	ms = ktime_ms_delta(ktime_get(), start);
+	hrtimer_cancel(&typing.timer);
+	destroy_hrtimer_on_stack(&typing.timer);
+
+	KUNIT_EXPECT_GE(test, ms, SPIHID_WAKE_QUIET_TRIES * SPIHID_WAKE_QUIET_MS);
+	KUNIT_EXPECT_LT(test, ms, 2000);
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(t->hid_suspended, start),
+			SPIHID_WAKE_QUIET_TRIES * SPIHID_WAKE_QUIET_MS);
+	KUNIT_EXPECT_TRUE(test, spihid->irq_wake_enabled);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "hid irq-off wake-on ");
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "hid irq-off wake-on wake-off irq-on ");
+	spihid_test_wake_done(test, t);
+
+	spihid->tp.hid = NULL;
+	hdev->driver = NULL;
+	hid_destroy_device(hdev);
+}
+
+/* Packets the handler reads keep the wait going, the same as the timer above. */
+static int spihid_test_reader_fn(void *data)
+{
+	struct spi_device *spi = data;
+
+	while (!kthread_should_stop()) {
+		spihid_apple_core_irq(0, spi);
+		usleep_range(1000, 2000);
+	}
+	return 0;
+}
+
+static void spihid_test_wake_handler_counts(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct device *dev = &spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+	struct task_struct *reader;
+
+	/* Each read fails, so nothing is parsed; only the count matters. */
+	ctx->spi_error = -EIO;
+	reader = kthread_run(spihid_test_reader_fn, spihid->spidev, "spihid-test-reader");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(reader));
+	KUNIT_EXPECT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	kthread_stop(reader);
+	ctx->spi_error = 0;
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on ");
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	spihid_test_wake_done(test, t);
+}
+
+static void spihid_test_led_worker(struct work_struct *work)
+{
+	struct hid_device *hdev = container_of(work, struct hid_device, led_work);
+	struct spihid_test_ops *t = hid_get_drvdata(hdev);
+
+	/* Long enough that only a flush makes .suspend wait for it */
+	msleep(30);
+	t->led_sent = ktime_get();
+	spihid_test_log(t, "led");
+}
+
+/*
+ * The LED report queued when the input devices suspended goes out first,
+ * with the IRQ enabled, and the controller's answer to it is waited for
+ * before the HID drivers suspend.
+ */
+static void spihid_test_wake_led_first(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct device *dev = &spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+	struct hid_device *hdev = hid_allocate_device();
+
+	KUNIT_ASSERT_FALSE(test, IS_ERR(hdev));
+	hdev->driver = &spihid_test_hid_driver;
+	hdev->claimed = HID_CONNECT_HIDINPUT;
+	hid_set_drvdata(hdev, t);
+	INIT_WORK(&hdev->led_work, spihid_test_led_worker);
+	spihid->kbd.hid = hdev;
+
+	schedule_work(&hdev->led_work);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "led hid irq-off wake-on ");
+	KUNIT_EXPECT_GE(test, ktime_ms_delta(t->hid_suspended, t->led_sent),
+			SPIHID_WAKE_QUIET_MS);
+
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	spihid_test_wake_done(test, t);
+
+	flush_work(&hdev->led_work);
+	spihid->kbd.hid = NULL;
+	hdev->claimed = 0;
+	hdev->driver = NULL;
+	hid_destroy_device(hdev);
+}
+
+/*
+ * A quiet sleep leaves nothing behind for the next one: a hibernation freeze
+ * on the same device, or a sleep that finds the IRQ already disabled after a
+ * failed controller reset, never enables the IRQ in suspend_noirq.
+ */
+static void spihid_test_wake_no_stale_unmask(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct spihid_apple *spihid = ctx->spihid;
+	struct device *dev = &spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+
+	t->boot = true;
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off wake-on irq-on irq-off wake-off irq-on ");
+
+	spihid_test_log_reset(t);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.freeze(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.thaw(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off off on irq-on ");
+
+	/* A quiet sleep again, then one after a reset that failed on resume. */
+	spihid_test_log_reset(t);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume(dev), 0);
+	spihid_disable_irq(spihid);
+	spihid_test_log_reset(t);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "");
+	KUNIT_EXPECT_FALSE(test, spihid->irq_wake_live);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_EXPECT_EQ(test, t->irq_enabled, 0);
+	device_init_wakeup(dev, false);
+}
+
+/* Hibernation never reaches the noirq callbacks with the IRQ armed. */
+static void spihid_test_wake_freeze_noirq(struct kunit *test)
+{
+	struct spihid_test *ctx = test->priv;
+	struct device *dev = &ctx->spihid->spidev->dev;
+	struct spihid_test_ops *t = spihid_test_wake_setup(test);
+
+	t->boot = true;
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.freeze(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.suspend_noirq(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off off ");
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.resume_noirq(dev), 0);
+	KUNIT_ASSERT_EQ(test, spihid_apple_core_pm.thaw(dev), 0);
+	KUNIT_EXPECT_STREQ(test, t->log, "irq-off off on irq-on ");
+	spihid_test_wake_done(test, t);
 }
 #endif
 
@@ -892,6 +1198,13 @@ static struct kunit_case spihid_test_cases[] = {
 #ifdef CONFIG_PM_SLEEP
 	KUNIT_CASE(spihid_test_reset_failure),
 	KUNIT_CASE(spihid_test_hibernation_poweroff),
+	KUNIT_CASE(spihid_test_wake_noirq),
+	KUNIT_CASE(spihid_test_wake_abort_before_noirq),
+	KUNIT_CASE(spihid_test_wake_never_quiet),
+	KUNIT_CASE(spihid_test_wake_freeze_noirq),
+	KUNIT_CASE(spihid_test_wake_handler_counts),
+	KUNIT_CASE(spihid_test_wake_led_first),
+	KUNIT_CASE(spihid_test_wake_no_stale_unmask),
 #endif
 	KUNIT_CASE(spihid_test_remove_irq_first),
 	KUNIT_CASE(spihid_test_device_info_strings),
