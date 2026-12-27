@@ -113,6 +113,11 @@
 		interrupts = <8 IRQ_TYPE_LEVEL_LOW>;
 		interrupt-names = "irq";
 		apple,sleep-ssps;
+		/*
+		 * The same MagSafe port controller and wiring as J415, where on 13.5.0
+		 * the charger dropped about 2 s into each deep sleep
+		 */
+		apple,charger-lost-in-deep-sleep;
 	};
 };
 
