@@ -7,6 +7,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/sched.h>
 
 #include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_bridge.h>
@@ -61,6 +62,8 @@ struct adp_dphy_test_entry {
 struct adp_mipi_drv_private {
 	struct mipi_dsi_host dsi;
 	struct mutex transfer_lock;
+	/* The task sending a frame, which holds transfer_lock for it */
+	struct task_struct *frame_owner;
 	struct drm_bridge bridge;
 	struct drm_bridge *next_bridge;
 	void __iomem *mipi;
@@ -176,14 +179,13 @@ static int adp_dsi_read(struct adp_mipi_drv_private *adp,
 	return ret;
 }
 
-static ssize_t adp_dsi_host_transfer(struct mipi_dsi_host *host,
-				     const struct mipi_dsi_msg *msg)
+static ssize_t adp_dsi_host_send(struct adp_mipi_drv_private *adp,
+				 const struct mipi_dsi_msg *msg)
 {
-	struct adp_mipi_drv_private *adp = mipi_to_adp(host);
 	struct mipi_dsi_packet packet;
 	int ret, nb_bytes;
 
-	guard(mutex)(&adp->transfer_lock);
+	lockdep_assert_held(&adp->transfer_lock);
 	ret = mipi_dsi_create_packet(&packet, msg);
 	if (ret) {
 		dev_err(adp->dsi.dev, "failed to create packet: %d\n", ret);
@@ -205,6 +207,41 @@ static ssize_t adp_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	return nb_bytes;
 }
+
+static ssize_t adp_dsi_host_transfer(struct mipi_dsi_host *host,
+				     const struct mipi_dsi_msg *msg)
+{
+	struct adp_mipi_drv_private *adp = mipi_to_adp(host);
+
+	/* A frame's own writes: its sender already holds the lock */
+	if (READ_ONCE(adp->frame_owner) == current)
+		return adp_dsi_host_send(adp, msg);
+	guard(mutex)(&adp->transfer_lock);
+	return adp_dsi_host_send(adp, msg);
+}
+
+/*
+ * Keep the DCS memory writes of one frame together. Any other message between
+ * them, such as a brightness write, ends the panel's write sequence and cuts
+ * the frame, so other senders wait for adp_mipi_frame_end().
+ */
+void adp_mipi_frame_begin(struct mipi_dsi_host *host)
+{
+	struct adp_mipi_drv_private *adp = mipi_to_adp(host);
+
+	mutex_lock(&adp->transfer_lock);
+	WRITE_ONCE(adp->frame_owner, current);
+}
+EXPORT_SYMBOL_GPL(adp_mipi_frame_begin);
+
+void adp_mipi_frame_end(struct mipi_dsi_host *host)
+{
+	struct adp_mipi_drv_private *adp = mipi_to_adp(host);
+
+	WRITE_ONCE(adp->frame_owner, NULL);
+	mutex_unlock(&adp->transfer_lock);
+}
+EXPORT_SYMBOL_GPL(adp_mipi_frame_end);
 
 static int adp_dsi_bind(struct device *dev, struct device *master, void *data)
 {

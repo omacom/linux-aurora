@@ -186,6 +186,7 @@ static int adp_write_summit(struct adp_drv_private *adp, struct drm_plane_state 
 			return ret;
 	}
 
+	adp_mipi_frame_begin(adp->summit->host);
 	ret = mipi_dsi_dcs_set_column_address(adp->summit, 0, SUMMIT_WIDTH - 1);
 	if (ret < 0)
 		goto out;
@@ -215,6 +216,7 @@ static int adp_write_summit(struct adp_drv_private *adp, struct drm_plane_state 
 		cond_resched();
 	}
 out:
+	adp_mipi_frame_end(adp->summit->host);
 	if (width)
 		drm_gem_fb_end_cpu_access(fb, DMA_FROM_DEVICE);
 	return ret < 0 ? ret : 0;

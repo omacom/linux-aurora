@@ -7,5 +7,7 @@
 struct mipi_dsi_host;
 
 bool adp_mipi_can_resume(struct mipi_dsi_host *host);
+void adp_mipi_frame_begin(struct mipi_dsi_host *host);
+void adp_mipi_frame_end(struct mipi_dsi_host *host);
 
 #endif
