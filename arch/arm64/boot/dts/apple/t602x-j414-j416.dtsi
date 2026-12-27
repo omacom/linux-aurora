@@ -430,20 +430,25 @@
 	hdmi-hpd-gpios = <&pinctrl_aop 25 GPIO_ACTIVE_HIGH>;
 };
 
+/* As on J314 and J316: each port controller to S3 before the sleep, to S0 after it. */
 &hpm0 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
+	apple,sleep-ssps;
 };
 
 &hpm1 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
+	apple,sleep-ssps;
 };
 
 &hpm2 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
+	apple,sleep-ssps;
 };
 
 &hpm5 {
 	interrupts = <44 IRQ_TYPE_LEVEL_LOW>;
+	apple,sleep-ssps;
 };
 
 &speaker_left_tweet {
