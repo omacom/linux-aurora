@@ -61,6 +61,20 @@ def mutations(flag, names, base, expect=KILL):
 
 # test file -> [(arguments, expectation)]. '{out}' is a fresh directory.
 ASAHI_TESTS = {
+    # The Touch Bar pipe after a power loss: DCS frames where the DT asks, held together, and
+    # the wrapper's size.
+    'adp-power-loss-tests.py': [([], PASS)]
+        + mutations('--mutation', ('flag-ignored', 'summit-unchecked', 'restore-inverted',
+                                   'property-unread', 'bind-reinit', 'complete-reinit',
+                                   'bind-silent', 'logs-every-wake', 'frame-unlocked',
+                                   'owner-relocks', 'owner-kept', 'frame-unused',
+                                   'frame-not-ended', 'top-size-ignored', 'top-size-short',
+                                   'top-size-long', 'top-size-unaligned',
+                                   'invalid-keeps-default', 'malformed-kept',
+                                   'extra-cells-accepted', 'save-ignores-size',
+                                   'save-without-size', 'resume-ignores-size',
+                                   'top-size-unparsed', 'j493-dcs-missing', 'j293-dcs-added',
+                                   'j493-top-size-missing', 'j493-dphy-missing'), []),
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-counter-tests.py': [(out(), PASS)],
