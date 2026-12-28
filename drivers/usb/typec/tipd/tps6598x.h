@@ -750,6 +750,8 @@ struct typec_thunderbolt_switch *
 cd321x_tbt_switch_get(struct device *dev, struct fwnode_handle *fwnode,
 		      bool *late);
 int cd321x_tbt_watch_late(struct cd321x *cd321x, struct fwnode_handle *fwnode);
+bool sn201202x_macos_dry(struct sn201202x *sn);
+int sn201202x_prepare(struct device *dev);
 int sn201202x_suspend(struct device *dev);
 int sn201202x_resume(struct device *dev);
 int sn201202x_runtime_suspend(struct device *dev);

@@ -1657,14 +1657,16 @@ static bool sn201202x_macos_entry(struct sn201202x *sn)
  * mitigated, read once the poll (whose events can change that) has stopped; any other enters as
  * before, whose reading or mitigation can refuse the sleep.
  */
-static bool sn201202x_macos_dry(struct sn201202x *sn)
+VISIBLE_IF_KUNIT bool sn201202x_macos_dry(struct sn201202x *sn)
 {
 	struct tps6598x *tps = &sn->cd.tps;
 
 	guard(mutex)(&tps->lock);
 	return !tps->contaminant_ops || tps->contaminant == TYPEC_CONTAMINANT_NONE ||
-	       sn->ldcm_mitigated;
+	       (sn->ldcm_mitigation_known && sn->ldcm_mitigated &&
+		!sn->cd.pm.setup_pending);
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_macos_dry);
 
 static int sn201202x_prepare_macos(struct sn201202x *sn)
 {
@@ -1698,10 +1700,11 @@ static int sn201202x_prepare_macos(struct sn201202x *sn)
 	return 0;
 }
 
-static int sn201202x_prepare(struct device *dev)
+VISIBLE_IF_KUNIT int sn201202x_prepare(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
 	struct sn201202x *sn = tps_to_sn(tps);
+	bool mitigated;
 	int ret;
 
 	cancel_delayed_work_sync(&sn->ldcm_work);
@@ -1716,15 +1719,26 @@ static int sn201202x_prepare(struct device *dev)
 		tipd_poll_start(tps);
 	}
 	mutex_lock(&tps->lock);
+	/*
+	 * While controller setup is pending, a reset may have dropped hardware
+	 * mitigation before setup could observe INT_MASK1. Do not trust cached
+	 * mitigation state until mitigation is newly acknowledged or setup ends.
+	 */
+	if (sn->cd.pm.setup_pending) {
+		sn->ldcm_mitigated = false;
+		sn->ldcm_mitigation_known = false;
+	}
 	ret = sn201202x_ldcm_update(tps);
 	/*
 	 * A measurement without an earlier result leaves the port down but
 	 * unmitigated. Enter sleep mitigated, as before, also right after the
-	 * controller was made to measure again. Suspend-to-idle never removes
-	 * the mitigation itself; the waits go on after the resume.
+	 * controller was made to measure again, after an unconfirmed mitigation
+	 * command, or while setup is pending. Suspend-to-idle never removes the
+	 * mitigation itself; the waits go on after the resume.
 	 */
 	if (ret == -EINPROGRESS &&
-	    tps->contaminant == TYPEC_CONTAMINANT_UNKNOWN)
+	    tps->contaminant != TYPEC_CONTAMINANT_NONE &&
+	    !(sn->ldcm_mitigation_known && sn->ldcm_mitigated))
 		ret = sn201202x_ldcm_set_mitigation(tps, true) ?: -EAGAIN;
 	/*
 	 * A failed read that left a port reported dry (fewer than
@@ -1734,11 +1748,12 @@ static int sn201202x_prepare(struct device *dev)
 	if (ret && ret != -EINPROGRESS &&
 	    tps->contaminant == TYPEC_CONTAMINANT_NONE)
 		ret = 0;
+	mitigated = sn->ldcm_mitigation_known && sn->ldcm_mitigated;
 	mutex_unlock(&tps->lock);
 	/* A measurement in progress keeps the last result; its event wakes us. */
 	if (ret == -EINPROGRESS)
 		ret = 0;
-	if (ret && !sn->ldcm_mitigated) {
+	if (ret && !mitigated) {
 		/* Do not enter sleep without a dry snapshot or mitigation ACK. */
 		sn201202x_ldcm_event(tps);
 		return ret;
@@ -1755,6 +1770,7 @@ static int sn201202x_prepare(struct device *dev)
 	}
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_prepare);
 
 static void sn201202x_complete(struct device *dev)
 {
