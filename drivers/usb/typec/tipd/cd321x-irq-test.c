@@ -50,6 +50,7 @@ struct cd321x_test_ctrl {
 	u8 reset_task;
 	bool cmd1_write_fails;
 	unsigned int failing_cmd1_writes;
+	bool ssps_timeout;
 	bool mode_read_fails;
 	u8 data1;
 	/* DATA1 as read */
@@ -177,6 +178,10 @@ static int cd321x_test_write(void *context, const void *data, size_t count)
 		if (ctrl->failing_cmd1_writes) {
 			ctrl->failing_cmd1_writes--;
 			return -EIO;
+		}
+		if (ctrl->ssps_timeout && !memcmp(buf + 1, "SSPS", 4)) {
+			memcpy(ctrl->cmd1, "SSPS", 4);
+			return -ETIMEDOUT;
 		}
 		cd321x_test_command(ctrl, buf + 1);
 		break;
@@ -747,6 +752,26 @@ static void cd321x_busy_setup_retry_test(struct kunit *test)
 	KUNIT_FAIL(test, "setup did not recover after CMD1 cleared");
 }
 
+/* An IRQ queued behind the timed-out S0 request must not spend a retry. */
+static void cd321x_setup_timeout_irq_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.power_state = TPS_SYSTEM_POWER_STATE_S3;
+	t->ctrl.ssps_timeout = true;
+	cd321x_setup_restart(&t->cd.pm);
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_ASSERT_MEMEQ(test, t->ctrl.cmd1, "SSPS", 4);
+	KUNIT_ASSERT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+
+	cd321x_test_raise(&t->ctrl, APPLE_CD_REG_INT_PLUG_EVENT);
+	KUNIT_ASSERT_EQ(test, cd321x_test_interrupt(t), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, t->ctrl.latched, 0ULL);
+	KUNIT_EXPECT_EQ(test, t->cd.pm.setup_attempts_left, 2U);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->cd.resume_work));
+}
+
 static void cd321x_busy_setup_prepare_test(struct kunit *test)
 {
 	struct cd321x_test *t = cd321x_test_port(test);
@@ -1053,6 +1078,7 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE(cd321x_resume_mask_read_error_recovers_test),
 	KUNIT_CASE(cd321x_complete_preserves_ssps_s0_failure_test),
 	KUNIT_CASE_SLOW(cd321x_busy_setup_retry_test),
+	KUNIT_CASE(cd321x_setup_timeout_irq_test),
 	KUNIT_CASE(cd321x_busy_setup_prepare_test),
 	KUNIT_CASE(cd321x_busy_setup_remove_test),
 	KUNIT_CASE(cd321x_deferred_detector_test),
