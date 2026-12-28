@@ -114,6 +114,9 @@ static const u32 t8112_ps_aon_wake_order[] = {
 #define T8112_PS_PCIE_REF	0x198
 #define T8112_PS_RMX0		0x350
 #define T8112_PS_RMX1		0x358
+#define T8112_PS_DISPDFR_FE	0x3e0
+#define T8112_PS_DISPDFR_BE	0x3e8
+#define T8112_PS_MIPI_DSI	0x3f0
 #define T8112_PS_DISPEXT_SYS	0x380
 #define T8112_PS_DISPEXT_FE	0x388
 #define T8112_PS_DISPEXT_CPU0	0x3c8
@@ -136,6 +139,9 @@ static const u32 t8112_commit_off[] = {
 	T8112_PS_ATC1_COMMON,
 	T8112_PS_ATC0_PCIE,
 	T8112_PS_ATC0_COMMON,
+	T8112_PS_MIPI_DSI,
+	T8112_PS_DISPDFR_BE,
+	T8112_PS_DISPDFR_FE,
 	T8112_PS_RMX0,
 	T8112_PS_RMX1,
 	T8112_PS_PMP,
@@ -935,7 +941,7 @@ static void t8112_sleep_wake(struct apple_sleep *s)
 		}
 
 		/*
-		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX) parents-first;
+		 * Restore parent domains (GPIO, APCIE, PMP, RMX, ATC, GFX, DFR) parents-first;
 		 * leave DISP0/DISPEXT/ISP to their own drivers' resume paths.
 		 */
 		for (i = ARRAY_SIZE(t8112_commit_off) - 1; i >= 0; i--) {
