@@ -2630,8 +2630,14 @@ static int cd321x_setup_set_s0(void *ctx)
 {
 	struct cd321x *cd321x = ctx;
 	struct tps6598x *tps = &cd321x->tps;
+	int ret;
 
-	return tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	/* SSPS can still own CMD1 when the wait for S0 expires. */
+	if (ret == -ETIMEDOUT)
+		cd321x->setup_retry_at = jiffies + msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS);
+
+	return ret;
 }
 
 static int cd321x_setup_set_mask(void *ctx, u64 mask)
@@ -2673,6 +2679,7 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 		return -EAGAIN;
 	}
 	cd321x->setup_mask_changed = false;
+	cd321x->setup_retry_at = now;
 	ret = cd321x_setup_run(&cd321x->pm, event, cd321x_irq_mask(tps),
 			       &cd321x_setup_ops, cd321x);
 	/*
@@ -2689,7 +2696,8 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 		if (cd321x->pm.setup_attempts_left) {
 			unsigned long retry = msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS);
 
-			cd321x->setup_retry_at = jiffies + (ret == -EBUSY ? retry : 0);
+			if (ret == -EBUSY)
+				cd321x->setup_retry_at = jiffies + retry;
 			mod_delayed_work(system_freezable_wq, &cd321x->resume_work, retry);
 		} else {
 			dev_err(tps->dev, "controller setup recovery exhausted: %d\n", ret);
