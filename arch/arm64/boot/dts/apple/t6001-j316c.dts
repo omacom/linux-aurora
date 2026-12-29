@@ -62,6 +62,17 @@
 };
 
 /*
+ * Inferred from the J314c, which shares this MagSafe port (hpm5, a CD321x):
+ * there, on 13.5 each deep sleep tried with a MagSafe charger in and the
+ * battery full ended after about 3 s with a USB-C_plug wake. Not yet
+ * reproduced or checked on a J316c, whose port controllers are not moved
+ * to S3 for a sleep (it has no apple,sleep-ssps).
+ */
+&hpm5 {
+	apple,charger-lost-in-deep-sleep;
+};
+
+/*
  * The J314s/J316s lines, read from those machines' platform device trees
  * (/arm-io/spi2/mesa) and identical on the 14" and 16" M1 Pro: the power
  * line is gpio0 pin 196 (function-mesa_pwr, active high) and the data-ready
