@@ -392,6 +392,7 @@ struct apple_clpc {
 	unsigned int low_power_khz;
 	unsigned int low_power_mw;
 	struct device_node *smc_np;
+	bool profile_registered;
 	struct apple_smc *smc;
 	/* The SMC key of the power reading the low-power profile holds */
 	smc_key power_key;
@@ -599,6 +600,32 @@ static const struct of_device_id apple_clpc_pmc_providers[] = {
 	{ .compatible = "apple,t8152-clpc" },
 	{}
 };
+
+/**
+ * apple_clpc_smc_profile() - Sample the platform profile for an SMC
+ * @smc: SMC node referenced by the provider
+ * @high_power: On success, whether the provider offers performance mode
+ *
+ * Return: The active platform profile, or -ENODEV without a registered
+ * profile. The caller may sleep. No provider reference survives the lookup.
+ */
+int apple_clpc_smc_profile(const struct device_node *smc, bool *high_power)
+{
+	struct apple_clpc *clpc;
+
+	if (!smc)
+		return -ENODEV;
+
+	guard(mutex)(&apple_clpc_clients_lock);
+	list_for_each_entry(clpc, &apple_clpc_providers, list)
+		if (clpc->smc_np == smc && clpc->profile_registered) {
+			*high_power = clpc->high_power;
+			return READ_ONCE(clpc->profile);
+		}
+
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(apple_clpc_smc_profile);
 
 static struct apple_clpc *apple_clpc_find_locked(const struct device_node *np)
 {
@@ -4040,6 +4067,8 @@ static int apple_clpc_probe(struct platform_device *pdev)
 			if (!clpc->has_pmc)
 				return PTR_ERR(ppdev);
 			dev_warn(dev, "no platform profile: %pe\n", ppdev);
+		} else {
+			clpc->profile_registered = true;
 		}
 	}
 
