@@ -497,17 +497,14 @@
 &smc_hwmon {
 	/* Fan guard keys: see the fan nodes below. */
 	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
-	apple,fan-guard-millicelsius = <90000>;
+	apple,fan-guard-millicelsius = <100000>;
 	/*
-	 * At the guard every fan runs at its maximum (the SMC holds them at
-	 * their minimum under Linux) until the hottest guard key is 10 C
-	 * below the limit. Hand-chosen, like the limit: the SMC and the ADT
-	 * carry no thermal margin the driver can read. 10 C: with both fans
-	 * near their maximum the combined CPU+GPU load held TCMb at or below
-	 * 82 C, so a release at 80 C ends the hold once the load eases; at
-	 * the SMC's minimum speeds the same load took 41 s from a cool start
-	 * to 100 C, so a hold and release cycle lasts tens of seconds, not a
-	 * 2 s watch tick.
+	 * At the guard every fan runs at its maximum until the hottest guard
+	 * key is 10 C below the limit. Hand-chosen, like the limit: the SMC and
+	 * the ADT carry no thermal margin the driver can read. 10 C: with both
+	 * fans near their maximum the combined CPU+GPU load held TCMb at or
+	 * below 82 C, so a release at 90 C ends the hold also under that load,
+	 * and the driver then lowers the fans gradually.
 	 */
 	apple,fan-guard-hysteresis-millicelsius = <10000>;
 
