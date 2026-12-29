@@ -88,6 +88,14 @@ class FirstSetupWindowTest(unittest.TestCase):
         )
         self.assertIn("self.open = false", provisioned)
 
+    def test_post_reset_provision_updates_same_boot_matching_to_legacy(self):
+        provisioned = function(self.sks, "provisioned")
+        self.assertIn("else if", provisioned)
+        else_branch = provisioned[provisioned.index("else if"):]
+        self.assertIn("store.post_provision_matching(uuid)", else_branch)
+        self.assertIn("Matching::Legacy", else_branch)
+        self.assertIn("diag::xart_guard_keybag_legacy()", else_branch)
+
     def test_the_first_activation_holds_the_window_to_its_return(self):
         steps = [
             "let _window = crate::sks::SetupWindow::for_activation(self);",

@@ -90,6 +90,13 @@ impl<'a> SetupWindow<'a> {
                 crate::diag::xart_guard_keybag_committed();
             }
             self.open = false;
+        } else if self
+            .sep
+            .with_store(|store| store.post_provision_matching(uuid))
+            .flatten()
+            == Some(crate::xart_guard::Matching::Legacy)
+        {
+            crate::diag::xart_guard_keybag_legacy();
         }
         Ok(())
     }
