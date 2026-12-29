@@ -326,7 +326,7 @@ and from those `matching`:
 | --- | --- | --- |
 | `usable` | xART writes enabled with no guard, or a `legacy` install after a live verified match succeeded and persisted | ready |
 | `unverified` | guard on, list loaded, nothing refused yet (on a warm-attach Mac, or a cold-boot Mac whose keybag matches a guarded completion entry with pins active) | restored, matching UNVERIFIED (not called ready; exit 0) |
-| `legacy` | cold-boot Mac with `xart_guard_pins=1`, valid persisted keybag, and an earlier driver's pin list (`first setup used` + pins within the board's limit) | restored, matching UNVERIFIED until a live verify succeeds (exit 0) |
+| `legacy` | cold-boot Mac with `xart_guard_pins=1`, valid persisted keybag, and a pinned list from an earlier driver or a previously finished setup whose keybag UUID changed (e.g. after `--reset-touchid`) | restored, matching UNVERIFIED until a live verify succeeds (exit 0) |
 | `blocked` | xART writes disabled, a refusal seen, no list, or cold-boot guard cannot confirm the keybag | NOT ready (exit 1), with the reason and the `xart_guard=0` opt-out |
 | absent | a kernel that does not report it | restored, matching UNVERIFIED (exit 0) |
 
