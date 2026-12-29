@@ -230,6 +230,7 @@ struct apple_sleep {
 	struct device *dev;
 	bool apcie_ports_unowned;
 	bool sep_gated;
+	bool gp_pcie_undescribed;
 };
 
 static struct apple_sleep *apple_sleep;
@@ -466,6 +467,14 @@ int main(void)
 	apple_sleep_apcie_ports_owned(true);
 	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "host owns the ports: deep");
 	s.soc = &other;
+
+	/* T6030/T6031 with a GP PCIe table or window missing: known since probe, s2idle. */
+	s.gp_pcie_undescribed = true;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_TO_IDLE, "no GP PCIe tables: s2idle");
+	assert(strstr(logged, "deep sleep vetoed: GP PCIe tables or windows missing"));
+	sleep_as(PM_SUSPEND_TO_IDLE, PM_SUSPEND_TO_IDLE, "no GP PCIe tables, s2idle asked: s2idle");
+	s.gp_pcie_undescribed = false;
+	sleep_as(PM_SUSPEND_MEM, PM_SUSPEND_MEM, "GP PCIe tables there: deep");
 
 	/* T6040/T6000 requiring apple_sep: fall back to s2idle while PM is unregistered. */
 	s.soc = &t6040;
