@@ -1193,6 +1193,9 @@ static void macsmc_fan_test_direct_late(struct kunit *test)
 	fan_test_released(test, t);
 	KUNIT_EXPECT_FALSE(test, t->fans[0].late);
 
+	/* The release has armed the watch. It must not run in the polls below. */
+	cancel_delayed_work_sync(&t->hwmon.fan.watch);
+
 	/* After the watch has given up, writing 0 and suspend still look. */
 	for (int i = 0; i < 2; i++) {
 		KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ETIMEDOUT);
