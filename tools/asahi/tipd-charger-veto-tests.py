@@ -20,6 +20,7 @@ from sleep_test_utils import function  # noqa: E402
 APPLE = "drivers/usb/typec/tipd/core.c"
 J415 = "arch/arm64/boot/dts/apple/t8112-j415.dts"
 J415_FW27 = "arch/arm64/boot/dts/apple/t8112-j415-fw27.dts"
+J314C = "arch/arm64/boot/dts/apple/t6001-j314c.dts"
 PROPERTY = "apple,charger-lost-in-deep-sleep"
 
 BOTH = "TPS_POWER_STATUS_CONNECTION(pwr_status) &&\n\t       TPS_POWER_STATUS_SOURCESINK(pwr_status)"
@@ -43,6 +44,8 @@ MUTATIONS = {
     "dt-missing": (J415, "\t\t" + PROPERTY + ";\n", ""),
     # J415 on 27.2 keeps the veto it has no evidence for.
     "fw27-kept": (J415_FW27, "\t/delete-property/ " + PROPERTY + ";\n", ""),
+    # The 14-inch M1 Max's MagSafe port (a CD321x, hpm5) doesn't carry the property.
+    "j314c-dt-missing": (J314C, "\t" + PROPERTY + ";\n", ""),
 }
 
 parser = argparse.ArgumentParser()
@@ -51,12 +54,13 @@ args = parser.parse_args()
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 root = Path(__file__).resolve().parents[2]
-files = {name: (root / name).read_text() for name in (APPLE, J415, J415_FW27)}
+files = {name: (root / name).read_text() for name in (APPLE, J415, J415_FW27, J314C)}
 if args.mutation:
     path, old, new = MUTATIONS[args.mutation]
     assert files[path].count(old) == 1, args.mutation
     files[path] = files[path].replace(old, new)
 apple, j415, j415_fw27 = files[APPLE], files[J415], files[J415_FW27]
+j314c = files[J314C]
 
 failed = False
 
@@ -79,6 +83,11 @@ check(hpm5 and re.search(r"^\s*" + re.escape(PROPERTY) + ";", hpm5[1], re.M),
 hpm5_fw27 = re.search(r"^&hpm5 \{(.*?)^\};", j415_fw27, re.S | re.M)
 check(hpm5_fw27 and re.search(r"^\s*/delete-property/ " + re.escape(PROPERTY) + ";", hpm5_fw27[1], re.M),
       "J415 on 27.2 doesn't drop " + PROPERTY)
+# J314c: its MagSafe port is a CD321x on i2c (hpm5), set up in t600x-j314-j316.dtsi; the board's
+# own tree adds the property.
+hpm5_j314c = re.search(r"^&hpm5 \{(.*?)^\};", j314c, re.S | re.M)
+check(hpm5_j314c and re.search(r"^\s*" + re.escape(PROPERTY) + ";", hpm5_j314c[1], re.M),
+      "J314c's MagSafe port lacks " + PROPERTY)
 
 actual = "".join(function(apple, name) for name in (
     "tipd_charger_attached", "cd321x_deep_sleep_loses_charger", "cd321x_deep_veto_register",
