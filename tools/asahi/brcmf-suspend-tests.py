@@ -86,7 +86,7 @@ struct brcmf_pciedev_info { bool mbdata_completed, irq_ready, ready, timer, slee
  struct work_struct l1_hold_work;
  u8 l1_hold_mask;
  bool link_active;
- bool irq_allocated, unmasked, d3_suspended, have_msi, wowl_deep, wowl_deep_hot;
+ bool irq_allocated, unmasked, d3_suspended, resume_failed, have_msi, wowl_deep, wowl_deep_hot;
  int state, setup_wait, mbdata_resp_wait; struct { u32 ramsize; } *ci; struct pci_dev *pdev;
  struct { u32 tcm_base_address; } shared;
  struct { int intmask, mailboxmask, mailboxint, int_d2h_db, int_fn0; } *reginfo; };
@@ -905,29 +905,48 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(reset_allows==2 && kicks==2);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_WAKE_THREAD);cases++;
  /* Losing a D0 endpoint leaves the same binding in place. Clear WoWLAN
-  * as wiphy resume does, then try plain s2idle with or without the link.
-  * A plausible mask cannot validate the old rings or restart TX. */
+  * as wiphy resume does, then run another sleep cycle with or without the
+  * link back: system suspend must succeed, cfg80211 must refuse WoWLAN
+  * without issuing firmware commands, and the dead binding must never touch
+  * BARs, validate stale rings, restart TX, or drop the reset block. */
  for(int present=0;present<2;present++)for(int wowl=1;wowl>=0;wowl--) {
-  reset();devinfo.fwseed=true;devinfo.wowl_irq=true;devinfo.wowl_enabled=wowl;
+  static struct cfg80211_wowlan magic={.magic_pkt=true};
+  reset();devinfo.fwseed=true;pdev.device=BRCM_PCIE_4378_DEVICE_ID;
+  devinfo.wowl_irq=true;devinfo.wowl_deep_hot=true;devinfo.wowl_enabled=wowl;
   assert(!brcmf_pcie_pm_prepare(&device));
   assert(!brcmf_pcie_pm_enter_D3(&device));
   assert(!brcmf_pcie_pm_suspend_noirq(&device));
   device_present=false;
   assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV);
+  assert(devinfo.resume_failed);
   devinfo.wowl_enabled=false;
   devinfo.reset_wanted=true;
   unsigned writes=bar_writes;
+  unsigned disables=aspm_disables;
   brcmf_pcie_pm_complete(&device);
-  device_present=present;retain=1;
-  assert(brcmf_pcie_pm_prepare(&device)==-ENODEV);
+  device_present=present;retain=1;relayed=true;pm_suspend_target_state=PM_SUSPEND_ON;
+  bus.wowl_deep_relay=true;wowl_offs=wowl_configs=0;feats=BIT(BRCMF_FEAT_WOWL);
+  assert(!brcmf_pcie_pm_prepare(&device));
+  assert(!bus.wowl_deep_relay && aspm_disables==disables);
+  assert(brcmf_cfg80211_suspend(&wiphy,&magic)==1 && !cfg.suspended && wowl_offs==1 && !wowl_configs);
+  assert(!brcmf_cfg80211_suspend(&wiphy,NULL) && cfg.suspended && wowl_offs==2 && !wowl_configs);
+  assert(!brcmf_pcie_pm_enter_D3(&device));
+  assert(!brcmf_pcie_pm_suspend_noirq(&device));
+  assert(!brcmf_pcie_pm_leave_D3(&device));
+  brcmf_pcie_pm_complete(&device);
   assert(bus.state==BRCMF_BUS_DOWN && msgbuf.tx_suspended && ndev[0].stopped);
   assert(!ndev[0].wakes && !devinfo.timer && !kicks);
   assert(ndev[1].stopped && !ndev[1].wakes && !d0_informs && !d3_informs);
-  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended);
+  assert(devinfo.state==BRCMFMAC_PCIE_STATE_DOWN && devinfo.d3_suspended && devinfo.resume_failed);
   assert(!devinfo.irq_ready && !devinfo.irq_wake_enabled && !irq_depth);
   assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE);
   assert(!bar_reads && bar_writes==writes && !removes && !probes);
-  assert(devinfo.sleep_reset_blocked && !reset_allows && !reset_requests);cases++;
+  assert(devinfo.sleep_reset_blocked && !reset_allows && !reset_requests);
+  /* Managed radio-retention still rejects a dead endpoint on enter/leave. */
+  sleep_owned=true;resumed_calls=0;last_resumed_err=0;
+  assert(brcmf_pcie_pm_enter_D3(&device)==-ENODEV);
+  assert(brcmf_pcie_pm_leave_D3(&device)==-ENODEV && resumed_calls==1 && last_resumed_err==-ENODEV);
+  assert(!bar_reads && bar_writes==writes);cases++;
  }
  /* If the radio rail was cut during s2idle (intmask reads 0 or 0xffffffff
   * after pci_restore_state), s2idle_d0 resume falls through to cold reprobe
@@ -1091,7 +1110,9 @@ def main():
                                               's2idle-l1-prepare', 's2idle-l1-complete',
                                               'unassoc-l1-hold', 'unassoc-l1-release',
                                               'unassoc-l1-suspend-freeze', 'unassoc-l1-d3-sync',
-                                              'lost-link-prepare', 'lost-link-reset',
+                                              'lost-link-prepare', 'lost-link-enter',
+                                              'lost-link-leave', 'lost-link-reset',
+                                              'bus-down-suspend',
                                               'd0-early-wowl', 'd0-early-plain',
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
@@ -1188,9 +1209,22 @@ def main():
                             '\tbrcmf_pcie_l1_hold_sync(devinfo);\n', '')
     elif args.mutation == 'tx-drain':
         body = body.replace('netif_tx_disable(ifp->ndev);', '(void)ifp;')
-    elif args.mutation in ('lost-link-prepare', 'lost-link-reset'):
-        result = 'return -ENODEV;' if args.mutation == 'lost-link-prepare' else 'return;'
-        body = body.replace('if (READ_ONCE(devinfo->d3_suspended))\n\t\t' + result, '')
+    elif args.mutation == 'lost-link-prepare':
+        body = body.replace(
+            'if (READ_ONCE(devinfo->d3_suspended)) {\n'
+            '\t\tbus->wowl_deep_relay = false;\n'
+            '\t\treturn 0;\n'
+            '\t}', '')
+    elif args.mutation == 'lost-link-enter':
+        body = body.replace(
+            'if (READ_ONCE(devinfo->d3_suspended))\n'
+            '\t\treturn apple_radio_sleep_owned(dev) ? -ENODEV : 0;', '')
+    elif args.mutation == 'lost-link-leave':
+        body = body.replace('if (devinfo->resume_failed) {', 'if (false) {')
+    elif args.mutation == 'lost-link-reset':
+        body = body.replace('if (READ_ONCE(devinfo->d3_suspended))\n\t\treturn;', '')
+    elif args.mutation == 'bus-down-suspend':
+        body = body.replace('if (cfg->pub->bus_if->state != BRCMF_BUS_UP) {', 'if (false) {')
     elif args.mutation in ('d0-early-wowl', 'd0-early-plain'):
         keep = 's2idle_d0' if args.mutation == 'd0-early-wowl' else 'wowl_sleeping'
         body = body.replace('if (devinfo->wowl_sleeping || devinfo->s2idle_d0)',

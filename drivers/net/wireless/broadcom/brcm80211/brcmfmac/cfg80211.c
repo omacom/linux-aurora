@@ -10826,6 +10826,7 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 #if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
 #include <kunit/test.h>
 
+#ifdef CONFIG_PM
 struct brcmf_suspend_test_bus {
 	int wowl_calls;
 	bool wowl_enabled;
@@ -10943,4 +10944,5 @@ static struct kunit_suite brcmf_suspend_suite = {
 };
 
 kunit_test_suite(brcmf_suspend_suite);
+#endif
 #endif
