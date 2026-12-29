@@ -1158,16 +1158,10 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	}
 }
 
-static void ave_mctf_t6050_26b8125(struct kunit *test)
+static void t_mctf_t6050(struct kunit *test, u32 crc)
 {
-	static const u32 unqual[] = {
-		AVE_FW_TEXT_CRC_T6050_26B123,
-		AVE_FW_TEXT_CRC_T6050_26C5035,
-		AVE_FW_TEXT_CRC_T8142_26B123,
-	};
 	static const s32 levels[] = { -1, -1, 16, 31, 0 };
-	const struct ave_mctf_layout *t6050 =
-		ave_mctf_qualified(AVE_FW_TEXT_CRC_T6050_26B8125);
+	const struct ave_mctf_layout *t6050 = ave_mctf_qualified(crc);
 	u8 *start_m4 = kunit_kzalloc(test, T26_START_BYTES, GFP_KERNEL);
 	u8 *start = kunit_kzalloc(test, T26_START_BYTES, GFP_KERNEL);
 	u8 *cmd_m4 = kunit_kzalloc(test, T26_PROCESS_BYTES, GFP_KERNEL);
@@ -1212,7 +1206,43 @@ static void ave_mctf_t6050_26b8125(struct kunit *test)
 				       "t6050 frame %u", n);
 	}
 
-	/* Other 27.2+ T6050/T8142 builds stay registered unqualified until tested. */
+	/* The filter needs stream 12 on both encoder DARTs. */
+	t.ave->dev = kunit_device_register(test, "ave-mctf-t6050-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t.ave->dev);
+	t.ave->variant = &ave_t6050;
+	t.ave->text_crc = crc;
+	t.ave->layout = ave_layout_for_crc(crc);
+	t.ave->n_darts = 2;
+	t.ave->dart_sid_mask[0] = BIT(0) | BIT(12);
+	t.ave->dart_sid_mask[1] = BIT(0) | BIT(12);
+	KUNIT_EXPECT_EQ(test, ave_mctf_check_build(t.ave), 0);
+
+	t.ave->dart_sid_mask[1] = BIT(0);
+	KUNIT_EXPECT_EQ(test, ave_mctf_check_build(t.ave), -EOPNOTSUPP);
+}
+
+static void ave_mctf_t6050_26b8125(struct kunit *test)
+{
+	t_mctf_t6050(test, AVE_FW_TEXT_CRC_T6050_26B8125);
+}
+
+static void ave_mctf_t6050_26b123(struct kunit *test)
+{
+	t_mctf_t6050(test, AVE_FW_TEXT_CRC_T6050_26B123);
+}
+
+static void ave_mctf_t6050_26c5035(struct kunit *test)
+{
+	static const u32 unqual[] = {
+		AVE_FW_TEXT_CRC_T6050_26C5035,
+		AVE_FW_TEXT_CRC_T8142_26B123,
+	};
+	u8 *start = kunit_kzalloc(test, T26_START_BYTES, GFP_KERNEL);
+	struct t_mctf t;
+
+	KUNIT_ASSERT_NOT_NULL(test, start);
+	t_mctf_init_26b123(test, &t);
+
 	for (unsigned int i = 0; i < ARRAY_SIZE(unqual); i++) {
 		const struct ave_mctf_layout *l = ave_mctf_layout_for_crc(unqual[i]);
 
@@ -1391,6 +1421,8 @@ static struct kunit_case ave_mctf_cases[] = {
 	KUNIT_CASE(ave_mctf_26b123_process_frames),
 	KUNIT_CASE(ave_mctf_26b123_chips),
 	KUNIT_CASE(ave_mctf_t6050_26b8125),
+	KUNIT_CASE(ave_mctf_t6050_26b123),
+	KUNIT_CASE(ave_mctf_t6050_26c5035),
 	KUNIT_CASE(ave_mctf_t8152_26b123),
 	KUNIT_CASE(ave_mctf_input_offset),
 	KUNIT_CASE(ave_mctf_lossless_only_formats),
