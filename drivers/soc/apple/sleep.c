@@ -1730,6 +1730,16 @@ static bool apple_sleep_deep_vetoed(void)
 		return true;
 	}
 
+	/*
+	 * Known since probe and for good: a GP PCIe table or register window is missing, so the
+	 * ports couldn't train after a wake. The SoC's .begin refuses it too, but only once tasks
+	 * are frozen, and the whole sleep then fails.
+	 */
+	if (s->gp_pcie_undescribed) {
+		dev_info(s->dev, "deep sleep vetoed: GP PCIe tables or windows missing\n");
+		return true;
+	}
+
 	return apple_sleep_driver_vetoes_deep(s->dev);
 }
 

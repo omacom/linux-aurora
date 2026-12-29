@@ -1687,7 +1687,7 @@ static void t6031_gp_map(struct apple_sleep *s)
 	    !t6031.gp_ip_pll_t || !t6031.gp_ip_lanes_t ||
 	    !t6031.gp_axi || !t6031.gp_pll || !t6031.gp_clk ||
 	    !t6031.gp_common || !t6031.gp_phy || !t6031.gp_ip || !t6031.gp_rc) {
-		dev_warn(s->dev, "T6031: GP PCIe tunables/windows incomplete, deep sleep refused\n");
+		dev_warn(s->dev, "T6031: GP PCIe tunables/windows incomplete, deep sleep becomes s2idle\n");
 		s->gp_pcie_undescribed = true;
 	}
 
