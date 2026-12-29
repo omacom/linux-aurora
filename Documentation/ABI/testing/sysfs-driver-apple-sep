@@ -393,7 +393,7 @@ Description:
 				and returned a successful guarded match.
 		legacy		A valid persisted keybag and a complete
 				pinned list from an earlier driver or a
-				previously finished setup (for example
+				previously committed provisioning (for example
 				after a Touch ID reset) with one or more
 				usable pins exist. A real verification
 				can establish usability for this boot.
@@ -424,8 +424,11 @@ Description:
 		moves from "unverified" to "blocked" once the guard refuses
 		a write. On a cold-boot Mac with xart_guard_pins=1 it also
 		moves from "blocked" to "unverified" after the guarded keybag
-		and its completion entry have been committed. A refusal
-		always takes precedence over that update or a later verify.
+		and its completion entry have been committed, or from
+		"blocked" to "legacy" after a replacement keybag is
+		provisioned against an existing complete pinned list (for
+		example on the first boot after a Touch ID reset). A refusal
+		always takes precedence over those updates or a later verify.
 
 What:           /sys/bus/platform/devices/.../complete_attach
 Date:           November 2026

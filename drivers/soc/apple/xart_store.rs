@@ -568,6 +568,17 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// Matching state to publish after provisioning when no first-setup window
+    /// was open (for example, on the same boot after `--reset-touchid`).
+    pub(crate) fn post_provision_matching(
+        &self,
+        uuid: &[u8; 16],
+    ) -> Option<crate::xart_guard::Matching> {
+        self.guard
+            .as_ref()
+            .and_then(|guard| guard.post_provision_matching(uuid))
+    }
+
     /// Entries in the guard's list now, or `None` without a guarded list.
     pub(crate) fn guard_listed_now(&self) -> Option<u64> {
         self.guard.as_ref().and_then(|guard| guard.listed_now())

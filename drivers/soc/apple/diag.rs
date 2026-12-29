@@ -305,6 +305,13 @@ pub(crate) fn xart_guard_keybag_committed() {
     unsafe { sep_diag_set_matching(crate::xart_guard::Matching::Unverified as c_int) };
 }
 
+/// A newly provisioned keybag reuses a previously pinned guard list, so
+/// matching moves to `legacy` on this boot instead of staying `blocked`.
+pub(crate) fn xart_guard_keybag_legacy() {
+    // SAFETY: stores the base status. A refusal takes precedence at readout.
+    unsafe { sep_diag_set_matching(crate::xart_guard::Matching::Legacy as c_int) };
+}
+
 /// The xART guard refused one of the enclave's writes or deletes.
 pub(crate) fn xart_guard_refused() {
     // SAFETY: no preconditions; increments one counter.
