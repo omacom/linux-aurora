@@ -488,8 +488,9 @@ pub(crate) enum Matching {
     Unverified = 2,
     /// A match's write is refused, or known to be.
     Blocked = 3,
-    /// A validated keybag and a prior driver's pins exist. A live match
-    /// must establish this boot's ability to save the result.
+    /// A validated keybag and reusable pins (from a prior driver or a
+    /// previously committed provisioning, e.g. after a Touch ID reset) exist.
+    /// A live match must establish this boot's ability to save the result.
     Legacy = 4,
 }
 
@@ -498,7 +499,9 @@ pub(crate) enum Matching {
 pub(crate) enum KeybagEvidence {
     #[default]
     Unknown,
-    /// The prior driver recorded pins without identifying the created bag.
+    /// Reusable pins exist without matching this keybag's UUID (from a prior
+    /// driver or a previously committed provisioning, e.g. after a Touch ID
+    /// reset).
     Legacy,
     /// The guarded commit and the persisted bag have the same UUID.
     Committed,
@@ -521,8 +524,10 @@ pub(crate) struct MatchFacts {
 impl MatchFacts {
     /// A match may rewrite existing session records. On a cold-boot Mac the
     /// initial diagnostic needs evidence for the persisted identity. A
-    /// successful guarded commit establishes its origin. A legacy pin list
-    /// can instead qualify for an actual verification of restored fingers.
+    /// successful guarded commit establishes its origin. Reusable pins from an
+    /// earlier driver or previously committed provisioning (e.g. after a Touch
+    /// ID reset) can instead qualify for an actual verification of restored
+    /// fingers.
     /// The sysfs read gives any later refusal precedence over this base state.
     pub(crate) fn matching(&self) -> Matching {
         match self.guard {
@@ -869,6 +874,8 @@ pub(crate) struct Guard<F: ListFile = HostListFile> {
     setup_uuid: Option<[u8; 16]>,
     /// A complete older list starts with the original spent marker.
     legacy_setup: bool,
+    /// The loaded list ended with a partial trailing entry.
+    torn_tail: bool,
     /// Remember old pins even when their use is disabled, so an absent
     /// pinned locker cannot be adopted as a new Linux record.
     pinned: [Option<Key>; MAX_PINS],
@@ -932,6 +939,7 @@ impl<F: ListFile> Guard<F> {
             first_setup: FirstSetup::Closed,
             setup_uuid: None,
             legacy_setup: false,
+            torn_tail: false,
             pinned: [None; MAX_PINS],
             pinned_writes: 0,
             pending_pin: None,
@@ -950,6 +958,7 @@ impl<F: ListFile> Guard<F> {
                     guard.pinned = [None; MAX_PINS];
                     guard.setup_uuid = None;
                     guard.legacy_setup = false;
+                    guard.torn_tail = false;
                     guard.end = 0;
                     guard.loaded_entries = 0;
                     pr_warn_ratelimited!(
@@ -1036,6 +1045,7 @@ impl<F: ListFile> Guard<F> {
         }
         if size % ENTRY_SIZE as u64 != 0 {
             self.legacy_setup = false;
+            self.torn_tail = true;
         }
         // Pin entries take precedence over owned entries in either order: if
         // an older/unpinned kernel also adopted a pinned UUID, drop it from
@@ -1148,11 +1158,25 @@ impl<F: ListFile> Guard<F> {
             KeybagEvidence::Unknown
         } else if self.setup_uuid.as_ref() == Some(uuid) {
             KeybagEvidence::Committed
-        } else if (self.legacy_setup || self.setup_uuid.is_some()) && self.pinned[0].is_some() {
+        } else if !self.torn_tail
+            && (self.legacy_setup || self.setup_uuid.is_some())
+            && self.pinned[0].is_some()
+        {
             KeybagEvidence::Legacy
         } else {
             KeybagEvidence::Unknown
         }
+    }
+
+    /// Diagnostic matching state to publish after provisioning a keybag when
+    /// the first-setup window was not open (for example, on the first boot
+    /// after `--reset-touchid` while the old guard list remains on disk).
+    ///
+    /// Returns `Some(Matching::Legacy)` only when `keybag_evidence(uuid)` is
+    /// `Legacy`, leaving warm-attach, read-only, and interrupted-setup paths
+    /// unchanged. Any guard refusal still takes precedence at sysfs readout.
+    pub(crate) fn post_provision_matching(&self, uuid: &[u8; 16]) -> Option<Matching> {
+        (self.keybag_evidence(uuid) == KeybagEvidence::Legacy).then_some(Matching::Legacy)
     }
 
     /// Opens the first-setup window, only on a qualified cold-boot board at
@@ -2920,6 +2944,96 @@ mod tests {
             .matching(),
             Matching::Blocked
         );
+        Ok(())
+    }
+
+    #[test]
+    fn post_provision_matching_unblocks_same_boot_reset_only() -> Result<()> {
+        const BAG2: [u8; 16] = [0x22; 16];
+        for setup in [Setup::PinOne, Setup::PinJ313] {
+            let bytes = RefCell::new(KVec::new());
+            let pinned = session(1);
+            {
+                let mut first = pinning(1, &[pinned], &bytes, setup)?;
+                assert_eq!(first.open_first_setup(), Ok(true));
+                first.note_read(&pinned);
+                assert_eq!(write(&mut first, &pinned), Ok(()));
+                first.end_copy();
+                assert_eq!(first.commit_keybag(&BAG, true), Ok(true));
+            }
+            // Same boot after --reset-touchid: probe saw no keybag (matching
+            // started blocked), open_first_setup() returned Ok(false), and
+            // provisioning wrote BAG2 without opening the setup window.
+            let mut after = pinning(1, &[pinned, session(2)], &bytes, setup)?;
+            assert_eq!(after.open_first_setup(), Ok(false));
+            assert_eq!(after.post_provision_matching(&BAG2), Some(Matching::Legacy));
+            // Unpinned pre-existing lockers stay refused even after reset.
+            after.note_read(&session(2));
+            assert_eq!(write(&mut after, &session(2)), Err(EPERM));
+        }
+
+        // A legacy pin list without ENTRY_SETUP_UUID also moves to Legacy.
+        let mut legacy_list = KVec::new();
+        legacy_list.extend_from_slice(&setup_consumed(), GFP_KERNEL)?;
+        legacy_list.extend_from_slice(&encode_pin(&session(1)), GFP_KERNEL)?;
+        let legacy_bytes = RefCell::new(legacy_list);
+        let legacy = pinning(1, &[session(1)], &legacy_bytes, Setup::PinOne)?;
+        assert_eq!(legacy.post_provision_matching(&BAG2), Some(Matching::Legacy));
+
+        // An interrupted first setup never committed a keybag and stays blocked.
+        let interrupted_bytes = RefCell::new(KVec::new());
+        {
+            let mut interrupted = pinning(1, &[session(1)], &interrupted_bytes, Setup::PinOne)?;
+            assert_eq!(interrupted.open_first_setup(), Ok(true));
+            interrupted.note_read(&session(1));
+            assert_eq!(write(&mut interrupted, &session(1)), Ok(()));
+        }
+        let reloaded = pinning(1, &[session(1)], &interrupted_bytes, Setup::PinOne)?;
+        assert_eq!(reloaded.post_provision_matching(&BAG2), None);
+
+        // Warm-attach (Setup::Windows) and unloaded lists must not be altered.
+        let warm_bytes = RefCell::new(KVec::new());
+        let warm = Guard::with_setup_file(
+            1,
+            keys(&[session(1)])?,
+            Ok(mem(&warm_bytes)),
+            Setup::Windows,
+        );
+        assert_eq!(warm.post_provision_matching(&BAG2), None);
+
+        let unloaded = Guard::<MemFile<'_>>::with_setup_file(
+            1,
+            keys(&[session(1)])?,
+            Err(EIO),
+            Setup::PinOne,
+        );
+        assert_eq!(unloaded.post_provision_matching(&BAG2), None);
+        Ok(())
+    }
+
+    #[test]
+    fn torn_tail_after_setup_uuid_is_not_legacy_evidence() -> Result<()> {
+        const BAG2: [u8; 16] = [0x22; 16];
+        let bytes = RefCell::new(KVec::new());
+        let pinned = session(1);
+        {
+            let mut first = pinning(1, &[pinned], &bytes, Setup::PinOne)?;
+            assert_eq!(first.open_first_setup(), Ok(true));
+            first.note_read(&pinned);
+            assert_eq!(write(&mut first, &pinned), Ok(()));
+            first.end_copy();
+            assert_eq!(first.commit_keybag(&BAG, true), Ok(true));
+        }
+        // Append a torn trailing fragment (not a multiple of ENTRY_SIZE).
+        bytes
+            .borrow_mut()
+            .extend_from_slice(&[0xaa; 7], GFP_KERNEL)?;
+        let reloaded = pinning(1, &[pinned], &bytes, Setup::PinOne)?;
+        // The originally committed bag still matches its complete ENTRY_SETUP_UUID,
+        // while a reset bag (BAG2) refuses to treat an incomplete list as Legacy.
+        assert_eq!(reloaded.keybag_evidence(&BAG), KeybagEvidence::Committed);
+        assert_eq!(reloaded.keybag_evidence(&BAG2), KeybagEvidence::Unknown);
+        assert_eq!(reloaded.post_provision_matching(&BAG2), None);
         Ok(())
     }
 
