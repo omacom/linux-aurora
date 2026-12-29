@@ -5946,6 +5946,20 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	if (cfg->pub->bus_if->dark_held)
 		goto exit;
 
+	/*
+	 * A failed resume can leave the bus down while the wiphy stays
+	 * registered. Refuse WoWLAN so cfg80211 tears down associations, then
+	 * skip firmware commands on the non-WoWLAN pass.
+	 */
+	if (cfg->pub->bus_if->state != BRCMF_BUS_UP) {
+		brcmf_bus_wowl_config(cfg->pub->bus_if, false);
+		if (wowl) {
+			cfg->scan_status = 0;
+			return 1;
+		}
+		goto exit;
+	}
+
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
 	 */
@@ -10808,3 +10822,125 @@ void brcmf_cfg80211_detach(struct brcmf_cfg80211_info *cfg)
 	brcmf_free_wiphy(cfg->wiphy);
 	kfree(cfg);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && !defined(MODULE)
+#include <kunit/test.h>
+
+struct brcmf_suspend_test_bus {
+	int wowl_calls;
+	bool wowl_enabled;
+	int dcmd_calls;
+};
+
+static void brcmf_suspend_test_noop(struct work_struct *work)
+{
+}
+
+static void brcmf_suspend_test_wowl_config(struct device *dev, bool enabled)
+{
+	struct brcmf_suspend_test_bus *state = dev_get_drvdata(dev);
+
+	state->wowl_calls++;
+	state->wowl_enabled = enabled;
+}
+
+static int brcmf_suspend_test_dcmd(struct brcmf_pub *drvr, int ifidx, uint cmd,
+				   void *buf, uint len, int *fwerr)
+{
+	struct brcmf_suspend_test_bus *state = drvr->proto->pd;
+
+	state->dcmd_calls++;
+	*fwerr = 0;
+	return -EIO;
+}
+
+static void brcmf_cfg80211_suspend_bus_down_test(struct kunit *test)
+{
+	struct brcmf_suspend_test_bus state = { .wowl_enabled = true };
+	struct brcmf_bus_ops bus_ops = {
+		.wowl_config = brcmf_suspend_test_wowl_config,
+	};
+	struct brcmf_proto proto = {
+		.set_dcmd = brcmf_suspend_test_dcmd,
+		.query_dcmd = brcmf_suspend_test_dcmd,
+		.pd = &state,
+	};
+	struct cfg80211_wowlan wowl = { .any = true };
+	struct brcmf_cfg80211_info *cfg;
+	struct brcmf_cfg80211_vif *vif;
+	struct brcmf_bus *bus_if;
+	struct brcmf_pub *drvr;
+	struct brcmf_if *ifp;
+	struct net_device *ndev;
+	struct device *dev;
+	struct wiphy *wiphy;
+
+	wiphy = kunit_kzalloc(test, sizeof(*wiphy) + sizeof(*drvr), GFP_KERNEL);
+	cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	vif = kunit_kzalloc(test, sizeof(*vif), GFP_KERNEL);
+	bus_if = kunit_kzalloc(test, sizeof(*bus_if), GFP_KERNEL);
+	ndev = kunit_kzalloc(test, ALIGN(sizeof(*ndev), NETDEV_ALIGN) + sizeof(*ifp),
+			     GFP_KERNEL);
+	dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, wiphy);
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	KUNIT_ASSERT_NOT_NULL(test, vif);
+	KUNIT_ASSERT_NOT_NULL(test, bus_if);
+	KUNIT_ASSERT_NOT_NULL(test, ndev);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+
+	dev_set_drvdata(dev, &state);
+	bus_if->dev = dev;
+	bus_if->ops = &bus_ops;
+	bus_if->state = BRCMF_BUS_DOWN;
+
+	drvr = wiphy_priv(wiphy);
+	mutex_init(&drvr->proto_block);
+	drvr->bus_if = bus_if;
+	drvr->proto = &proto;
+	drvr->config = cfg;
+
+	ifp = netdev_priv(ndev);
+	ifp->drvr = drvr;
+	ifp->vif = vif;
+	ifp->ndev = ndev;
+	drvr->if2bss[0] = 0;
+	drvr->iflist[0] = ifp;
+	set_bit(BRCMF_VIF_STATUS_READY, &vif->sme_state);
+
+	cfg->wiphy = wiphy;
+	cfg->pub = drvr;
+	INIT_LIST_HEAD(&cfg->vif_list);
+	list_add(&vif->list, &cfg->vif_list);
+	INIT_DEFERRABLE_WORK(&cfg->ps_nap.work, brcmf_suspend_test_noop);
+	mutex_init(&cfg->ps_nap.lock);
+
+	/* With bus down, WoWLAN must be refused without firmware commands. */
+	set_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_suspend(wiphy, &wowl), 1);
+	KUNIT_EXPECT_EQ(test, state.wowl_calls, 1);
+	KUNIT_EXPECT_FALSE(test, state.wowl_enabled);
+	KUNIT_EXPECT_EQ(test, state.dcmd_calls, 0);
+	KUNIT_EXPECT_EQ(test, cfg->scan_status, 0UL);
+	KUNIT_EXPECT_FALSE(test, cfg->suspended);
+
+	/* The non-WoWLAN pass succeeds without touching dead firmware. */
+	KUNIT_EXPECT_EQ(test, brcmf_cfg80211_suspend(wiphy, NULL), 0);
+	KUNIT_EXPECT_EQ(test, state.wowl_calls, 2);
+	KUNIT_EXPECT_FALSE(test, state.wowl_enabled);
+	KUNIT_EXPECT_EQ(test, state.dcmd_calls, 0);
+	KUNIT_EXPECT_TRUE(test, cfg->suspended);
+}
+
+static struct kunit_case brcmf_suspend_cases[] = {
+	KUNIT_CASE(brcmf_cfg80211_suspend_bus_down_test),
+	{}
+};
+
+static struct kunit_suite brcmf_suspend_suite = {
+	.name = "brcmfmac-suspend",
+	.test_cases = brcmf_suspend_cases,
+};
+
+kunit_test_suite(brcmf_suspend_suite);
+#endif
