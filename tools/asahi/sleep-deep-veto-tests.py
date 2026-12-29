@@ -13,6 +13,10 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sleep_test_utils import function, structure  # noqa: E402
 
+# What a GP PCIe SoC's probe logs, then records, when a table is missing.
+GP_WARNED = 'deep sleep becomes s2idle\\n");'
+GP_UNSET = GP_WARNED + "\n\t\ts->gp_pcie_undescribed = true;"
+
 MUTATIONS = {
     # The PM core takes deep sleep whatever the platform says.
     "core-ignores-veto": ("pm_suspend", "state = PM_SUSPEND_TO_IDLE;", ";"),
@@ -43,6 +47,14 @@ MUTATIONS = {
     "pmp-stopped-ignored": ("t8103_pmp_sleep_error", "? 0 : -EIO", "? 0 : 0"),
     # A port whose PCIe functions can't be removed doesn't say so.
     "acio-silent": ("apple_cio_deep_vetoed", "return ret;", "return false;"),
+    # No GP PCIe tables: only .begin refuses, after the freeze, and the whole sleep fails.
+    "gp-tables-ignored": (
+        "apple_sleep_deep_vetoed", "if (s->gp_pcie_undescribed) {", "if (false) {"
+    ),
+    # The M3 Max's probe no longer records missing GP PCIe tables.
+    "t6031-gp-unset": ("t6031_gp_map", GP_UNSET, GP_WARNED),
+    # The M3 Pro's probe no longer records missing GP PCIe tables.
+    "t6030-gp-unset": ("t6030_gp_map", GP_UNSET, GP_WARNED),
 }
 
 parser = argparse.ArgumentParser()
@@ -54,6 +66,8 @@ root = Path(__file__).resolve().parents[2]
 sleep = (root / "drivers/soc/apple/sleep.c").read_text()
 sleep_t6040 = (root / "drivers/soc/apple/sleep-t6040.h").read_text()
 sleep_t8103 = (root / "drivers/soc/apple/sleep-t8103.h").read_text()
+sleep_t6030 = (root / "drivers/soc/apple/sleep-t6030.h").read_text()
+sleep_t6031 = (root / "drivers/soc/apple/sleep-t6031.h").read_text()
 pm_shim = (root / "drivers/soc/apple/pm_shim.c").read_text()
 core = (root / "kernel/power/suspend.c").read_text()
 acio = (root / "drivers/thunderbolt/apple.c").read_text()
@@ -92,7 +106,11 @@ for name in ("t8103_pmp_sleep_error", "t8103_pmp_deep_vetoed"):
 
 assert "devm_apple_sleep_deep_veto(dev, t8103_pmp_deep_vetoed)" in function(pmp, "t8103_pmp_probe")
 # Read for what they must contain, not built.
-static = {"apple_sleep_probe": function(sleep, "apple_sleep_probe")}
+static = {
+    "apple_sleep_probe": function(sleep, "apple_sleep_probe"),
+    "t6030_gp_map": function(sleep_t6030, "t6030_gp_map"),
+    "t6031_gp_map": function(sleep_t6031, "t6031_gp_map"),
+}
 
 if args.mutation:
     name, old, new = MUTATIONS[args.mutation]
@@ -113,6 +131,14 @@ check(
     "s->sep_gated = apple_sleep_gates_sep(s->soc);" in static["apple_sleep_probe"],
     "apple_sleep_probe() doesn't set sep_gated",
 )
+
+# Each GP PCIe SoC records at probe that a table is missing: the veto reads only that.
+for name in ("t6030_gp_map", "t6031_gp_map"):
+    after = static[name].partition(GP_WARNED)[2]
+    check(
+        re.match(r"\s*s->gp_pcie_undescribed = true;", after),
+        f"{name}() doesn't record missing GP PCIe tables",
+    )
 
 # T8103 (M1) is covered through its gate list, not require_enclave.
 t8103_gates = re.search(

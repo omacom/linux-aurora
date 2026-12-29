@@ -1867,8 +1867,8 @@ static void t6030_gp_map(struct apple_sleep *s)
 	/*
 	 * The PHY, PLL and clock values the wake programs are the ADT's, as on every other
 	 * Apple PCIe block: the loader copies /arm-io/apcie's tables onto the host. Without
-	 * all six, apple_sleep_undescribed() keeps s2idle the default and a deep sleep is
-	 * refused, since the GP ports couldn't train after it.
+	 * all six, apple_sleep_undescribed() keeps s2idle the default and a deep sleep
+	 * request goes to s2idle, since the GP ports couldn't train after it.
 	 */
 	t6030.gp_axi2af_t = apple_sleep_apcie_tunable(s, host, "axi2af", "apple,tunable-axi2af");
 	t6030.gp_cio3pll_t = apple_sleep_apcie_tunable(s, host, "cio3pll", "apple,tunable-cio3pll");
@@ -1882,7 +1882,7 @@ static void t6030_gp_map(struct apple_sleep *s)
 	    !t6030.gp_phy_t || !t6030.gp_phy_ip_pll_t || !t6030.gp_phy_ip_lanes_t ||
 	    !t6030.gp_phy_block || !t6030.gp_rc || !t6030.gp_phy_common || !t6030.gp_cio3pll ||
 	    !t6030.gp_phy || !t6030.gp_phy_ip || !t6030.gp_clkgen || !t6030.gp_axi2af) {
-		dev_warn(s->dev, "T6030: no GP PCIe tunables from the loader, deep sleep refused\n");
+		dev_warn(s->dev, "T6030: no GP PCIe tunables from the loader, deep sleep becomes s2idle\n");
 		s->gp_pcie_undescribed = true;
 	}
 
