@@ -75,6 +75,12 @@
 
 &hpm5 {
 	apple,sleep-ssps;
+	/*
+	 * On 13.5 each deep sleep tried with a MagSafe charger in and the battery
+	 * full ended after about 3 s with a USB-C_plug wake. On J415 the same
+	 * wake came with its MagSafe charger gone.
+	 */
+	apple,charger-lost-in-deep-sleep;
 };
 
 /*
