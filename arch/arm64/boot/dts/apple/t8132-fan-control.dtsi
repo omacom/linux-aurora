@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/* Guard the fan with the same die keys as the T8132 SoC zone. */
+
+&smc_hwmon {
+	apple,pmp = <&pmp>;
+	apple,fan-guard-keys = "Te05", "Te09", "Te0H", "Te0S", "Tp01",
+			       "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y",
+			       "Tp0b", "Tp0e", "Tp1B", "Tp1F", "Tp1R";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
+
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+};

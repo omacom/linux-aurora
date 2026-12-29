@@ -159,10 +159,11 @@
 
 	/*
 	 * The T6050 SMC spells the fan mode key F0md, as on J714s, J716s, K116s
-	 * and J775d. No apple,fan-manual-control: the SMC drives the fan.
+	 * and J775d.
 	 */
 	fan-f0ac {
 		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
 	};
 };
 

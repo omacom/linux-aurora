@@ -827,6 +827,9 @@
 				compatible = "apple,smc-hwmon";
 				apple,discover-temperatures;
 				apple,soc-die-keys = "TCMb";
+				apple,fan-guard-keys = "TCMb";
+				apple,fan-guard-millicelsius = <100000>;
+				apple,fan-guard-hysteresis-millicelsius = <10000>;
 				apple,soc-die-passive-millicelsius = <100000>;
 				apple,soc-die-hot-millicelsius = <110000>;
 				apple,thermal-pressure-key = "mTPL";
@@ -858,6 +861,7 @@
 					apple,fan-maximum = "F0Mx";
 					apple,fan-target = "F0Tg";
 					apple,fan-mode = "F0md";
+					apple,fan-manual-control;
 				};
 
 				fan-f1ac {
@@ -867,6 +871,7 @@
 					apple,fan-maximum = "F1Mx";
 					apple,fan-target = "F1Tg";
 					apple,fan-mode = "F1md";
+					apple,fan-manual-control;
 				};
 			};
 

@@ -478,6 +478,16 @@
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
+&smc_hwmon {
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
+
 /* Panel control remains firmware-owned until the host transport is supported. */
 &spi4 {
 	tcon: panel-controller@0 {

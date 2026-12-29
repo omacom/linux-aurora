@@ -217,6 +217,14 @@
 	 */
 	apple,soc-die-passive-millicelsius = <100000>;
 	apple,soc-die-hot-millicelsius = <110000>;
+	apple,fan-guard-keys = "Te05", "Te0L", "Te0P", "Te0S", "Tp0V",
+			       "Tp0b", "Tp1J", "Tp1R", "Tp0h", "Tp0n",
+			       "Tp2A", "Tp2I", "Tp2Q", "Tp2Y", "Tp34",
+			       "Tp3C", "Tf04", "Tf09", "Tf14", "Tf18",
+			       "Tf19", "Tf1A", "Tf1B", "Tf24", "Tf28",
+			       "Tf29", "Tf2A", "Tf2B", "Tf34", "Tf44";
+	apple,fan-guard-millicelsius = <100000>;
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
 	apple,thermal-pressure-key = "mTPL";
 };
 

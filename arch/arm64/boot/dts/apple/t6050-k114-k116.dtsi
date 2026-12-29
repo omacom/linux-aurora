@@ -302,7 +302,7 @@
  *
  * The four boards' ADTs carry the same SMC node; all four are dual-fan
  * MacBook Pros like J714s and J716s. The T6050 SMC spells the fan mode keys
- * F0md/F1md and drives the fans itself (no apple,fan-manual-control). The
+ * F0md/F1md. The
  * keys are read on K116s; on K114c, K114s and K116c they are assumed the same.
  */
 #include "hwmon-common.dtsi"
@@ -317,9 +317,11 @@
 	/delete-node/ temperature-tw0p;
 	fan-f0ac {
 		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
 	};
 	fan-f1ac {
 		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
 	};
 };
 

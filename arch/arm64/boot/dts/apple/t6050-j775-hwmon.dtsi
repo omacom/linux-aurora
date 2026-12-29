@@ -24,15 +24,16 @@
  * The Studio's SMC has F0Ac/F0Mn/F0Mx/F0Tg and F1*, but its mode keys are F0md/F1md (ui8, flags 0xd0:
  * readable, writable, a function key), not the F0Md/F1Md the dtsi names. With the dtsi's names
  * each fan loses its mode key, and with it kernel control. With the real keys the fans can be set by the kernel's
- * thermal policy (the M5 GPU governor, through macsmc_hwmon_fans_request()). No
- * apple,fan-manual-control: userspace still only reads them.
+ * thermal policy (the M5 GPU governor, through macsmc_hwmon_fans_request()).
  */
 &smc_hwmon {
 	fan-f0ac {
 		apple,fan-mode = "F0md";
+		apple,fan-manual-control;
 	};
 
 	fan-f1ac {
 		apple,fan-mode = "F1md";
+		apple,fan-manual-control;
 	};
 };

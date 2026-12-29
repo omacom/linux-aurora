@@ -733,6 +733,7 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-mini.dtsi"
+#include "t8132-fan-control.dtsi"
 #include "t8132-j773g-hwmon-rails.dtsi"
 
 /*

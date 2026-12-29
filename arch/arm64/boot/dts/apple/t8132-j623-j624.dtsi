@@ -80,6 +80,13 @@
 
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
+#include "t8132-fan-control.dtsi"
+
+&smc_hwmon {
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
 
 &avd_dart {
 	status = "okay";
