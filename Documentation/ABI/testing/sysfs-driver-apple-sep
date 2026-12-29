@@ -392,9 +392,10 @@ Description:
 				this boot's legacy installation has saved
 				and returned a successful guarded match.
 		legacy		A valid persisted keybag and a complete
-				older list with its spent marker and one
-				or more usable pins exist. Their creation
-				provenance is unknown. A real verification
+				pinned list from an earlier driver or a
+				previously finished setup (for example
+				after a Touch ID reset) with one or more
+				usable pins exist. A real verification
 				can establish usability for this boot.
 		unverified	A guard runs with its list loaded and has
 				refused nothing yet, on a warm-attach Mac

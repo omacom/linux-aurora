@@ -1148,7 +1148,7 @@ impl<F: ListFile> Guard<F> {
             KeybagEvidence::Unknown
         } else if self.setup_uuid.as_ref() == Some(uuid) {
             KeybagEvidence::Committed
-        } else if self.legacy_setup && self.pinned[0].is_some() {
+        } else if (self.legacy_setup || self.setup_uuid.is_some()) && self.pinned[0].is_some() {
             KeybagEvidence::Legacy
         } else {
             KeybagEvidence::Unknown
@@ -2864,6 +2864,62 @@ mod tests {
         assert_eq!(guard.check(&pinned, false), Err(EPERM));
         assert_eq!(guard.open_first_setup(), Ok(false));
         assert_eq!(write(&mut guard, &other), Err(EPERM));
+        Ok(())
+    }
+
+    #[test]
+    fn reset_after_finished_setup_is_legacy_not_blocked() -> Result<()> {
+        const BAG2: [u8; 16] = [0x22; 16];
+        for setup in [Setup::PinOne, Setup::PinJ313] {
+            let bytes = RefCell::new(KVec::new());
+            let pinned = session(1);
+            {
+                let mut first = pinning(1, &[pinned], &bytes, setup)?;
+                assert_eq!(first.open_first_setup(), Ok(true));
+                first.note_read(&pinned);
+                assert_eq!(write(&mut first, &pinned), Ok(()));
+                first.end_copy();
+                assert_eq!(first.commit_keybag(&BAG, true), Ok(true));
+                assert_eq!(first.keybag_evidence(&BAG), KeybagEvidence::Committed);
+            }
+            // After --reset-touchid, the keybag is replaced with BAG2 while the
+            // non-empty pin list stays on disk with setup_uuid == Some(BAG).
+            let mut after = pinning(1, &[pinned], &bytes, setup)?;
+            assert_eq!(after.open_first_setup(), Ok(false));
+            assert_eq!(after.commit_keybag(&BAG2, true), Ok(false));
+            assert_eq!(after.keybag_evidence(&BAG2), KeybagEvidence::Legacy);
+            assert_eq!(
+                MatchFacts {
+                    xart_writable: true,
+                    cold: true,
+                    keybag: after.keybag_evidence(&BAG2),
+                    guard: Some((1, true)),
+                }
+                .matching(),
+                Matching::Legacy
+            );
+        }
+        // An interrupted first setup never committed a keybag UUID and stays blocked.
+        let interrupted_bytes = RefCell::new(KVec::new());
+        let pinned = session(1);
+        {
+            let mut interrupted = pinning(1, &[pinned], &interrupted_bytes, Setup::PinOne)?;
+            assert_eq!(interrupted.open_first_setup(), Ok(true));
+            interrupted.note_read(&pinned);
+            assert_eq!(write(&mut interrupted, &pinned), Ok(()));
+        }
+        let reloaded = pinning(1, &[pinned], &interrupted_bytes, Setup::PinOne)?;
+        assert_eq!(reloaded.keybag_evidence(&BAG2), KeybagEvidence::Unknown);
+        assert_eq!(
+            MatchFacts {
+                xart_writable: true,
+                cold: true,
+                keybag: reloaded.keybag_evidence(&BAG2),
+                guard: Some((1, true)),
+            }
+            .matching(),
+            Matching::Blocked
+        );
         Ok(())
     }
 
