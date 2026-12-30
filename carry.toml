@@ -415,3 +415,17 @@ commit = "3f4337c1197e895434bccbff6b3feffc28a24353"
 commits = ["3f4337c1197e895434bccbff6b3feffc28a24353"]
 why = "M3 family: after the compute stamp was renumbered (about every 4 million computes) waits on the first new computes passed at once; on an M3 Max the GPU faulted 1 ms after one and the desktop session was lost"
 note = "merged to main as 83321ec5fe41, after rtb-1; applied as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8004"
+commit = "7c020572665e4ea24cbd4fec17abe5b9733f1841"
+commits = ["7c020572665e4ea24cbd4fec17abe5b9733f1841"]
+why = "All Apple Silicon Macs: default schedutil busy_boost_us to 1000 us on frequency-invariant fast-switching CPUs so short interactive bursts (page loads, browser frames) ramp in a few ms instead of ~100 ms"
+note = "cherry-pick of c75626e4df92 (merged to main as 5453a0d1913b, after rtb-1) onto rtb-1 eaa4888ea110; applied as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8072"
+commit = "e6eee56c4dfbf954e1497d8c7cbd3ccda32cf24e"
+commits = ["e6eee56c4dfbf954e1497d8c7cbd3ccda32cf24e"]
+why = "Base M4 Macs (T8132: J604, J713, J715, J773g, J623, J624): describe 90 us CPU OPP transition latency in t8132.dtsi so schedutil rate_limit_us drops from 6000 us to 135 us. The driver also uses this latency to schedule the first retry of a busy transition and to prevent cluster parking when the CPU latency limit is lower"
+note = "cherry-pick of f89448f778a4 (merged to main as e9b87a69da4a, after rtb-1) onto rtb-1 eaa4888ea110; applied as is; drops at the sync that brings it in"
