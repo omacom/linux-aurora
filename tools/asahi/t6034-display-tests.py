@@ -36,6 +36,22 @@ def check_tree(dtc, directory, soc, suffix, size):
     for label in ('dcp', 'display', 'pmp'):
         assert values(node(label), 'status') == ['disabled'], (name, label)
     assert values(node('dcp') + '/panel', 'compatible')[0] == f'apple,panel-j{size}'
+    # The JPEG fabric request is a SOC-DEV-DVFS vote: only the T6031 report
+    # layout has that range. On T6034 the engines keep their PMGR domain alone.
+    def cells(path, prop):
+        return [int(v) for v in subprocess.check_output(['fdtget', '-tu', dtb, path, prop], text=True).split()]
+
+    ps_jpg = cells(node('ps_jpg'), 'phandle')
+    report_jpg = node('pmp_report_jpg')
+    for engine in ('jpeg0', 'jpeg1'):
+        domains = cells(node(engine), 'power-domains')
+        if soc == 't6034':
+            assert domains == ps_jpg, (name, engine, domains)
+        else:
+            assert domains == ps_jpg + cells(report_jpg, 'phandle'), (name, engine, domains)
+    report_status = subprocess.run(['fdtget', '-ts', dtb, report_jpg, 'status'],
+                                   capture_output=True, text=True).stdout.split()
+    assert report_status == (['disabled'] if soc == 't6034' else []), (name, report_status)
     print(name, 'display and PMP topology: PASS')
 
 
