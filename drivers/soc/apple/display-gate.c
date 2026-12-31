@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple internal display enable gate (T6030, T6031, T8122 and T6041)
+ * Apple internal display enable gate (T6030, T6031, T6034, T8122 and T6041)
  *
  * The T6030 device tree describes the internal display (the DCP, its
  * mailbox, the two display DARTs and the display subsystem) with every node
@@ -330,6 +330,32 @@ static const struct gate_soc gate_t6031 __initconst = {
 	.fw_uuids = "t6031-fw-uuids",
 };
 
+/*
+ * T6034 uses the T6031 power states and the 14.x PMP image. Both panel sizes
+ * use the T6034 handoff. There is no external display or 27.2 admission here.
+ */
+static const struct gate_soc gate_t6034 __initconst = {
+	.machine = "apple,t6034",
+	.prefix = "apple-t6034-display: ",
+	.name = "T6034",
+	.dcp_compat = "apple,t6034-dcp",
+	.display_compat = "apple,t6034-display-subsystem",
+	.marker = "apple,t6034-handoff",
+	.pwrstate_compat = "apple,t6031-pmgr-pwrstate",
+	.dcp_full_name = "dcp@386c00000",
+	.pmp_values = "t6034-pmp",
+	.pmp_uuid = gate_t6031_pmp_uuid,
+	.report_compat = "apple,t6034-pmp-v2-report",
+	.disp_entry = "report@10",
+	.reuse_pmp = true,
+	.pmp_compat = "apple,t6034-pmp-v2",
+	.ans_entry = "report@21",
+	.ps_chain = { PMP_PS_DISP_FE, PMP_PS_DISP_CPU, PMP_PS_DISP_SYS },
+	.pmp_ps_any_pmgr = true,
+	.describe = true,
+	.fw_uuids = "t6034-fw-uuids",
+};
+
 static void __init gate_t6041_run(void);
 
 /*
@@ -383,6 +409,7 @@ static const struct gate_soc *const gate_socs[] __initconst = {
 	&gate_t6030,
 	&gate_t8122,
 	&gate_t6031,
+	&gate_t6034,
 	&gate_t6041,
 	&gate_t6041_max,
 	&gate_t8132,
