@@ -755,4 +755,50 @@ struct sep_fde_seal {
 #define SEP_BIO_FDE_SEAL   _IOWR(SEP_BIO_IOC_MAGIC, 0x38, struct sep_fde_seal)
 #define SEP_BIO_FDE_UNSEAL _IOWR(SEP_BIO_IOC_MAGIC, 0x39, struct sep_fde_seal)
 
+/*
+ * ML-DSA-87 (FIPS 204) keys created inside the SEP (SEP_KEY_FEATURE_MLDSA87).
+ * EXPERIMENTAL, not a stable ABI: offered only when apple_sep is loaded with
+ * mldsa87=1, and measured on a J715 (T8132) only.
+ *
+ * The private key stays in the enclave. SIGN takes the 64-byte external mu
+ * of FIPS 204, which the caller computes from public data:
+ *
+ *   mu = SHAKE256(SHAKE256(public_key, 64) || 0 || len(ctx) || ctx || M, 64)
+ *
+ * and returns the 4627-byte signature, which verifies as an ordinary (pure)
+ * ML-DSA-87 signature of M with context ctx. The enclave signs hedged: two
+ * signatures of one mu differ.
+ *
+ * CREATE flags: 0, or SEP_KEY_CREATE_BIOMETRY_CURRENT_SET for a key whose
+ * record carries the biometric access-control list. SIGN with such a key
+ * waits for a Touch ID match as SEP_KEY_SIGN does, with the same errors, and
+ * SEP_KEY_CANCEL ends the wait. The handle is opaque and differs from a
+ * P-256 handle; neither is accepted in place of the other.
+ */
+#define SEP_KEY_FEATURE_MLDSA87 0x100
+#define SEP_MLDSA87_PUBLIC_LEN  2592
+#define SEP_MLDSA87_SIG_LEN     4627
+#define SEP_MLDSA87_MU_LEN      64
+#define SEP_MLDSA87_HANDLE_MAX  4096
+
+struct sep_mldsa87_key {
+	__u32 flags;                               /* CREATE in: 0 or SEP_KEY_CREATE_BIOMETRY_CURRENT_SET; PUBLIC in: 0 */
+	__u32 handle_len;                          /* CREATE in: 0, out; PUBLIC in */
+	__u8  handle[SEP_MLDSA87_HANDLE_MAX];      /* CREATE out; PUBLIC in */
+	__u8  public_key[SEP_MLDSA87_PUBLIC_LEN];  /* out */
+};
+
+struct sep_mldsa87_sign {
+	__u32 flags;                               /* in: 0 */
+	__u32 handle_len;                          /* in */
+	__u8  handle[SEP_MLDSA87_HANDLE_MAX];      /* in */
+	__u8  mu[SEP_MLDSA87_MU_LEN];              /* in */
+	__u8  signature[SEP_MLDSA87_SIG_LEN];      /* out */
+	__u8  reserved[1];                         /* in: 0 */
+};
+
+#define SEP_MLDSA87_CREATE _IOWR(SEP_BIO_IOC_MAGIC, 0x49, struct sep_mldsa87_key)
+#define SEP_MLDSA87_PUBLIC _IOWR(SEP_BIO_IOC_MAGIC, 0x4a, struct sep_mldsa87_key)
+#define SEP_MLDSA87_SIGN   _IOWR(SEP_BIO_IOC_MAGIC, 0x4b, struct sep_mldsa87_sign)
+
 #endif /* _UAPI_LINUX_APPLE_SEP_H */

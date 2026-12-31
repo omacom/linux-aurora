@@ -190,6 +190,9 @@ pub(crate) fn touch_capture_wanted(key_wait: bool, key_ended: bool, bio_live: bo
 
 pub(crate) const MAGIC: u32 = 0xB1;
 
+#[path = "key_mldsa87.rs"]
+pub(crate) mod mldsa87;
+
 /// Handle header: `"SEPK"`, version, flags, reserved u16, blob length (LE u32).
 const HANDLE_MAGIC: &[u8; 4] = b"SEPK";
 const HANDLE_VERSION: u8 = 1;
@@ -1158,6 +1161,9 @@ pub(crate) enum TouchOp {
     Sign,
     /// The key exchange (`ock`) for the job's sealed blob, then the decrypt.
     Unseal,
+    /// `osgn` with an ML-DSA-87 key over the 64-byte external mu, which the
+    /// job carries in its sealed field (local experiment).
+    SignMu,
 }
 
 /// The one key operation a touch-gated `SIGN` or `UNSEAL` call may have the
@@ -1762,7 +1768,7 @@ impl SepData {
                 return;
             }
             let op: &[u8] = match job.op {
-                TouchOp::Sign => b"osgn",
+                TouchOp::Sign | TouchOp::SignMu => b"osgn",
                 TouchOp::Unseal => UNSEAL_ACL_OP,
             };
             (c, op)
@@ -1823,6 +1829,11 @@ impl SepData {
             (None, TouchOp::Unseal) => self.user_key_unseal(blob, sealed, acm),
             (Some(uid), TouchOp::Sign) => self.user_key_sign_in_bag(bag_user(uid)?, blob, digest, acm),
             (Some(uid), TouchOp::Unseal) => self.user_key_unseal_in_bag(bag_user(uid)?, blob, sealed, acm),
+            (None, TouchOp::SignMu) => {
+                let mu: &[u8; mldsa87::MU] = sealed.try_into().map_err(|_| EINVAL)?;
+                self.mldsa87_key_sign(blob, mu, acm)
+            }
+            (Some(_), TouchOp::SignMu) => Err(EOPNOTSUPP),
         }
     }
 
@@ -2649,6 +2660,9 @@ impl SepData {
         if cmd != IOC_INFO && cmd != IOC_CANCEL && self.key_context_failed.load(Relaxed) {
             return Err(EIO);
         }
+        if mldsa87::handles(cmd) {
+            return mldsa87::ioctl(self, cmd, UserPtr::from_addr(arg));
+        }
         let user = UserPtr::from_addr(arg);
         match read_request(cmd, arg)? {
             // Password keys live in per-user bags (see `userbag`).
@@ -2656,6 +2670,9 @@ impl SepData {
                 let mut info = info_for(self.profile.per_user_keybags());
                 if crate::key_device::contexts_supported(self) {
                     info.features |= FEATURE_CONTEXTS;
+                }
+                if mldsa87::supported(self) {
+                    info.features |= mldsa87::FEATURE;
                 }
                 write_user(user, &info)
             }

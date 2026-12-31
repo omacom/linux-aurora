@@ -243,6 +243,17 @@ impl SepData {
         secret: &[u8],
         acl: Option<&[u8]>,
     ) -> Option<KVec<u8>> {
+        self.sks_create_refkey_typed(handle, secret, acl, None)
+    }
+
+    /// As `sks_create_refkey`, with `kt` instead of the key store P-256 type.
+    fn sks_create_refkey_typed(
+        &self,
+        handle: crate::sks::KeyBagHandle,
+        secret: &[u8],
+        acl: Option<&[u8]>,
+        kt: Option<u32>,
+    ) -> Option<KVec<u8>> {
         let (protection_class, key_type) = match self.profile.key_store {
             // J313 accepted this non-class-F class and 13.5 EC key type for
             // creation, same-boot unseal, and post-reboot unseal. The exact
@@ -267,7 +278,7 @@ impl SepData {
             return None;
         }
 
-        self.sks_create_refkey_at(handle.value(), protection_class, key_type, acl)
+        self.sks_create_refkey_at(handle.value(), protection_class, kt.unwrap_or(key_type), acl)
     }
 
     /// The ref-key create itself, with `handle` as the outer key-bag handle:
@@ -315,6 +326,14 @@ impl SepData {
             cout.response.len()
         );
         if cout.reply.status != 0 {
+            if key_type == crate::key::mldsa87::KEY_TYPE {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: ML-DSA-87 ref-key create refused (status {}, class {})\n",
+                    cout.reply.status,
+                    protection_class
+                );
+            }
             return None;
         }
         let cbody = self.sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &cout)?;
@@ -663,7 +682,66 @@ impl SepData {
         Ok((blob, point))
     }
 
-    /// Test only (`key_selftest`): a ref-key under the designated user bag
+    /// A new enclave ML-DSA-87 ref-key under the identity key bag, with the
+    /// access-control list `acl` if one is given. The record must say key type 16 and carry a
+    /// 2592-byte public key, or it is refused.
+    pub(crate) fn mldsa87_key_create(&self, acl: Option<&[u8]>) -> Result<KVec<u8>> {
+        let kt = crate::key::mldsa87::KEY_TYPE;
+        let blob = self.with_identity_bag(|handle, secret| {
+            self.sks_create_refkey_typed(handle, secret, acl, Some(kt)).ok_or(EIO)
+        })?;
+        if Self::mldsa87_public(&blob).is_none() {
+            dev_warn_ratelimited!(
+                self.dev,
+                "sks: ML-DSA-87 create reply of {} bytes is not a key type 16 record with a 2592-byte public key\n",
+                blob.len()
+            );
+            return Err(EIO);
+        }
+        Ok(blob)
+    }
+
+    /// The public key in an ML-DSA-87 ref-key record; no enclave round trip.
+    pub(crate) fn mldsa87_public(blob: &[u8]) -> Option<&[u8]> {
+        let rk = crate::der::refkey_find(blob, b"rk")?;
+        // DER INTEGER 16.
+        if crate::der::refkey_find(rk, b"kt")? != [0x02, 0x01, 0x10] {
+            return None;
+        }
+        let public = crate::der::refkey_find(rk, b"pub").and_then(crate::der::octet_string_body)?;
+        (public.len() == crate::key::mldsa87::PUBLIC).then_some(public)
+    }
+
+    /// The enclave ML-DSA-87 signature for the external mu `mu` with the key
+    /// in `blob`. `EKEYREJECTED` when the enclave refuses, `EIO` for no reply
+    /// or one that is not an OCTET STRING of exactly 4627 bytes.
+    pub(crate) fn mldsa87_key_sign(
+        &self,
+        blob: &[u8],
+        mu: &[u8; 64],
+        acm: Option<&[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>,
+    ) -> Result<KVec<u8>> {
+        Self::mldsa87_public(blob).ok_or(EINVAL)?;
+        let reply = self.with_identity_bag(|handle, _secret| self.sks_refkey_sign(handle, blob, mu, acm))?;
+        // The reply exceeds the DER reader item bound, so it arrives whole.
+        let n = crate::key::mldsa87::SIGNATURE;
+        let sig = match reply.strip_prefix(&[0x04, 0x82, 0x12, 0x13]) {
+            Some(sig) if sig.len() == n => sig,
+            _ if reply.len() == n => &reply[..],
+            _ => {
+                dev_warn_ratelimited!(
+                    self.dev,
+                    "sks: ML-DSA-87 sign reply of {} bytes is not a 4627-byte signature\n",
+                    reply.len()
+                );
+                return Err(EIO);
+            }
+        };
+        let mut owned: KVec<u8> = KVec::new();
+        owned.extend_from_slice(sig, GFP_KERNEL)?;
+        Ok(owned)
+    }
+
     /// `user` (outer handle `-uid`), which the caller has unlocked. The key
     /// type follows the key store, as for identity-bag keys: the 13.5 store
     /// makes EC type 4 under a designated user bag as it does under the

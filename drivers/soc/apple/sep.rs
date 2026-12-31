@@ -4553,6 +4553,10 @@ module! {
             default: 0,
             description: "Opt-in xART opcode/status trace without payloads or key material",
         },
+        mldsa87: u8 {
+            default: 0,
+            description: "Experimental: 1 offers enclave ML-DSA-87 keys on /dev/sep-key (SEP_KEY_FEATURE_MLDSA87)",
+        },
         probe_owner_export: u8 {
             default: 0,
             description: "Opt-in J414s diagnostic: with zero live identities, select the system context and try saving the missing owner Catacomb",

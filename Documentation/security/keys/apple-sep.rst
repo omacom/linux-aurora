@@ -107,3 +107,19 @@ payload handling are in :file:`drivers/soc/apple/trusted_shim.c` and
 selection, and identity-bag recovery are in
 :file:`drivers/soc/apple/refkey.rs`; host identity persistence is in
 :file:`drivers/soc/apple/keybag.rs` and :file:`drivers/soc/apple/store_shim.c`.
+
+Experimental ML-DSA-87 keys
+===========================
+
+With ``apple_sep.mldsa87=1`` the ``/dev/sep-key`` device also offers ML-DSA-87
+(FIPS 204) signing keys created inside the enclave
+(``SEP_KEY_FEATURE_MLDSA87``, ``SEP_MLDSA87_CREATE``, ``SEP_MLDSA87_PUBLIC``
+and ``SEP_MLDSA87_SIGN`` in :file:`include/uapi/linux/apple-sep.h`). The key
+store takes the same reference-key create and sign operations as for P-256
+keys, with key type 16, and signs the 64-byte external mu that the caller
+computes from the public key, the context and the message. The interface is
+not stable. It has been run on a J715 (T8132) only: creation, signing with and
+without the biometric access-control list, verification of the signatures by
+an independent implementation, and a key surviving a reboot. Cancellation
+while waiting for a touch, suspend, and other boards have not been run.
+The code is in :file:`drivers/soc/apple/key_mldsa87.rs`.
