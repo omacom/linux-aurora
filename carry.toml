@@ -761,3 +761,9 @@ pr = "aurora-silicon/linux#7555"
 commit = "f23f102504339242c94529970e99f46f7a3b1add"
 commits = ["da71d5bc76b4f4dffd6b54b112f9880327a72545", "f23f102504339242c94529970e99f46f7a3b1add"]
 why = "Every Mac with a PMP: once the PMP firmware has crashed, a sleep becomes s2idle instead of being refused in the PM notifier, which left the Mac awake (in a closed bag too) and also refused s2idle where deep is the default; a crash during a dark wake is still caught in suspend_late"
+
+[[carry]]
+pr = "aurora-silicon/linux#8548"
+commit = "e60989ed7a67e9220f14f0011957535a1cbdf18e"
+commits = ["e60989ed7a67e9220f14f0011957535a1cbdf18e"]
+why = "Laptops with the SMC lid switch (macsmc-input): a lid event delayed from before the wake no longer overwrites the resynchronized lid state, a lid opened during a dark wake ends the re-sleep, and the sleep timestamp and an early lid-open survive .prepare and a dark re-sleep"
