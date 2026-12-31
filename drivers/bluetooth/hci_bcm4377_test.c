@@ -1205,6 +1205,17 @@ static void bcm4377_hci_close_needs_reset_locks_rings_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
 }
 
+/* A device that is gone must fail the probe, which takes only a negative value as failure. */
+static void bcm4377_init_cfg_absent_device_test(struct kunit *test)
+{
+	static const struct bcm4377_hw hw = { .has_bar0_core2_window2 = true };
+	struct bcm4377_test_ctx *ctx = test->priv;
+
+	ctx->bcm4377->hw = &hw;
+	ctx->pdev->error_state = pci_channel_io_perm_failure;
+	KUNIT_EXPECT_EQ(test, bcm4377_init_cfg(ctx->bcm4377), -ENODEV);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -1230,6 +1241,7 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_resume_recovery_unblock_and_sleep_finish_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_resets_msgids_test),
 	KUNIT_CASE(bcm4377_hci_close_needs_reset_locks_rings_test),
+	KUNIT_CASE(bcm4377_init_cfg_absent_device_test),
 	{}
 };
 
