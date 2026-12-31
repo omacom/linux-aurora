@@ -755,3 +755,10 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#5945"
+commit = "7737f925c687cb1ffe401c4415e72e357a7c7350"
+commits = ["0ba3372ccaaca47e63702937a086b9dc527dfc1c", "7737f925c687cb1ffe401c4415e72e357a7c7350"]
+why = "M1 (T8103) on the macOS 13.5 (22G74) OS firmware stub: apple-ave fails probe with -EINVAL on TEXT 0xcc000 / DATA 0x128000, leaving hardware H.264/HEVC encoding unavailable and the venc power domains stuck in sync_state() pending"
+note = "7.3 backport of 4e36c5b9fbcd (keeps rtb-1 Kconfig T6030/T6031 wording and T6020/T6021 layout CRCs alongside T8103_22G74) and 9d3222b877fc (merged to main in 7dca031ebca2); drops at the sync that brings #5945 in"
