@@ -945,6 +945,13 @@ why = "Every Mac with Bluetooth: updating an advertising instance re-initialized
 upstream = "upstream Bluetooth commit a7c5c18b7cc3 (Cen Zhang); not in rtb-1 or #7789; drops at the sync that brings it in"
 
 [[carry]]
+pr = "aurora-silicon/linux#8581"
+commit = "4f3b7449fe2c9ebe16ddfcd048d5bfc34edbfe4d"
+commits = ["4f3b7449fe2c9ebe16ddfcd048d5bfc34edbfe4d"]
+why = "M3 Pro and Max, J575d and J775c, whose only RTC is the SMC's: with its offset unset every suspend with an alarm timer pending failed (omacom/linux-aurora#718); the kernel now stores the time in rtc0 once NTP has synced (CONFIG_RTC_SYSTOHC), as hwclock --systohc did"
+note = "only #8581's config commit; not its PMU RTC zero-offset guard (8886e8d43a54), which would give every Mac whose alarm timer uses the PMU RTC the same failure while its offset is unset, nor its rtc0 aliases (8f10c2ad15a8); before the first NTP sync the failure remains"
+
+[[carry]]
 pr = "aurora-silicon/linux#7028"
 commit = "a5065bf588ec75d221f93d8f54aa0cef536e89ae"
 commits = ["2cc51da6c442c006fa2d50d33d844b90fc3c0117", "a5065bf588ec75d221f93d8f54aa0cef536e89ae"]
