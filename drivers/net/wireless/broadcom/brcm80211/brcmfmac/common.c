@@ -52,6 +52,34 @@ int brcmf_awdl_trace;
 module_param_named(awdl_trace, brcmf_awdl_trace, int, 0644);
 MODULE_PARM_DESC(awdl_trace, "Log AWDL tx completions");
 
+unsigned int brcmf_awdl_txs_stats[BRCMF_AWDL_TXS_NSTATS];
+module_param_array_named(awdl_txs_stats, brcmf_awdl_txs_stats, uint, NULL,
+			 0444);
+MODULE_PARM_DESC(awdl_txs_stats, "AWDL unicast completions by tx_status 0 to 14, then any other");
+
+static int brcmf_awdl_hold_ms_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, BRCMF_AWDL_HOLD_MS_MAX);
+}
+
+static const struct kernel_param_ops brcmf_awdl_hold_ms_ops = {
+	.set = brcmf_awdl_hold_ms_set,
+	.get = param_get_uint,
+};
+
+/* The firmware drops AWDL unicast it cannot send before its radio leaves the
+ * peer's channel, and reports it. 0 leaves such a frame dropped.
+ */
+unsigned int brcmf_awdl_hold_ms = 600;
+module_param_cb(awdl_hold_ms, &brcmf_awdl_hold_ms_ops, &brcmf_awdl_hold_ms,
+		0644);
+MODULE_PARM_DESC(awdl_hold_ms, "Hold an AWDL unicast ring at its first dropped frame for up to this many ms and resubmit the dropped frames in order (default 600, 0: off)");
+
+unsigned int brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_NSTATS];
+module_param_array_named(awdl_hold_stats, brcmf_awdl_hold_stats, uint, NULL,
+			 0444);
+MODULE_PARM_DESC(awdl_hold_stats, "Holds started, ended by a probe's ack, ended by the budget, ended otherwise; probes posted, dropped, not posted; frames parked, reinserted, late drops reinserted without a hold; largest parked list; drops refused a hold; held frames freed; hold lengths x5 in ms (up to 32, 64, 128, 256, more)");
+
 static int brcmf_p2p_enable;
 module_param_named(p2pon, brcmf_p2p_enable, int, 0);
 MODULE_PARM_DESC(p2pon, "Enable legacy p2p management functionality");

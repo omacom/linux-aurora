@@ -102,6 +102,16 @@
 
 #define BRCMF_MAX_TXSTATUS_WAIT_RETRIES		10
 
+#define BRCMF_MSGBUF_TXS_FW_DROPPED		7
+#define BRCMF_MSGBUF_HOLD_PROBE_DELAY		msecs_to_jiffies(20)
+#define BRCMF_MSGBUF_HOLD_MAX_PARKED		1024
+/* Most frames posted and not completed on a ring that can be held. */
+#define BRCMF_MSGBUF_HOLD_CAP			64
+/* One more than Ethernet, the AWDL wrapper, IPv6 and the longest TCP header:
+ * every bare ACK is under it.
+ */
+#define BRCMF_MSGBUF_HOLD_MIN_LEN		131
+
 struct msgbuf_common_hdr {
 	u8				msgtype;
 	u8				ifidx;
@@ -343,7 +353,96 @@ struct brcmf_msgbuf {
 	struct work_struct flowring_work;
 	spinlock_t flowring_work_lock;
 	struct list_head work_queue;
+
+	/* hold_lock also covers the next three fields and arming the work. */
+	spinlock_t hold_lock;
+	struct delayed_work hold_dwork;
+	bool hold_stopped;
+	DECLARE_BITMAP(hold_closed_ifs, BRCMF_MAX_IFS);
+	u32 hold_epoch[BRCMF_MAX_IFS];
+
+	struct brcmf_msgbuf_hold *holds;
+	/* Frames parked on all holds; under hold_lock. */
+	u32 hold_parked;
 };
+
+/* One ring's hold: the frames the firmware dropped, in the order first posted. */
+struct brcmf_msgbuf_hold {
+	/* Under hold_lock; held is also read under the commonring lock. */
+	struct sk_buff_head parked;
+	unsigned long first;
+	unsigned long due;
+	u32 gen;
+	u16 count;
+	u8 ifidx;
+	bool held;
+	bool probing;
+	bool resuming;
+	/* The last hold ended without an acknowledged probe. */
+	bool lapsed;
+
+	/* Under the ring's commonring lock. */
+	u32 post_gen;
+	u32 seq;
+	bool unicast;
+};
+
+/* Where the host queued a frame, in skb->cb, to put it back there. */
+struct brcmf_msgbuf_hold_cb {
+	u32 gen;
+	u32 epoch;
+	u32 seq;
+	u16 flowid;
+	u16 holdcnt;
+	u8 ifidx;
+	u8 tries;
+	u8 awdl:1;
+	u8 hold:1;
+	u8 probe:1;
+};
+
+static struct brcmf_msgbuf_hold_cb *brcmf_msgbuf_rq(struct sk_buff *skb)
+{
+	BUILD_BUG_ON(sizeof(struct brcmf_msgbuf_hold_cb) > sizeof(skb->cb));
+	return (struct brcmf_msgbuf_hold_cb *)skb->cb;
+}
+
+static bool brcmf_msgbuf_hold_on(void)
+{
+	return READ_ONCE(brcmf_awdl_hold_ms) > 0;
+}
+
+/* 0 for a ring that is not capped. */
+static u32 brcmf_msgbuf_hold_cap(const struct brcmf_msgbuf_hold *hold)
+{
+	if (!READ_ONCE(hold->unicast) || !brcmf_msgbuf_hold_on())
+		return 0;
+	return BRCMF_MSGBUF_HOLD_CAP;
+}
+
+/* False for a parked frame that is off, or older than its interface's last close. */
+static bool brcmf_msgbuf_hold_live(struct brcmf_msgbuf *msgbuf,
+				   struct sk_buff *skb)
+{
+	struct brcmf_msgbuf_hold_cb *rq = brcmf_msgbuf_rq(skb);
+
+	return brcmf_msgbuf_hold_on() && !READ_ONCE(msgbuf->tx_suspended) &&
+	       rq->epoch == READ_ONCE(msgbuf->hold_epoch[rq->ifidx]);
+}
+
+/* True for a queued frame that is not to be posted: one a hold has had that is
+ * no longer live, or an AWDL frame queued before its interface's last close.
+ */
+static bool brcmf_msgbuf_hold_stale(struct brcmf_msgbuf *msgbuf,
+				    struct sk_buff *skb)
+{
+	struct brcmf_msgbuf_hold_cb *rq = brcmf_msgbuf_rq(skb);
+
+	if (rq->hold)
+		return !brcmf_msgbuf_hold_live(msgbuf, skb);
+	return rq->awdl && brcmf_msgbuf_hold_on() &&
+	       rq->epoch != READ_ONCE(msgbuf->hold_epoch[rq->ifidx]);
+}
 
 /*
  * pktid->allocated: a slot is claimed (FREE -> RESERVED) before its fields
@@ -1203,19 +1302,94 @@ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
 }
 
 
+/* Post one frame to its ring, whose commonring lock the caller holds.
+ * 0: posted, the caller completes the write. -EAGAIN: not posted, the frame
+ * is still the caller's. -EMSGSIZE: finalized here.
+ */
+static int brcmf_msgbuf_txflow_post(struct brcmf_msgbuf *msgbuf, u16 flowid,
+				    struct brcmf_commonring *commonring,
+				    struct sk_buff *skb)
+{
+	struct brcmf_flowring *flow = msgbuf->flow;
+	struct brcmf_pub *drvr = msgbuf->drvr;
+	struct brcmf_msgbuf_hold_cb *rq = brcmf_msgbuf_rq(skb);
+	struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+	struct msgbuf_tx_msghdr *tx_msghdr;
+	dma_addr_t physaddr;
+	void *ret_ptr;
+	u64 address;
+	u32 pktid;
+	u8 ifidx;
+	int ret;
+
+	skb_orphan(skb);
+	if (hold->post_gen != flow->rings[flowid]->gen) {
+		hold->seq = 0;
+		WRITE_ONCE(hold->unicast, false);
+		hold->post_gen = flow->rings[flowid]->gen;
+	}
+	if (!rq->tries)
+		rq->seq = hold->seq++;
+	rq->flowid = flowid;
+	rq->gen = flow->rings[flowid]->gen;
+	rq->ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+	rq->holdcnt = READ_ONCE(hold->count);
+	ret = brcmf_msgbuf_alloc_tx_pktid(msgbuf->tx_pktids, &msgbuf->tx_pool,
+					  skb, ETH_HLEN, &physaddr, &pktid);
+	if (ret == -EMSGSIZE) {
+		bphy_err(drvr, "Frame of %u bytes too long to send\n",
+			 skb->len);
+		ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+		brcmf_txfinalize(brcmf_get_ifp(drvr, ifidx), skb, false);
+		return -EMSGSIZE;
+	}
+	if (ret) {
+		bphy_err(drvr, "No PKTID available !!\n");
+		return -EAGAIN;
+	}
+	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
+	if (!ret_ptr) {
+		/* Not posted: the slot is still RESERVED, skb is ours. */
+		brcmf_msgbuf_unclaim_tx_pktid(msgbuf->tx_pktids, pktid);
+		return -EAGAIN;
+	}
+
+	tx_msghdr = (struct msgbuf_tx_msghdr *)ret_ptr;
+
+	tx_msghdr->msg.msgtype = MSGBUF_TYPE_TX_POST;
+	tx_msghdr->msg.request_id = cpu_to_le32(pktid + 1);
+	tx_msghdr->msg.ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+	tx_msghdr->flags = BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3;
+	tx_msghdr->flags |= (skb->priority & 0x07) <<
+			    BRCMF_MSGBUF_PKT_FLAGS_PRIO_SHIFT;
+	tx_msghdr->seg_cnt = 1;
+	memcpy(tx_msghdr->txhdr, skb->data, ETH_HLEN);
+	tx_msghdr->data_len = cpu_to_le16(skb->len - ETH_HLEN);
+	address = (u64)physaddr;
+	tx_msghdr->data_buf_addr.high_addr = cpu_to_le32(address >> 32);
+	tx_msghdr->data_buf_addr.low_addr =
+		cpu_to_le32(address & 0xffffffff);
+	tx_msghdr->metadata_buf_len = 0;
+	tx_msghdr->metadata_buf_addr.high_addr = 0;
+	tx_msghdr->metadata_buf_addr.low_addr = 0;
+	if (rq->awdl && !is_multicast_ether_addr(skb->data))
+		WRITE_ONCE(hold->unicast, true);
+	atomic_inc(&commonring->outstanding_tx);
+	/* skb is not touched after this: a completion may free it. */
+	brcmf_msgbuf_post_tx_pktid(msgbuf->tx_pktids, pktid);
+	return 0;
+}
+
+
 static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 {
 	struct brcmf_flowring *flow = msgbuf->flow;
 	struct brcmf_pub *drvr = msgbuf->drvr;
+	struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
 	struct brcmf_commonring *commonring;
-	void *ret_ptr;
-	u32 count;
 	struct sk_buff *skb;
-	dma_addr_t physaddr;
-	u32 pktid;
-	struct msgbuf_tx_msghdr *tx_msghdr;
-	u64 address;
-	u8 ifidx;
+	u32 count;
+	u32 cap;
 	int ret;
 
 	commonring = msgbuf->flowrings[flowid];
@@ -1226,58 +1400,31 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
 
 	count = BRCMF_MSGBUF_TX_FLUSH_CNT2 - BRCMF_MSGBUF_TX_FLUSH_CNT1;
 	while (brcmf_flowring_qlen(flow, flowid)) {
+		/* Cleared only once the parked frames are back at the head: nothing passes them. */
+		if (READ_ONCE(hold->held))
+			break;
+		cap = brcmf_msgbuf_hold_cap(hold);
+		if (cap && atomic_read(&commonring->outstanding_tx) >= cap)
+			break;
 		skb = brcmf_flowring_dequeue(flow, flowid);
 		if (skb == NULL) {
 			bphy_err(drvr, "No SKB, but qlen %d\n",
 				 brcmf_flowring_qlen(flow, flowid));
 			break;
 		}
-		skb_orphan(skb);
-		ret = brcmf_msgbuf_alloc_tx_pktid(msgbuf->tx_pktids,
-						  &msgbuf->tx_pool, skb,
-						  ETH_HLEN, &physaddr, &pktid);
-		if (ret == -EMSGSIZE) {
-			bphy_err(drvr, "Frame of %u bytes too long to send\n",
-				 skb->len);
-			ifidx = brcmf_flowring_ifidx_get(flow, flowid);
-			brcmf_txfinalize(brcmf_get_ifp(drvr, ifidx), skb, false);
+		if (brcmf_msgbuf_hold_stale(msgbuf, skb)) {
+			brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_DROPPED]++;
+			brcmu_pkt_buf_free_skb(skb);
 			continue;
 		}
+		ret = brcmf_msgbuf_txflow_post(msgbuf, flowid, commonring, skb);
+		if (ret == -EMSGSIZE)
+			continue;
 		if (ret) {
-			brcmf_flowring_reinsert(flow, flowid, skb);
-			bphy_err(drvr, "No PKTID available !!\n");
-			break;
-		}
-		ret_ptr = brcmf_commonring_reserve_for_write(commonring);
-		if (!ret_ptr) {
-			/* Not posted: the slot is still RESERVED, skb is ours. */
-			brcmf_msgbuf_unclaim_tx_pktid(msgbuf->tx_pktids, pktid);
 			brcmf_flowring_reinsert(flow, flowid, skb);
 			break;
 		}
 		count++;
-
-		tx_msghdr = (struct msgbuf_tx_msghdr *)ret_ptr;
-
-		tx_msghdr->msg.msgtype = MSGBUF_TYPE_TX_POST;
-		tx_msghdr->msg.request_id = cpu_to_le32(pktid + 1);
-		tx_msghdr->msg.ifidx = brcmf_flowring_ifidx_get(flow, flowid);
-		tx_msghdr->flags = BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3;
-		tx_msghdr->flags |= (skb->priority & 0x07) <<
-				    BRCMF_MSGBUF_PKT_FLAGS_PRIO_SHIFT;
-		tx_msghdr->seg_cnt = 1;
-		memcpy(tx_msghdr->txhdr, skb->data, ETH_HLEN);
-		tx_msghdr->data_len = cpu_to_le16(skb->len - ETH_HLEN);
-		address = (u64)physaddr;
-		tx_msghdr->data_buf_addr.high_addr = cpu_to_le32(address >> 32);
-		tx_msghdr->data_buf_addr.low_addr =
-			cpu_to_le32(address & 0xffffffff);
-		tx_msghdr->metadata_buf_len = 0;
-		tx_msghdr->metadata_buf_addr.high_addr = 0;
-		tx_msghdr->metadata_buf_addr.low_addr = 0;
-		atomic_inc(&commonring->outstanding_tx);
-		/* skb is not touched after this: a completion may free it. */
-		brcmf_msgbuf_post_tx_pktid(msgbuf->tx_pktids, pktid);
 		if (count >= BRCMF_MSGBUF_TX_FLUSH_CNT2) {
 			brcmf_commonring_write_complete(commonring);
 			count = 0;
@@ -1320,16 +1467,406 @@ static int brcmf_msgbuf_schedule_txdata(struct brcmf_msgbuf *msgbuf, u32 flowid,
 }
 
 
+static void brcmf_msgbuf_hold_free(struct sk_buff_head *gone)
+{
+	struct sk_buff *skb;
+
+	while ((skb = __skb_dequeue(gone)))
+		brcmu_pkt_buf_free_skb(skb);
+}
+
+
+/* End a hold; under hold_lock. A drop stamped before this is a late one. */
+static void brcmf_msgbuf_hold_end(struct brcmf_msgbuf_hold *hold)
+{
+	WRITE_ONCE(hold->held, false);
+	hold->probing = false;
+	hold->resuming = false;
+	WRITE_ONCE(hold->count, hold->count + 1);
+}
+
+
+/* Serve one ring's hold: post its probe, put its frames back, or give them up.
+ * Lock order: the ring's commonring lock, then hold_lock, never the reverse.
+ */
+static void brcmf_msgbuf_hold_work(struct brcmf_msgbuf *msgbuf, u16 flowid,
+				   unsigned long now)
+{
+	struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+	struct brcmf_commonring *commonring = msgbuf->flowrings[flowid];
+	struct brcmf_flowring *flow = msgbuf->flow;
+	static const u16 ms_edges[] = { 32, 64, 128, 256 };
+	struct brcmf_flowring_ring *ring;
+	struct sk_buff_head gone;
+	struct sk_buff *probe = NULL;
+	struct sk_buff *skb;
+	unsigned long flags;
+	unsigned int ms = 0, back = 0, i;
+	unsigned int end = BRCMF_AWDL_HOLD_ABORTED;
+	bool reopen = false;
+	bool expire;
+	bool live;
+	unsigned int budget = READ_ONCE(brcmf_awdl_hold_ms);
+	int ret;
+
+	__skb_queue_head_init(&gone);
+
+	/* brcmf_msgbuf_delete_flowring() closes the ring under this lock. */
+	brcmf_commonring_lock(commonring);
+	ring = flow->rings[flowid];
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	/* brcmf_msgbuf_open_if() moves the epoch on without purging: the head may be stale. */
+	skb = skb_peek(&hold->parked);
+	live = ring && ring->gen == hold->gen && ring->status == RING_OPEN &&
+	       brcmf_msgbuf_hold_on() && !READ_ONCE(msgbuf->tx_suspended) &&
+	       !msgbuf->hold_stopped &&
+	       (!skb || brcmf_msgbuf_hold_live(msgbuf, skb));
+	expire = hold->held && (!live || (!hold->resuming &&
+					  time_after(now, hold->first +
+						     msecs_to_jiffies(budget))));
+	if (expire || (!hold->held && !live)) {
+		msgbuf->hold_parked -= min(msgbuf->hold_parked,
+					   skb_queue_len(&hold->parked));
+		skb_queue_splice_init(&hold->parked, &gone);
+		reopen = expire;
+		if (live)
+			end = BRCMF_AWDL_HOLD_EXPIRED;
+	} else if (!hold->held || hold->resuming ||
+		   (!hold->probing && skb_queue_empty(&hold->parked))) {
+		/* Late drops, or a resume. Highest number first: the lowest ends at the head.
+		 * All under hold_lock, so no drop can be parked behind the ones going back.
+		 */
+		while ((skb = __skb_dequeue_tail(&hold->parked))) {
+			brcmf_flowring_reinsert(flow, flowid, skb);
+			back++;
+		}
+		msgbuf->hold_parked -= min(msgbuf->hold_parked, back);
+		reopen = hold->held;
+		if (hold->resuming)
+			end = BRCMF_AWDL_HOLD_RESUMED;
+	} else if (!hold->probing && !time_before(now, hold->due)) {
+		probe = __skb_dequeue(&hold->parked);
+		msgbuf->hold_parked -= min(msgbuf->hold_parked, 1U);
+		brcmf_msgbuf_rq(probe)->probe = 1;
+		hold->probing = true;
+	}
+	if (reopen) {
+		ms = jiffies_to_msecs(now - hold->first);
+		/* With the frames back and the commonring lock held: txflow sees them first. */
+		brcmf_msgbuf_hold_end(hold);
+		hold->lapsed = end != BRCMF_AWDL_HOLD_RESUMED;
+	}
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+
+	brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_REINSERTED] += back;
+	if (reopen) {
+		brcmf_awdl_hold_stats[end]++;
+		for (i = 0; i < ARRAY_SIZE(ms_edges) && ms > ms_edges[i]; i++)
+			;
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_MS + i]++;
+	}
+
+	if (probe) {
+		ret = brcmf_msgbuf_txflow_post(msgbuf, flowid, commonring,
+					       probe);
+		if (!ret) {
+			brcmf_commonring_write_complete(commonring);
+			brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_PROBES]++;
+		} else {
+			brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_PROBES_UNPOSTED]++;
+			spin_lock_irqsave(&msgbuf->hold_lock, flags);
+			/* A close in between has ended the hold: the frame goes with it. */
+			if (ret == -EAGAIN && hold->held && hold->probing) {
+				brcmf_msgbuf_rq(probe)->probe = 0;
+				__skb_queue_head(&hold->parked, probe);
+				msgbuf->hold_parked++;
+				probe = NULL;
+			}
+			hold->probing = false;
+			hold->due = now + BRCMF_MSGBUF_HOLD_PROBE_DELAY;
+			spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+			if (ret == -EAGAIN && probe)
+				__skb_queue_tail(&gone, probe);
+		}
+	}
+	brcmf_commonring_unlock(commonring);
+
+	brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_DROPPED] +=
+		skb_queue_len(&gone);
+	brcmf_msgbuf_hold_free(&gone);
+	if (reopen || back)
+		brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+}
+
+
+/* A completion for a unicast frame of an AWDL ring while holds are on, or for
+ * a frame a hold has had. True if the frame was kept: the caller has lost it.
+ */
+static bool brcmf_msgbuf_hold_txstatus(struct brcmf_msgbuf *msgbuf, u16 flowid,
+				       struct sk_buff *skb, u16 status,
+				       unsigned long now)
+{
+	struct brcmf_msgbuf_hold_cb *rq = brcmf_msgbuf_rq(skb);
+	struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+	struct sk_buff_head gone;
+	struct sk_buff *pos;
+	unsigned long flags;
+	bool taken = false;
+	bool mine;
+	u32 len;
+
+	__skb_queue_head_init(&gone);
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	/* A late completion from the flowid's previous ring says nothing about this one. */
+	if ((s32)(rq->gen - hold->gen) < 0)
+		goto out;
+	if (rq->gen != hold->gen) {
+		msgbuf->hold_parked -= min(msgbuf->hold_parked,
+					   skb_queue_len(&hold->parked));
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_DROPPED] +=
+			skb_queue_len(&hold->parked);
+		skb_queue_splice_init(&hold->parked, &gone);
+		/* The count stays: the new ring's frames already carry it. */
+		WRITE_ONCE(hold->held, false);
+		hold->probing = false;
+		hold->resuming = false;
+		hold->gen = rq->gen;
+	}
+	/* The probe is known by its flag, its ring and its hold, not by where it was queued. */
+	mine = rq->probe && hold->held && hold->probing &&
+	       rq->holdcnt == hold->count;
+	rq->probe = 0;
+	if (mine)
+		hold->probing = false;
+	if (!status) {
+		if (mine) {
+			/* The worker puts the frames back; the ring stays held until it has. */
+			hold->resuming = true;
+			mod_delayed_work(msgbuf->txflow_wq,
+					 &msgbuf->hold_dwork, 0);
+		}
+		goto out;
+	}
+	if (mine) {
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_PROBES_DROPPED]++;
+		hold->due = now + BRCMF_MSGBUF_HOLD_PROBE_DELAY;
+	}
+	if (status != BRCMF_MSGBUF_TXS_FW_DROPPED)
+		goto out;
+	if (!brcmf_msgbuf_hold_on() || msgbuf->hold_stopped ||
+	    test_bit(rq->ifidx, msgbuf->hold_closed_ifs) ||
+	    rq->epoch != msgbuf->hold_epoch[rq->ifidx] ||
+	    rq->tries == U8_MAX ||
+	    /* Posted before a hold that ran out: it gets no second budget. */
+	    (rq->holdcnt != hold->count && hold->lapsed) ||
+	    msgbuf->hold_parked >= BRCMF_MSGBUF_HOLD_MAX_PARKED ||
+	    /* A lost ACK is covered by the next: a hold for it only delays them all. */
+	    (!hold->held && skb->len < BRCMF_MSGBUF_HOLD_MIN_LEN)) {
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_REFUSED]++;
+		goto out;
+	}
+
+	if (hold->held) {
+		/* Nothing more: the hold's own timer serves it. */
+	} else if (rq->holdcnt == hold->count) {
+		WRITE_ONCE(hold->held, true);
+		hold->first = now;
+		hold->due = now + BRCMF_MSGBUF_HOLD_PROBE_DELAY;
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_STARTED]++;
+	} else {
+		/* Posted before the last resume: no proof against a ring that delivers. */
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_LATE]++;
+		mod_delayed_work(msgbuf->txflow_wq, &msgbuf->hold_dwork, 0);
+	}
+	rq->tries++;
+	rq->hold = 1;
+	hold->ifidx = rq->ifidx;
+	skb_queue_reverse_walk(&hold->parked, pos)
+		if ((s32)(rq->seq - brcmf_msgbuf_rq(pos)->seq) > 0)
+			break;
+	__skb_queue_after(&hold->parked, pos, skb);
+	msgbuf->hold_parked++;
+	brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_PARKED]++;
+	len = skb_queue_len(&hold->parked);
+	if (len > brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_MAX_PARKED])
+		brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_MAX_PARKED] = len;
+	taken = true;
+out:
+	if (hold->held && !msgbuf->hold_stopped)
+		queue_delayed_work(msgbuf->txflow_wq, &msgbuf->hold_dwork,
+				   BRCMF_MSGBUF_HOLD_PROBE_DELAY);
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+
+	brcmf_msgbuf_hold_free(&gone);
+	return taken;
+}
+
+
+static void brcmf_msgbuf_hold_worker(struct work_struct *work)
+{
+	struct brcmf_msgbuf *msgbuf = container_of(to_delayed_work(work),
+						   struct brcmf_msgbuf,
+						   hold_dwork);
+	unsigned long now = jiffies;
+	unsigned long flags;
+	bool held = false;
+	u16 flowid;
+
+	for (flowid = 0; flowid < msgbuf->max_flowrings; flowid++) {
+		struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+
+		if (!READ_ONCE(hold->held) &&
+		    skb_queue_empty_lockless(&hold->parked))
+			continue;
+		brcmf_msgbuf_hold_work(msgbuf, flowid, now);
+		held |= READ_ONCE(hold->held);
+	}
+	if (!held)
+		return;
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	if (!msgbuf->hold_stopped)
+		queue_delayed_work(msgbuf->txflow_wq, &msgbuf->hold_dwork,
+				   BRCMF_MSGBUF_HOLD_PROBE_DELAY);
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+}
+
+
+/* True if a hold kept the frame: the caller has lost it. */
+static bool brcmf_msgbuf_awdl_txstatus(struct brcmf_msgbuf *msgbuf, u16 flowid,
+				       struct sk_buff *skb, u16 status)
+{
+	struct brcmf_msgbuf_hold_cb *rq = brcmf_msgbuf_rq(skb);
+
+	if (!rq->awdl || skb->len < ETH_HLEN ||
+	    is_multicast_ether_addr(skb->data))
+		return false;
+	brcmf_awdl_txs_stats[min_t(u16, status, BRCMF_AWDL_TXS_NSTATS - 1)]++;
+	if (rq->flowid != flowid ||
+	    !(brcmf_msgbuf_hold_on() || rq->hold || rq->probe))
+		return false;
+	return brcmf_msgbuf_hold_txstatus(msgbuf, flowid, skb, status, jiffies);
+}
+
+
+/* Close holds for one interface, or for all if ifidx is negative. */
+static void brcmf_msgbuf_hold_close(struct brcmf_msgbuf *msgbuf, int ifidx)
+{
+	struct sk_buff_head gone;
+	unsigned long flags;
+	u16 flowid;
+	int i;
+
+	__skb_queue_head_init(&gone);
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	if (ifidx < 0)
+		msgbuf->hold_stopped = true;
+	else
+		__set_bit(ifidx, msgbuf->hold_closed_ifs);
+	/* Frames the host queued before now are never put back, wherever they are. */
+	for (i = 0; i < BRCMF_MAX_IFS; i++) {
+		if (ifidx >= 0 && i != ifidx)
+			continue;
+		WRITE_ONCE(msgbuf->hold_epoch[i], msgbuf->hold_epoch[i] + 1);
+	}
+	for (flowid = 0; flowid < msgbuf->max_flowrings; flowid++) {
+		struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+
+		if (ifidx >= 0 && hold->ifidx != ifidx)
+			continue;
+		skb_queue_splice_init(&hold->parked, &gone);
+		if (!hold->held)
+			continue;
+		brcmf_msgbuf_hold_end(hold);
+		/* The flow worker cleared it at the hold: the frames queued behind wait for it. */
+		set_bit(flowid, msgbuf->flow_map);
+	}
+	msgbuf->hold_parked -= min(msgbuf->hold_parked, skb_queue_len(&gone));
+	brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_DROPPED] +=
+		skb_queue_len(&gone);
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+
+	brcmf_msgbuf_hold_free(&gone);
+}
+
+
+/* A ring being deleted gives up its hold; what its frames complete as later is refused. */
+static void brcmf_msgbuf_hold_purge(struct brcmf_msgbuf *msgbuf, u16 flowid,
+				    u32 gen)
+{
+	struct brcmf_msgbuf_hold *hold = &msgbuf->holds[flowid];
+	struct sk_buff_head gone;
+	unsigned long flags;
+
+	__skb_queue_head_init(&gone);
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	msgbuf->hold_parked -= min(msgbuf->hold_parked,
+				   skb_queue_len(&hold->parked));
+	skb_queue_splice_init(&hold->parked, &gone);
+	if (hold->held)
+		brcmf_msgbuf_hold_end(hold);
+	/* Past this ring: a drop still to come from it must not start a hold for the next. */
+	if ((s32)(gen - hold->gen) >= 0)
+		hold->gen = gen + 1;
+	WRITE_ONCE(hold->unicast, false);
+	brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_DROPPED] +=
+		skb_queue_len(&gone);
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+	brcmf_msgbuf_hold_free(&gone);
+}
+
+
+/* The caller cancels txflow_work after this, not before: the worker feeds it. */
+static void brcmf_msgbuf_hold_stop(struct brcmf_msgbuf *msgbuf)
+{
+	brcmf_msgbuf_hold_close(msgbuf, -1);
+	cancel_delayed_work_sync(&msgbuf->hold_dwork);
+}
+
+
+/* An interface is added, or brought up. */
+static void brcmf_msgbuf_open_if(struct brcmf_if *ifp)
+{
+	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)ifp->drvr->proto->pd;
+	unsigned long flags;
+
+	spin_lock_irqsave(&msgbuf->hold_lock, flags);
+	__clear_bit(ifp->ifidx, msgbuf->hold_closed_ifs);
+	/* A frame queued after the close on the old interface carries its epoch. */
+	WRITE_ONCE(msgbuf->hold_epoch[ifp->ifidx],
+		   msgbuf->hold_epoch[ifp->ifidx] + 1);
+	spin_unlock_irqrestore(&msgbuf->hold_lock, flags);
+}
+
+
+/* An interface is deleted, or brought down. */
+static void brcmf_msgbuf_close_if(struct brcmf_if *ifp)
+{
+	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)ifp->drvr->proto->pd;
+
+	brcmf_msgbuf_hold_close(msgbuf, ifp->ifidx);
+	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
+	/* Wait out a post that chose its frame before the close: every post runs on this queue. */
+	flush_workqueue(msgbuf->txflow_wq);
+}
+
+
 static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
 				      struct sk_buff *skb)
 {
 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
 	struct brcmf_flowring *flow = msgbuf->flow;
 	struct ethhdr *eh = (struct ethhdr *)(skb->data);
+	struct brcmf_if *ifp = brcmf_get_ifp(drvr, ifidx);
 	u32 flowid;
 	u32 queue_count;
 	bool force;
 
+	brcmf_msgbuf_rq(skb)->tries = 0;
+	brcmf_msgbuf_rq(skb)->hold = 0;
+	brcmf_msgbuf_rq(skb)->probe = 0;
+	brcmf_msgbuf_rq(skb)->awdl = ifp && ifp->is_awdl;
+	brcmf_msgbuf_rq(skb)->ifidx = ifidx;
+	brcmf_msgbuf_rq(skb)->epoch = READ_ONCE(msgbuf->hold_epoch[ifidx]);
 	flowid = brcmf_flowring_lookup(flow, eh->h_dest, skb->priority, ifidx);
 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
 		flowid = brcmf_msgbuf_flowring_create(msgbuf, ifidx, skb);
@@ -1471,6 +2008,10 @@ brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
 				le16_to_cpu(tx_status->metadata_len),
 				skb->len >= ETH_ALEN ? skb->data : (u8 *)"\0\0\0\0\0\0");
 	}
+
+	if (brcmf_msgbuf_awdl_txstatus(msgbuf, flowid, skb,
+				       le16_to_cpu(tx_status->tx_status)))
+		return;
 
 	brcmf_txfinalize(ifp, skb, true);
 }
@@ -1968,6 +2509,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
 	struct brcmf_commonring *commonring;
 	void *buf;
 	u32 flowid;
+	u32 cap;
 	int qlen;
 
 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
@@ -1982,9 +2524,13 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
 		clear_bit(flowid, msgbuf->txstatus_done_map);
 		commonring = msgbuf->flowrings[flowid];
 		qlen = brcmf_flowring_qlen(msgbuf->flow, flowid);
+		cap = brcmf_msgbuf_hold_cap(&msgbuf->holds[flowid]);
+		/* The stock rule alone lets a capped ring drain to 31 before it posts again. */
 		if ((qlen > BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) ||
 		    ((qlen) && (atomic_read(&commonring->outstanding_tx) <
-				BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS)))
+				BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS)) ||
+		    (cap && qlen && atomic_read(&commonring->outstanding_tx) <
+				    cap - min_t(u32, 16, cap / 4)))
 			brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
 	}
 
@@ -2000,6 +2546,7 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 	struct brcmf_commonring *commonring_del = msgbuf->flowrings[flowid];
 	struct brcmf_flowring *flow = msgbuf->flow;
 	void *ret_ptr;
+	u32 gen;
 	u8 ifidx;
 	int err;
 	int retry = BRCMF_MAX_TXSTATUS_WAIT_RETRIES;
@@ -2007,7 +2554,9 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
 	/* make sure it is not in txflow */
 	brcmf_commonring_lock(commonring_del);
 	flow->rings[flowid]->status = RING_CLOSING;
+	gen = flow->rings[flowid]->gen;
 	brcmf_commonring_unlock(commonring_del);
+	brcmf_msgbuf_hold_purge(msgbuf, flowid, gen);
 
 	/* wait for commonring txflow finished */
 	while (retry && atomic_read(&commonring_del->outstanding_tx)) {
@@ -2172,6 +2721,7 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 	struct brcmf_msgbuf *msgbuf;
 	u64 address;
 	u32 count;
+	u32 i;
 
 	if_msgbuf = drvr->bus_if->msgbuf;
 
@@ -2191,12 +2741,20 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 		goto fail;
 	}
 	INIT_WORK(&msgbuf->txflow_work, brcmf_msgbuf_txflow_worker);
+	spin_lock_init(&msgbuf->hold_lock);
+	INIT_DELAYED_WORK(&msgbuf->hold_dwork, brcmf_msgbuf_hold_worker);
 	count = BITS_TO_LONGS(if_msgbuf->max_flowrings);
 	count = count * sizeof(unsigned long);
 	msgbuf->flow_map = kzalloc(count, GFP_KERNEL);
 	if (!msgbuf->flow_map)
 		goto fail;
 
+	msgbuf->holds = kcalloc(if_msgbuf->max_flowrings,
+				sizeof(*msgbuf->holds), GFP_KERNEL);
+	if (!msgbuf->holds)
+		goto fail;
+	for (i = 0; i < if_msgbuf->max_flowrings; i++)
+		__skb_queue_head_init(&msgbuf->holds[i].parked);
 	msgbuf->txstatus_done_map = kzalloc(count, GFP_KERNEL);
 	if (!msgbuf->txstatus_done_map)
 		goto fail;
@@ -2219,6 +2777,10 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 	drvr->proto->tx_queue_data = brcmf_msgbuf_tx_queue_data;
 	drvr->proto->configure_addr_mode = brcmf_msgbuf_configure_addr_mode;
 	drvr->proto->delete_peer = brcmf_msgbuf_delete_peer;
+	drvr->proto->add_if = brcmf_msgbuf_open_if;
+	drvr->proto->del_if = brcmf_msgbuf_close_if;
+	drvr->proto->open_if = brcmf_msgbuf_open_if;
+	drvr->proto->stop_if = brcmf_msgbuf_close_if;
 	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;
 	drvr->proto->rxreorder = brcmf_msgbuf_rxreorder;
 	drvr->proto->debugfs_create = brcmf_msgbuf_debugfs_create;
@@ -2296,6 +2858,7 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 fail:
 	if (msgbuf) {
 		kfree(msgbuf->flow_map);
+		kfree(msgbuf->holds);
 		kfree(msgbuf->txstatus_done_map);
 		brcmf_msgbuf_release_pktids(msgbuf);
 		kfree(msgbuf->flowring_dma_handle);
@@ -2324,6 +2887,7 @@ void brcmf_msgbuf_suspend(struct brcmf_pub *drvr)
 	msgbuf = drvr->proto->pd;
 
 	WRITE_ONCE(msgbuf->tx_suspended, true);
+	brcmf_msgbuf_hold_stop(msgbuf);
 	cancel_work_sync(&msgbuf->flowring_work);
 	cancel_work_sync(&msgbuf->txflow_work);
 }
@@ -2337,6 +2901,9 @@ void brcmf_msgbuf_resume(struct brcmf_pub *drvr)
 	msgbuf = drvr->proto->pd;
 
 	WRITE_ONCE(msgbuf->tx_suspended, false);
+	spin_lock_irq(&msgbuf->hold_lock);
+	msgbuf->hold_stopped = false;
+	spin_unlock_irq(&msgbuf->hold_lock);
 	schedule_work(&msgbuf->flowring_work);
 	queue_work(msgbuf->txflow_wq, &msgbuf->txflow_work);
 }
@@ -2349,7 +2916,9 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 	brcmf_dbg(TRACE, "Enter\n");
 	if (drvr->proto->pd) {
 		msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+		brcmf_msgbuf_hold_stop(msgbuf);
 		cancel_work_sync(&msgbuf->flowring_work);
+		cancel_work_sync(&msgbuf->txflow_work);
 		while (!list_empty(&msgbuf->work_queue)) {
 			work = list_first_entry(&msgbuf->work_queue,
 						struct brcmf_msgbuf_work_item,
@@ -2363,6 +2932,8 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 			destroy_workqueue(msgbuf->txflow_wq);
 
 		brcmf_flowring_detach(msgbuf->flow);
+		/* After the rings: deleting one purges its hold. */
+		kfree(msgbuf->holds);
 		dma_free_coherent(drvr->bus_if->dev,
 				  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
 				  msgbuf->ioctbuf, msgbuf->ioctbuf_handle);

@@ -27,6 +27,7 @@ struct brcmf_flowring_ring {
 	u16 hash_id;
 	bool blocked;
 	enum ring_status status;
+	u32 gen;
 	struct sk_buff_head skblist;
 };
 
@@ -41,6 +42,7 @@ struct brcmf_flowring {
 	spinlock_t block_lock;
 	enum proto_addr_mode addr_mode[BRCMF_MAX_IFS];
 	u16 nrofrings;
+	u32 ring_gen;
 	bool tdls_active;
 	struct brcmf_flowring_tdls_entry *tdls_entry;
 	struct brcmf_flowring_ring *rings[] __counted_by(nrofrings);

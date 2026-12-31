@@ -119,6 +119,31 @@ do {									\
 extern int brcmf_msg_level;
 extern int brcmf_awdl_trace;
 
+#define BRCMF_AWDL_TXS_NSTATS	16
+extern unsigned int brcmf_awdl_txs_stats[BRCMF_AWDL_TXS_NSTATS];
+
+enum brcmf_awdl_hold_stat {
+	BRCMF_AWDL_HOLD_STARTED,
+	BRCMF_AWDL_HOLD_RESUMED,
+	BRCMF_AWDL_HOLD_EXPIRED,
+	BRCMF_AWDL_HOLD_ABORTED,
+	BRCMF_AWDL_HOLD_PROBES,
+	BRCMF_AWDL_HOLD_PROBES_DROPPED,
+	BRCMF_AWDL_HOLD_PROBES_UNPOSTED,
+	BRCMF_AWDL_HOLD_PARKED,
+	BRCMF_AWDL_HOLD_REINSERTED,
+	BRCMF_AWDL_HOLD_LATE,
+	BRCMF_AWDL_HOLD_MAX_PARKED,
+	BRCMF_AWDL_HOLD_REFUSED,
+	BRCMF_AWDL_HOLD_DROPPED,
+	BRCMF_AWDL_HOLD_MS,
+	BRCMF_AWDL_HOLD_NSTATS = BRCMF_AWDL_HOLD_MS + 5
+};
+
+#define BRCMF_AWDL_HOLD_MS_MAX	2000
+extern unsigned int brcmf_awdl_hold_ms;
+extern unsigned int brcmf_awdl_hold_stats[BRCMF_AWDL_HOLD_NSTATS];
+
 struct brcmf_pub;
 #ifdef DEBUG
 struct dentry *brcmf_debugfs_get_devdir(struct brcmf_pub *drvr);
