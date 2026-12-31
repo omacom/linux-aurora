@@ -906,6 +906,38 @@ why = "14-inch M4 MacBook Pro (J604): remove the J604-only CPU frequency and 13.
 note = "merged to main as c069c6190df6 (dde7487fc289 / #8008 26a3c72b33fb), after rtb-1; intentionally keeps the uncapped J604 change from main rather than #8008's final commit (93acdc798182), which reverted it pending J604 testing; applies as is; drops at the sync that brings it in"
 
 [[carry]]
+pr = "aurora-silicon/linux#8080"
+commit = "719b4e0dfd9bfeb060ce96ce502849b31d581247"
+commits = ["3fdf20fa4e31bfa2307a4fe364584fae03856405", "719b4e0dfd9bfeb060ce96ce502849b31d581247"]
+deps = ["aurora-silicon/linux#7658"]
+why = "Macs with kernel fan control (#726): the fan ramp after a GPU request starts when the request ends, so the fans don't drop from full speed at once 30 s later, and a userspace target ends the ramp, so the fan doesn't go back up to the ramp when its lease runs out"
+note = "Aurora's 7.3 version (release/7.3.0-neo, merge 4936b2085ccb) of main 28ddc719ddd2 and 675648e3af42; follow-up to omacom/linux-aurora#726; applies as is after all 13 of #726's entries"
+
+[[carry]]
+pr = "aurora-silicon/linux#8137"
+commit = "101b4a9c0c8b64c89eca1e2de859d32e8a181180"
+commits = ["101b4a9c0c8b64c89eca1e2de859d32e8a181180"]
+deps = ["aurora-silicon/linux#8080"]
+why = "Macs with kernel fan control (#726): while a GPU request stands, the watch keeps a fan's target within the request's step on the way down, so it doesn't write the small changes the GPU drivers leave out every two seconds"
+note = "Aurora's 7.3 version (release/7.3.0-neo, merge f19d56787f5e); follow-up to omacom/linux-aurora#726; applies as is"
+
+[[carry]]
+pr = "aurora-silicon/linux#8108"
+commit = "cc9f13c6d926f2a1cd25ee8af8ddfc705e5cb104"
+commits = ["cc9f13c6d926f2a1cd25ee8af8ddfc705e5cb104"]
+deps = ["aurora-silicon/linux#7350"]
+why = "M3 Pro and M3 Max (T6030/T6031/T6034): once the die passed 115 C, the CPU and GPU limits of the second passive trip stayed until a sleep or a reboot; they come off again when the die cools"
+note = "merged to main as 9e01a4661e61; follow-up to omacom/linux-aurora#726; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8103"
+commit = "5088d7f9af764df71ccd934c417c710a5608fa11"
+commits = ["5088d7f9af764df71ccd934c417c710a5608fa11"]
+deps = ["aurora-silicon/linux#6692"]
+why = "Macs whose device tree allows manual fan control without temperature guard keys: fanX_target is read-only, so root can't hold a fan low while the Mac heats up (the SMC doesn't manage a fan in manual mode); kernel cooling requests are unchanged"
+note = "merged to main as 3eb802639f8a; follow-up to omacom/linux-aurora#726; applies as is; drops at the sync that brings it in"
+
+[[carry]]
 pr = "aurora-silicon/linux#7028"
 commit = "a5065bf588ec75d221f93d8f54aa0cef536e89ae"
 commits = ["2cc51da6c442c006fa2d50d33d844b90fc3c0117", "a5065bf588ec75d221f93d8f54aa0cef536e89ae"]
