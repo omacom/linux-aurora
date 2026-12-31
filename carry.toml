@@ -773,3 +773,10 @@ pr = "aurora-silicon/linux#6893"
 commit = "0e8141d8bdaff6aac94eb829793443d3ff194877"
 commits = ["d821b3ccbae6ad3995a41fd44fe3b5a6c7aa54e2", "37ac056d2a5bfa442e0522a8d45c68abaed1e589", "0e8141d8bdaff6aac94eb829793443d3ff194877"]
 why = "Broadcom PCIe Bluetooth (hci_bcm4377): on a BCM4378, timeout recovery stayed off for the rest of the boot after any suspend exit but a hot resume (deep sleep, dark wake, failed suspend); on every chip a packet left unacknowledged across a reset leaked its message id, and after 16 sending failed for good; ring disable now takes the ring lock (with its host tests)"
+
+[[carry]]
+pr = "aurora-silicon/linux#6618"
+commit = "e6e636bf0733fab0a306a396b8e79a45d54d18c2"
+commits = ["b42d04ce8e4a20ae808a62dc7d7d149987a67b84", "e6e636bf0733fab0a306a396b8e79a45d54d18c2"]
+why = "M4 external displays (iomfb_m4; seen on J713 with 26.6.2): a deep sleep after a DPMS-off wake whose display release answered late aborted with -EBUSY, and the unwind could quarantine the external display processor for the rest of the boot; late replies are now allowed on a deep-sleep stop and the unwind goes through a CPU reset"
+note = "26.6.2 only, failing case not run"
