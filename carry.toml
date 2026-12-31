@@ -767,3 +767,9 @@ pr = "aurora-silicon/linux#8548"
 commit = "e60989ed7a67e9220f14f0011957535a1cbdf18e"
 commits = ["e60989ed7a67e9220f14f0011957535a1cbdf18e"]
 why = "Laptops with the SMC lid switch (macsmc-input): a lid event delayed from before the wake no longer overwrites the resynchronized lid state, a lid opened during a dark wake ends the re-sleep, and the sleep timestamp and an early lid-open survive .prepare and a dark re-sleep"
+
+[[carry]]
+pr = "aurora-silicon/linux#6893"
+commit = "0e8141d8bdaff6aac94eb829793443d3ff194877"
+commits = ["d821b3ccbae6ad3995a41fd44fe3b5a6c7aa54e2", "37ac056d2a5bfa442e0522a8d45c68abaed1e589", "0e8141d8bdaff6aac94eb829793443d3ff194877"]
+why = "Broadcom PCIe Bluetooth (hci_bcm4377): on a BCM4378, timeout recovery stayed off for the rest of the boot after any suspend exit but a hot resume (deep sleep, dark wake, failed suspend); on every chip a packet left unacknowledged across a reset leaked its message id, and after 16 sending failed for good; ring disable now takes the ring lock (with its host tests)"
