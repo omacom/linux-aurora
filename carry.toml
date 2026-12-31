@@ -766,5 +766,5 @@ commits = [
   "bc82d1a60cbc29e841812e6741d4853fdb03172f",
   "26f6ac348633b1542261be64cc1d913fc1806059",
 ]
-why = "M1 and M2 (G13/G14 on 12.3/13.5 firmware): idle user GPU VMs stay 100% pinned in RAM without this carry; wiring ResidencyGate brings them to G16/G17 parity (1043 -> 1 MiB unpinned, +644 MiB net physical RAM recovered per GiB via zram)"
+why = "M1 and M2 (G13/G14 on 12.3/13.5 firmware): idle user GPU VMs stay 100% pinned in RAM without this carry; wiring ResidencyGate brings them to G16/G17 parity (pinned GPU memory 1060 -> 2 MiB per 1 GiB workload, +580 to +650 MiB MemFree+pcp after zram swap-out measured on 26f6ac348633)"
 note = "7.3 backport of aurora-silicon/linux#9381 (merged to main as 43995a7720e6; adapted for 7.3 state.accept(1) and gpu.start_op(), default ON with no lab module parameter); backport commits hosted at avillagran/linux-aurora@m1-m2-idle-vm-reclaim-7.3 pending carry-input/9381-26f6ac348633 tag; drops at the sync that brings #9381 in"
