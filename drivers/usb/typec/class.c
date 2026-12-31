@@ -887,6 +887,7 @@ static void typec_partner_release(struct device *dev)
 	struct typec_partner *partner = to_typec_partner(dev);
 
 	ida_destroy(&partner->mode_ids);
+	kfree(partner->identity);
 	kfree(partner);
 }
 
@@ -1136,11 +1137,17 @@ struct typec_partner *typec_register_partner(struct typec_port *port,
 
 	if (desc->identity) {
 		/*
-		 * Creating directory for the identity only if the driver is
-		 * able to provide data to it.
+		 * Create the identity directory only if the driver is able
+		 * to provide data for it. The identity data in the descriptor
+		 * is owned by the port driver, so it must be copied here:
+		 * the driver is free to reprobe while the partner device
+		 * still exists, which would leave partner->identity dangling
+		 * and crash every sysfs read of the identity attributes.
 		 */
-		partner->dev.groups = usb_pd_id_groups;
-		partner->identity = desc->identity;
+		partner->identity = kmemdup(desc->identity,
+					    sizeof(*desc->identity), GFP_KERNEL);
+		if (partner->identity)
+			partner->dev.groups = usb_pd_id_groups;
 	}
 
 	partner->dev.class = &typec_class;
@@ -1391,6 +1398,7 @@ static void typec_cable_release(struct device *dev)
 {
 	struct typec_cable *cable = to_typec_cable(dev);
 
+	kfree(cable->identity);
 	kfree(cable);
 }
 
@@ -1555,12 +1563,11 @@ struct typec_cable *typec_register_cable(struct typec_port *port,
 	cable->pd_revision = desc->pd_revision;
 
 	if (desc->identity) {
-		/*
-		 * Creating directory for the identity only if the driver is
-		 * able to provide data to it.
-		 */
-		cable->dev.groups = usb_pd_id_groups;
-		cable->identity = desc->identity;
+		/* Same as for partners: copy the driver-provided identity. */
+		cable->identity = kmemdup(desc->identity,
+					  sizeof(*desc->identity), GFP_KERNEL);
+		if (cable->identity)
+			cable->dev.groups = usb_pd_id_groups;
 	}
 
 	cable->dev.class = &typec_class;
