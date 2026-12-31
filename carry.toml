@@ -787,3 +787,120 @@ commit = "8a954ac5be2a591c4bc600c38f4426cafd0004be"
 commits = ["8a954ac5be2a591c4bc600c38f4426cafd0004be"]
 why = "14- and 16-inch M1 Pro (J314s, J316s): the J314c SD reader fix (aspm-no-l1) on the same reader and port (not run on either); J316c already has it (j316c-sd-aspm-no-l1)"
 upstream = "aurora-silicon/linux, with the J314c change; not offered yet"
+
+[[carry]]
+pr = "aurora-silicon/linux#6630"
+commit = "183755571ac4354ade74a2926c7086376f599cf3"
+commits = ["183755571ac4354ade74a2926c7086376f599cf3"]
+why = "Fanned Macs (macsmc-hwmon): reconcile fan ownership and warm relock with SMC; prerequisite for active thermal fan cooling (#7262)"
+note = "merged to main as 8346d74591a6, after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6692"
+commit = "f79e93aee0706d10ecd425407d3caab4b5e45678"
+commits = ["f79e93aee0706d10ecd425407d3caab4b5e45678"]
+deps = ["aurora-silicon/linux#6630"]
+why = "Fanned Macs (macsmc-hwmon): support manual fan mode without an unlock key; prerequisite for active thermal fan cooling (#7262)"
+note = "driver commit from merged main PR #6692, after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6621"
+commit = "999b8910e7fb09f8f23b2b9972a6a75c02486f87"
+commits = ["999b8910e7fb09f8f23b2b9972a6a75c02486f87"]
+deps = ["aurora-silicon/linux#6692"]
+why = "Fanned Macs (macsmc-hwmon): verify release readback on all readable fans without Ftst; prerequisite for active thermal fan cooling (#7262)"
+note = "merged to main as 103ecfc2642e, after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6819"
+commit = "829e5f39a4905cd4d6aaefcdc78f028f8f42e031"
+commits = ["829e5f39a4905cd4d6aaefcdc78f028f8f42e031"]
+deps = ["aurora-silicon/linux#6621"]
+why = "Fanned Macs (macsmc-hwmon): cache die temperature reads across short polling bursts; prerequisite for active thermal fan cooling (#7262)"
+note = "driver commit from merged main PR #6819 (0b6c2ca761e5), after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7262"
+commit = "165969a2cbba272fbd171670bf1689eaefbe50a4"
+commits = [
+  "676e433dddbe2aa0ca605b787c46ad1d6fd67623",
+  "b6b44e2b82c83d1c6b743cc11e28e3868f087287",
+  "17d3dd6a9babe3de0b8647a9694f60f9dc57a456",
+  "70cc6a6f36100db74897838013899b41ad97ffbc",
+  "87d1b16abb0ad9262e352bf7440d6d074434d771",
+  "165969a2cbba272fbd171670bf1689eaefbe50a4",
+]
+deps = ["aurora-silicon/linux#6630", "aurora-silicon/linux#6692", "aurora-silicon/linux#6621", "aurora-silicon/linux#6819"]
+why = "M3 Pro/Max (including T6034 J514m/J516m), M4 (J604, J623/J624, J773g), and M5 Pro/Max (excluding J714c, which lacks apple,fan-manual-control on rtb-1): register step_wise active thermal fan cooling (macsmc_fans, 65 C to 92 C, 10 steps, release to SMC auto below 59 C) with SMC floor preservation and 100 C guard so fans respond under sustained mid-70s C load instead of idling at minimum RPM (omacom/linux-aurora#723)"
+note = "backport of merged main PR #7262 (ee20b7d06510) / release/7.3.0-neo #8008 onto rtb-1 eaa4888ea110: driver and binding commits apply verbatim; DT commit folds df83efa54446 + 59a43e8f9153 and adapts t8132-j773g.dts context; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7273"
+commit = "46b88d4a309f6a9573dcc09665574d2222ca723b"
+commits = ["46b88d4a309f6a9573dcc09665574d2222ca723b"]
+deps = ["aurora-silicon/linux#7262"]
+why = "Fanned Macs (macsmc-hwmon): use system_dfl_wq in macsmc_fan_set_state (merged follow-up fix to #7262)"
+note = "merged to main as 86d684ece433 and release/7.3.0-neo #8008 as 46b88d4a309f; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7212"
+commit = "ce6a9a575829541d837657fe87be1e2e311a0371"
+commits = ["ce6a9a575829541d837657fe87be1e2e311a0371"]
+deps = ["aurora-silicon/linux#7273"]
+why = "Fanned Macs (macsmc-hwmon): prevent overheat fan-guard relock and kernel request bypass while the 100 C guard holds"
+note = "merged to main as 88c93c2ae983 and release/7.3.0-neo #8008 as ce6a9a575829; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7336"
+commit = "0908d7cec0446af5699541f013ec8cdff4781f25"
+commits = ["0908d7cec0446af5699541f013ec8cdff4781f25"]
+deps = ["aurora-silicon/linux#7212"]
+why = "Fanned Macs (macsmc-hwmon): drop an ended fan request while the overheat guard is active"
+note = "merged to main as a5e777a2f4ad and release/7.3.0-neo #8008 as 0908d7cec044; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7350"
+commit = "c1aefa19d1ec575d542533fd807b144a6a73b035"
+commits = [
+  "81a13f9a10240e8fd892458fb0c5b8eac8912e55",
+  "c1aefa19d1ec575d542533fd807b144a6a73b035",
+]
+deps = ["aurora-silicon/linux#7336"]
+why = "Fanned Macs (macsmc-hwmon, apple-clpc): respect the platform profile in active fan cooling (full curve in balanced on Macs without High Power mode such as J604, quieter in low-power and in balanced on High Power Macs)"
+note = "backport of merged main PR #7350 (92a033dbe408) / #8008 onto rtb-1 eaa4888ea110: clpc.c and macsmc-hwmon.c apply verbatim, clpc.h adds <linux/platform_profile.h> and clpc-test.c adapts tail context; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7658"
+commit = "df09b657239f9485c57264a1b335b996c0f2aba7"
+commits = [
+  "9a062690716374b590c027722e284077fc704c52",
+  "4f3d28d582f923f3c4249c4f52a30d1b341ba13d",
+  "df09b657239f9485c57264a1b335b996c0f2aba7",
+]
+deps = ["aurora-silicon/linux#7350"]
+why = "Fanned Macs (macsmc-hwmon, J716s): ramp fans down gradually over up to 30 s after a kernel request instead of abrupt drops between bursts, and raise J716s fan-guard limit from 90 C to 100 C so short bursts do not repeatedly pin fans at maximum"
+note = "backport of merged main PR #7658 (1862abf61a53) / #8008 onto rtb-1 eaa4888ea110: driver commit applies verbatim; test commit omits macsmc-hwmon.kunitconfig (absent on rtb-1); DT commit backports the t6050-j716s.dts hunk of 8502179d88a1 (j714c inherits the 100 C guard from t6050-die0.dtsi without apple,fan-manual-control on rtb-1; k114s inherits the 100 C limit on TCMb only without upstream's six extra TVD* guard keys); drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8383"
+commit = "4cb47ccf41c7be598ed582cfc7f94ece91b4b10e"
+commits = ["4cb47ccf41c7be598ed582cfc7f94ece91b4b10e"]
+deps = ["aurora-silicon/linux#7658"]
+why = "Fanned Macs (macsmc-hwmon): keep a firmware-reclaimed fan at the guard's maximum until the die cools"
+note = "merged to main as 7aeb0afd7ccd, after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7552"
+commit = "a26b4fd02b7c9fce0e2a44f82dccc91ff886d6f1"
+commits = ["a26b4fd02b7c9fce0e2a44f82dccc91ff886d6f1"]
+deps = ["aurora-silicon/linux#7262"]
+why = "Fanned Macs (macsmc-hwmon KUnit): initialize hwmon->die_lock in macsmc_fan_test_init() so non-cooling fan tests calling macsmc_hwmon_resume() do not hit an uninitialized mutex warning under CONFIG_DEBUG_MUTEXES"
+note = "macsmc-hwmon test commit from merged main PR #7552 (50cc49f35480; 7.3 backport open in #8909), after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7260"
+commit = "26a3c72b33fb425fed22e90939e1104de173337d"
+commits = ["26a3c72b33fb425fed22e90939e1104de173337d"]
+deps = ["aurora-silicon/linux#7262"]
+why = "14-inch M4 MacBook Pro (J604): remove the J604-only CPU frequency and 13.5 W sustained power caps now that active fan control is enabled, and declare apple,power-key-id = \"PHPC\" (omacom/linux-aurora#723)"
+note = "merged to main as c069c6190df6 (dde7487fc289 / #8008 26a3c72b33fb), after rtb-1; intentionally keeps the uncapped J604 change from main rather than #8008's final commit (93acdc798182), which reverted it pending J604 testing; applies as is; drops at the sync that brings it in"
