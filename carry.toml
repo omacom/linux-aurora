@@ -780,3 +780,10 @@ commit = "e6e636bf0733fab0a306a396b8e79a45d54d18c2"
 commits = ["b42d04ce8e4a20ae808a62dc7d7d149987a67b84", "e6e636bf0733fab0a306a396b8e79a45d54d18c2"]
 why = "M4 external displays (iomfb_m4; seen on J713 with 26.6.2): a deep sleep after a DPMS-off wake whose display release answered late aborted with -EBUSY, and the unwind could quarantine the external display processor for the rest of the boot; late replies are now allowed on a deep-sleep stop and the unwind goes through a CPU reset"
 note = "26.6.2 only, failing case not run"
+
+[[carry]]
+ours = "t600x-sd-aspm-no-l1"
+commit = "8a954ac5be2a591c4bc600c38f4426cafd0004be"
+commits = ["8a954ac5be2a591c4bc600c38f4426cafd0004be"]
+why = "14- and 16-inch M1 Pro (J314s, J316s): the J314c SD reader fix (aspm-no-l1) on the same reader and port (not run on either); J316c already has it (j316c-sd-aspm-no-l1)"
+upstream = "aurora-silicon/linux, with the J314c change; not offered yet"
