@@ -755,3 +755,16 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#9381"
+commit = "26f6ac348633b1542261be64cc1d913fc1806059"
+commits = [
+  "973acfd84f2c6982a4d755225d69cdccbbc65e14",
+  "cb5d64a760359834e47b3f73da8909c1cc11b866",
+  "4bb9b61a43039e57807ee4049d90fed2639b6f12",
+  "bc82d1a60cbc29e841812e6741d4853fdb03172f",
+  "26f6ac348633b1542261be64cc1d913fc1806059",
+]
+why = "M1 and M2 (G13/G14 on 12.3/13.5 firmware): idle user GPU VMs stay 100% pinned in RAM without this carry; wiring ResidencyGate brings them to G16/G17 parity (1043 -> 1 MiB unpinned, +644 MiB net physical RAM recovered per GiB via zram)"
+note = "7.3 backport of aurora-silicon/linux#9381 (merged to main as 43995a7720e6; adapted for 7.3 state.accept(1) and gpu.start_op(), default ON with no lab module parameter); backport commits hosted at avillagran/linux-aurora@m1-m2-idle-vm-reclaim-7.3 pending carry-input/9381-26f6ac348633 tag; drops at the sync that brings #9381 in"
