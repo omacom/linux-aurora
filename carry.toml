@@ -938,6 +938,13 @@ why = "Macs whose device tree allows manual fan control without temperature guar
 note = "merged to main as 3eb802639f8a; follow-up to omacom/linux-aurora#726; applies as is; drops at the sync that brings it in"
 
 [[carry]]
+ours = "bt-adv-rpa-work-once"
+commit = "a7c5c18b7cc30dcd2a9ae5a0fb38378d3998417e"
+commits = ["a7c5c18b7cc30dcd2a9ae5a0fb38378d3998417e"]
+why = "Every Mac with Bluetooth: updating an advertising instance re-initialized its RPA work while it could be pending, so removing the instance could free it under the work (use after free; repeated hard reboots with BLE advertising and Privacy=device, omacom/linux-aurora#644, CVE-2026-143309)"
+upstream = "upstream Bluetooth commit a7c5c18b7cc3 (Cen Zhang); not in rtb-1 or #7789; drops at the sync that brings it in"
+
+[[carry]]
 pr = "aurora-silicon/linux#7028"
 commit = "a5065bf588ec75d221f93d8f54aa0cef536e89ae"
 commits = ["2cc51da6c442c006fa2d50d33d844b90fc3c0117", "a5065bf588ec75d221f93d8f54aa0cef536e89ae"]
