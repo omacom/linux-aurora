@@ -904,3 +904,9 @@ commits = ["26a3c72b33fb425fed22e90939e1104de173337d"]
 deps = ["aurora-silicon/linux#7262"]
 why = "14-inch M4 MacBook Pro (J604): remove the J604-only CPU frequency and 13.5 W sustained power caps now that active fan control is enabled, and declare apple,power-key-id = \"PHPC\" (omacom/linux-aurora#723)"
 note = "merged to main as c069c6190df6 (dde7487fc289 / #8008 26a3c72b33fb), after rtb-1; intentionally keeps the uncapped J604 change from main rather than #8008's final commit (93acdc798182), which reverted it pending J604 testing; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7028"
+commit = "a5065bf588ec75d221f93d8f54aa0cef536e89ae"
+commits = ["2cc51da6c442c006fa2d50d33d844b90fc3c0117", "a5065bf588ec75d221f93d8f54aa0cef536e89ae"]
+why = "14-inch MacBook Pro J714s (T6050): with MLVNR up, the first camera stream on sensor config 8 hung (CH_STOP timeout) and the driver dropped the ANE endpoint; config 7 is used while MLVNR runs, as on J813, and the T6050 ISP binding allows the property"
