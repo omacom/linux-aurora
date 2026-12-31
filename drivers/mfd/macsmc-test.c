@@ -18,6 +18,8 @@ struct macsmc_test_context {
 	smc_key last_write_key;
 	size_t last_write_size;
 	u8 last_write_byte;
+	/* The wait for a quiet port: its steps, and up to which one events come. */
+	unsigned int steps, busy_steps;
 };
 
 #define MACSMC_TEST_AP_IDLE	0
@@ -1130,6 +1132,52 @@ static void macsmc_sleep_pmvc_refused_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned((u32 *)ctx->shmem), SMC_PMVC_AWAKE);
 }
 
+static void macsmc_test_port_step(struct apple_smc *smc)
+{
+	struct macsmc_test_context *ctx = container_of(smc, struct macsmc_test_context, smc);
+
+	ctx->steps++;
+	if (ctx->steps <= ctx->busy_steps)
+		atomic_inc(&smc->notifications);
+}
+
+/* A port's dark wake sleeps again once the port is quiet, and any other sleep at once. */
+static void macsmc_port_settle_test(struct kunit *test)
+{
+	const unsigned int quiet = SMC_PORT_QUIET_MS / SMC_PORT_STEP_MS;
+	struct macsmc_test_context *ctx = test->priv;
+	struct apple_smc *smc = &ctx->smc;
+
+	macsmc_test_attach_dev(test, ctx);
+	kunit_activate_static_stub(test, apple_smc_port_step, macsmc_test_port_step);
+
+	/* The first sleep, and the one after the radio's dark wake. */
+	smc->wake_record = BIT_ULL(42); /* USB-C_plug */
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	smc->dark_wakes = 1;
+	smc->wake_record = BIT_ULL(23); /* wifibt */
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, 0U);
+
+	/* Quiet already: the shortest wait. */
+	smc->wake_record = BIT_ULL(42);
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, quiet);
+
+	/* Each event starts it again. */
+	ctx->steps = 0;
+	ctx->busy_steps = 10;
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), 0);
+	KUNIT_EXPECT_EQ(test, ctx->steps, quiet + 10);
+
+	/* Never quiet: no sleep, after a bounded wait. */
+	ctx->steps = 0;
+	ctx->busy_steps = UINT_MAX;
+	KUNIT_EXPECT_EQ(test, apple_smc_port_settle(smc), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ctx->steps, (unsigned int)(SMC_PORT_SETTLE_MS / SMC_PORT_STEP_MS));
+	KUNIT_EXPECT_FALSE(test, smc->sleep_warned);
+}
+
 static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_radio_wake_relay_test),
 	KUNIT_CASE(macsmc_key_info_lock_test),
@@ -1163,6 +1211,7 @@ static struct kunit_case macsmc_parser_cases[] = {
 	KUNIT_CASE(macsmc_wktp_quarantined_test),
 	KUNIT_CASE(macsmc_saved_late_notice_test),
 	KUNIT_CASE(macsmc_telemetry_only_test),
+	KUNIT_CASE(macsmc_port_settle_test),
 	{}
 };
 

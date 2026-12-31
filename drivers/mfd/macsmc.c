@@ -555,6 +555,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		}
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
+		atomic_inc(&smc->notifications);
 		/* Handle these in the RTKit worker thread */
 		return false;
 	} else {
@@ -2214,8 +2215,59 @@ static int apple_smc_prepare_guard(struct apple_smc *smc)
 	return ret;
 }
 
+/*
+ * A Mac on the cable that restarts brings its port up in several steps, seconds apart. The first
+ * one wakes this Mac darkly, and without a pause the next sleep's last steps, where nothing can
+ * be refused, can meet the second. So such a sleep starts once the SMC has reported nothing for
+ * SMC_PORT_QUIET_MS. A port that doesn't settle within SMC_PORT_SETTLE_MS gets a full wake.
+ */
+#define SMC_PORT_QUIET_MS	1500
+#define SMC_PORT_SETTLE_MS	5000
+#define SMC_PORT_STEP_MS	20
+
+static void apple_smc_port_step(struct apple_smc *smc)
+{
+	if (IS_ENABLED(CONFIG_MFD_MACSMC_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(apple_smc_port_step, smc);
+
+	msleep(SMC_PORT_STEP_MS);
+}
+
+static int apple_smc_port_settle(struct apple_smc *smc)
+{
+	unsigned int ms, quiet = 0, events = 0;
+	int now, last;
+
+	if (!smc->dark_wakes || !apple_smc_port_reasons_only(smc, smc->wake_record))
+		return 0;
+	last = atomic_read(&smc->notifications);
+	for (ms = 0; quiet < SMC_PORT_QUIET_MS; ms += SMC_PORT_STEP_MS) {
+		if (ms >= SMC_PORT_SETTLE_MS || pm_wakeup_pending()) {
+			dev_info(smc->dev, "no sleep after a port's dark wake: %u SMC events in %u ms\n",
+				 events, ms);
+			return -EBUSY;
+		}
+		apple_smc_port_step(smc);
+		quiet += SMC_PORT_STEP_MS;
+		now = atomic_read(&smc->notifications);
+		if (now != last) {
+			events += now - last;
+			last = now;
+			quiet = 0;
+		}
+	}
+	if (events)
+		dev_info(smc->dev, "port settled %u ms after its dark wake, %u SMC events\n",
+			 ms, events);
+	return 0;
+}
+
 static int apple_smc_sleep_prepare(struct apple_smc *smc)
 {
+	int settled = apple_smc_port_settle(smc);
+
+	if (settled)
+		return settled; /* Before the SMC is warned: nothing to take back. */
 	if (smc->saved_enabled) {
 		int ret = apple_smc_prepare_guard(smc);
 

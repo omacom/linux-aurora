@@ -125,6 +125,8 @@ struct apple_smc {
 	bool ap_notified;
 	/* Told of a coming sleep, and not yet of its end. */
 	bool sleep_warned;
+	/* Notifications taken out of the outbox. */
+	atomic_t notifications;
 	const struct apple_sleep_smc_policy *sleep_policy;
 	u64 sleep_warn_ack;
 	u64 sleep_pmvc_at;
