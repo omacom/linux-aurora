@@ -755,3 +755,24 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#7173"
+commit = "f8e485244e3182f881d69478ce7f4ebe3d1f9d0a"
+commits = ["f8e485244e3182f881d69478ce7f4ebe3d1f9d0a"]
+why = "16-inch M2 Pro (J416s): CPU-only load stays at the idle DCS and fabric states; the PMP CPU memory floor raises both to 3 while the CPUs are busy (CPU memory bandwidth 2.7x)"
+note = "merged to main (dbf5608e65), after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8619"
+commit = "aa60e258f2e9688830bac4192d02d0eafe03eef9"
+commits = ["e4868c3327f9a8cf9ed55576cf76f09d66b1f07e", "aa60e258f2e9688830bac4192d02d0eafe03eef9"]
+why = "M2 Pro (T6020): no DRAM description, so apple-pmp-report has no dram/ sysfs group; T602x: no CLPC power key; both log a DT missing line at every boot"
+note = "merged to main (254276e77f), after rtb-1; applies as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9437"
+commit = "4661ad283df7045af9013fd2b4d792a09f45111b"
+commits = ["4661ad283df7045af9013fd2b4d792a09f45111b"]
+why = "14- and 16-inch M2 Pro and Max (J414s/c, J416s/c): for about a second after a deep sleep wake the SMC reports TCMz as 8.425 C, and a fan zone read then took it as the die temperature"
+note = "7.3 backport of 727d0b989f (merged to main, after rtb-1) from omacom/linux-aurora#742: on 7.3 the TCMz node comes from t600x-j314-j316.dtsi, so the property is added in t602x-j414-j416.dtsi; drops at the sync that brings #9437 in"
