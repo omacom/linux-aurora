@@ -128,6 +128,8 @@ static const char *scenario;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: %s\n", scenario, __LINE__, #c); exit(1); } } while (0)
 
 static struct device_node gpu31 = { "apple,agx-t6031", true }, gpu30 = { "apple,agx-t6030", true };
+static struct device_node gpu34 = { "apple,agx-t6034", true }, disp34 = { "apple,t6034-display-subsystem", true };
+static struct device g34 = { &gpu34 }, d34 = { &disp34 };
 static struct device_node gpu8132 = { "apple,agx-t8132", true }, gpu8122 = { "apple,agx-t8122", true };
 static struct device_node disp8132 = { "apple,t8132-display-subsystem", false };
 static struct device_node disp8122 = { "apple,t8122-display-subsystem", false };
@@ -191,6 +193,24 @@ int main(int argc, char **argv)
 		CHECK(prepare(&g31) == 0);
 		withdraw_drm(&d31);
 		CHECK(d31.refs == 0 && prepare(&g31) == -EPROBE_DEFER);
+	} else if (!strcmp(scenario, "t6034")) {
+		nodes[0] = &gpu34;
+		nodes[1] = &disp34;
+		CHECK(prepare(&g34) == -ENODEV);
+		machine("apple,t6034", "apple,j514m");
+		CHECK(publish_drm(&d31) == 0);
+		CHECK(prepare(&g34) == -EPROBE_DEFER && !links_made);
+		CHECK(publish_drm(&d34) == 0 && d34.refs == 1);
+		CHECK(prepare(&g34) == 0 && last_link.supplier == &d34);
+		machine("apple,t6034", "apple,j516m");
+		CHECK(prepare(&g34) == 0 && last_link.supplier == &d34);
+		machine("apple,t6034", NULL);
+		CHECK(prepare(&g34) == 0 && last_link.supplier == &d34);
+		CHECK(prepare(&g31) == -ENODEV && links_made == 3);
+		withdraw_drm(&d34);
+		CHECK(!d34.refs && prepare(&g34) == -EPROBE_DEFER);
+		withdraw_drm(&d31);
+		CHECK(!d31.refs);
 	} else if (!strcmp(scenario, "isolation")) {
 		disp31.available = true;
 		CHECK(publish_drm(&d30) == 0 && d30.refs == 1);
@@ -281,12 +301,14 @@ int main(int argc, char **argv)
 }
 '''
 
-C_SCENARIOS = ["disabled", "absent", "pending", "ready", "isolation", "foreign", "t6030", "g16-t6030", "t8132", "g16-other-row"]
+C_SCENARIOS = ["disabled", "absent", "pending", "ready", "isolation", "foreign", "t6030", "t6034", "g16-t6030", "t8132", "g16-other-row"]
 
 C_MUTANTS = {
-    "disabled-display-skipped": ("if (!of_device_is_available(np))\n\t\t\tdev_info_once(dev, \"G15: waiting for the T6031 native display, which this boot did not enable (it needs the boot loader's display handoff)\\n\");",
+    "disabled-display-skipped": ("if (!of_device_is_available(np))\n\t\t\tdev_info_once(dev, \"G15: waiting for %s (needs the boot loader's display handoff)\\n\",\n\t\t\t\t      compatible);",
                                  "if (!of_device_is_available(np)) { of_node_put(np); return 0; }"),
     "pending-display-silent": (re.compile(r"\t\telse\n\t\t\tdev_info_once\(dev,[^;]*;\n"), ""),
+    "t6034-reads-t6031-display": ("\"apple,t6034-display-subsystem\"", "\"apple,t6031-display-subsystem\""),
+    "t6034-accepts-t6031-gpu": ("of_device_is_compatible(dev->of_node, \"apple,agx-t6034\")", "of_device_is_compatible(dev->of_node, \"apple,agx-t6031\")"),
     "g16-ignores-handed-over-display": ("handed_over = np && of_device_is_available(np);", "handed_over = false;"),
     "g16-waits-without-display": ("\t\treturn 0;\n\t}\n\tret = apple_drm_link_device(dev, np);",
                                   "\t\treturn -EPROBE_DEFER;\n\t}\n\tret = apple_drm_link_device(dev, np);"),
@@ -337,13 +359,16 @@ mod hw {
     #[derive(Copy, Clone, PartialEq, Eq)] pub enum Platform { AdtWithPmp, DeviceTree }
     #[derive(Copy, Clone, PartialEq, Eq)] pub enum Board { None, Templates, Blob }
 }
-struct Config { platform: hw::Platform, machine: &'static str, name: &'static str, firmware: (), board: hw::Board }
+struct Config { chip_id: u32, platform: hw::Platform, machine: &'static str, name: &'static str, firmware: (), board: hw::Board }
 mod adt {
     pub struct GpuAdt;
     pub fn read(_: &super::device::Device, _: &super::Config) -> super::Result<GpuAdt> { super::call("adt"); Ok(GpuAdt) }
 }
 mod identity {
-    pub fn firmware(_: &super::device::Device, _: &super::adt::GpuAdt, _: ()) -> super::Result { super::call("identity"); Ok(()) }
+    pub fn firmware(_: &super::device::Device, _: &super::adt::GpuAdt, _: ()) -> super::Result {
+        super::call("identity");
+        Ok(())
+    }
 }
 mod initdata {
     pub fn prepare_board(_: &super::device::Device, _: &super::Config, _: &super::adt::GpuAdt) -> super::Result<u32> {
@@ -371,8 +396,9 @@ struct Admitted { regs: regs::Regs, adt: adt::GpuAdt, board_images: u32 }
 '''
 
 RS_MAIN = r'''
-static T6031: Config = Config { platform: hw::Platform::DeviceTree, machine: "apple,t6031", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
-static T6030: Config = Config { platform: hw::Platform::AdtWithPmp, machine: "apple,t6030", name: "T6030 G15S", firmware: (), board: hw::Board::Templates };
+static T6031: Config = Config { chip_id: 0x6031, platform: hw::Platform::DeviceTree, machine: "apple,t6031", name: "T6031 G15C", firmware: (), board: hw::Board::Blob };
+static T6030: Config = Config { chip_id: 0x6030, platform: hw::Platform::AdtWithPmp, machine: "apple,t6030", name: "T6030 G15S", firmware: (), board: hw::Board::Templates };
+static T6034: Config = Config { chip_id: 0x6034, platform: hw::Platform::DeviceTree, machine: "apple,t6034", name: "T6034 G15C", firmware: (), board: hw::Board::Blob };
 const TAIL: [&str; 6] = ["adt", "identity", "coherent", "board_images", "regs", "hold"];
 fn run(cfg: &'static Config, machine: bool, pmp: i32, display: i32) -> (Result<()>, Vec<&'static str>) {
     CALLS.with(|c| c.borrow_mut().clear());
@@ -386,6 +412,9 @@ fn run(cfg: &'static Config, machine: bool, pmp: i32, display: i32) -> (Result<(
 fn with_tail(head: &[&'static str]) -> Vec<&'static str> { head.iter().chain(TAIL.iter()).copied().collect() }
 @SLEEP_HOLD_RUN@
 fn main() {
+    assert_eq!(run(&T6034, false, 0, 0), (Err(ENODEV), vec!["machine"]));
+    assert_eq!(run(&T6034, true, 0, -517), (Err(EPROBE_DEFER), vec!["machine", "display"]));
+    assert_eq!(run(&T6034, true, 0, 0), (Ok(()), with_tail(&["machine", "display"])));
     assert_eq!(run(&T6031, true, 0, -517), (Err(EPROBE_DEFER), vec!["machine", "display"]), "T6031 defers before firmware");
     assert_eq!(run(&T6031, true, 0, -19), (Err(ENODEV), vec!["machine", "display"]), "T6031 refusal stops admission");
     assert_eq!(run(&T6031, true, 0, 0), (Ok(()), with_tail(&["machine", "display"])), "T6031 admitted after its display");
@@ -494,8 +523,8 @@ def static_checks(root):
     autoload = module[start:module.index("\n);", start)]
     start = module.index("const OF_TABLE:")
     matched = module[start:module.index("]);", start)]
-    assert compat.findall(autoload) == ["apple,agx-t6030", "apple,agx-t6031"], "autoload table"
-    assert compat.findall(matched) == ["apple,agx-t6030", "apple,agx-t6031"], "match table"
+    assert compat.findall(autoload) == ["apple,agx-t6030", "apple,agx-t6031", "apple,agx-t6034"], "autoload table"
+    assert compat.findall(matched) == ["apple,agx-t6030", "apple,agx-t6031", "apple,agx-t6034"], "match table"
     init = item(apple, "\nstatic int apple_drm_init(struct device *dev)\n{")
     order = [init.index(s) for s in ("drm_dev_register(", "drm_client_setup_with_fourcc(", "apple_drm_display_publish(dev)")]
     assert order == sorted(order), "publication must follow DRM registration and client setup"
