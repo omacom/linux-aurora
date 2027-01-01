@@ -1000,3 +1000,25 @@ commit = "4556b9ae70c921d4edf5ff46b097cc7e972a04f4"
 commits = ["4556b9ae70c921d4edf5ff46b097cc7e972a04f4"]
 why = "16-core M3 Max (J514c, J516c) on macOS 27.2 firmware (26B123): the encoder's temporal noise filter (apple-ave-mctf) was never registered, so camera denoising fell back to the CPU; the layout is qualified on DART stream 0 (with KUnit)"
 note = "open at Aurora (approved), head 4556b9ae70c9 taken 2027-01-01; tied to the 26B123 encoder firmware; no 16-inch run; applies as is; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9395"
+commit = "2dafdc25af9fe2ac60819a75f7b4ff5de679a6f2"
+commits = ["2dafdc25af9fe2ac60819a75f7b4ff5de679a6f2"]
+why = "Macs with a Broadcom Bluetooth chip: when the Wi-Fi/Bluetooth link doesn't come back after a sleep, the Bluetooth probe returned a positive PCI error that the PCI core takes as success, so the driver stayed bound without its data and the next sleep crashed (with KUnit)"
+note = "merged to main as 59c9723380aa; ships with #9049, which lets that next sleep happen; the code applies as is, its test goes on 7.3's test list; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9319"
+commit = "4516bbbf1a958f701042758a731c7c9d7f5eeb0c"
+commits = ["4516bbbf1a958f701042758a731c7c9d7f5eeb0c"]
+why = "MacBooks with deep sleep, mostly M3 Airs: a USB-C event (a charger plugged in with the lid closed) ended a deep sleep about a second after it began and the Mac slept again at once, which can lose Wi-Fi and Bluetooth until a restart (#7695, #8988); after such a dark wake the Mac now waits for 1.5 s of quiet on the port, or wakes fully after 5 s (with KUnit)"
+note = "the 7.4 PR (46c7f37b51d5), a cherry-pick of main's d7267d766012 from #7777 without the rest of that series; the code applies as is, its test goes on 7.3's test list; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9049"
+commit = "be440bebdfb84e7d6aa46e94a69aece532a33b60"
+commits = ["f15ee702423047eeb2dccb4fb7743ecc87bd05d2", "e119d909ab334dfaad48787438ee854a8f913799", "91f39bce57d7505bf93b87bb0fc960c18483c836", "be440bebdfb84e7d6aa46e94a69aece532a33b60"]
+deps = ["aurora-silicon/linux#9395"]
+why = "Macs with a Broadcom Wi-Fi card, first seen on an M3 Air (#8988): after a sleep in which the Wi-Fi link didn't come back, brcmfmac refused every later sleep, so the Mac stayed awake with the lid closed; now it sleeps again, with Wi-Fi off until a restart, and a device lost in a WoWLAN sleep closes the interfaces (with KUnit and host tests)"
+note = "7.3 port of merged main PR #9049 (2493b0a8684c): 7.3 lacks the unanswered-D3 handling and the PCIe KUnit reload helpers, so the resume's intmask guard goes on the plain check and the two tests set up their own state; the code changes are unchanged; the PR's PCI commit and its revert are left out (no net change); test build"
