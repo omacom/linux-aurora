@@ -755,3 +755,33 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#9305"
+commit = "d73e2ed200004d7d22466339c907aa9048af2efe"
+commits = ["d73e2ed200004d7d22466339c907aa9048af2efe"]
+why = "M4 (T8132 / G16G): program GPU ASC sensor inventory mask (0x3ba0 = 0x6b79) on Classic 27.2 firmware and expose 18 GPU Tg0* hwmon channels across J773g, J604, J623/J624, J713, and J715 (with <10 C idle ENODATA filtering)"
+note = "7.3 backport of merged main PR #9305 (6dfec03148d8) onto carry/aurora-7.3.0-24; drops at the sync that brings #9305 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#6755"
+commit = "ace6195e2c27b99ae6aa798b8edadc1ab453574a"
+commits = ["ace6195e2c27b99ae6aa798b8edadc1ab453574a"]
+deps = ["aurora-silicon/linux#6639"]
+why = "M4 (T8132, J773g Mac mini): apple_sleep_s2idle_prepare_late() honors apple,always-on and apple,sleep-wakeup-path PMGR domains (0x3c8 dptx_phy / 0x2e0 dpa_p) instead of cutting them behind genpd's back (#6674)"
+note = "7.3 backport of 3281d2912e1b onto carry/aurora-7.3.0-24 alongside #6639; drops at the sync that brings #6755 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8229"
+commit = "bb1c84b0a5253a0ac3837ea031d4d5bb95791cd7"
+commits = ["bb1c84b0a5253a0ac3837ea031d4d5bb95791cd7"]
+deps = ["aurora-silicon/linux#6755"]
+why = "M4 (T8132, J773g): guard multi-port APCIe noirq resume, root config scans, IRQ callbacks, and PERST# pin ownership on wake while leaving live restored APCIe PERST# pins untouched in apple_sleep_restore_pins() (#6679)"
+note = "7.3 backport of b3138d4c30fe onto monolithic drivers/pci/controller/pcie-apple.c plus J773g hardware fix in apple_sleep_restore_pins() preventing pci@2,0 (tg3) PERST# pin 165 overwrite after noirq link restore"
+
+[[carry]]
+pr = "aurora-silicon/linux#8804"
+commit = "587aea519de23fa75b129c4269c8cfa40dd79480"
+commits = ["587aea519de23fa75b129c4269c8cfa40dd79480"]
+why = "M4 (T8132): re-park the ATC PHY PIPE handler on the dummy backend in apple_atcphy_cio_on() after deep sleep in CIO (USB4/Thunderbolt) mode so later USB3 host PIPE locks acknowledge cleanly (#6679, #7115)"
+note = "7.3 backport of 2644a19627ae; drops at the sync that brings #8804 in"
