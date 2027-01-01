@@ -956,3 +956,26 @@ pr = "aurora-silicon/linux#7028"
 commit = "a5065bf588ec75d221f93d8f54aa0cef536e89ae"
 commits = ["2cc51da6c442c006fa2d50d33d844b90fc3c0117", "a5065bf588ec75d221f93d8f54aa0cef536e89ae"]
 why = "14-inch MacBook Pro J714s (T6050): with MLVNR up, the first camera stream on sensor config 8 hung (CH_STOP timeout) and the driver dropped the ANE endpoint; config 7 is used while MLVNR runs, as on J813, and the T6050 ISP binding allows the property"
+
+[[carry]]
+pr = "aurora-silicon/linux#6277"
+commit = "aed0f45004773c8c4286bd521fd382fa62af4d81"
+commits = ["79071b6b441b082ee59792d5ff4d777107128e11", "aed0f45004773c8c4286bd521fd382fa62af4d81"]
+why = "16-inch M3 Max (J516c): the built-in HDMI port had no description, so it stayed dark; dcpext0 drives it through ATC3 (HDMI-A, CEC), the display gate checks T6031's 10-entry crossbar list, and the SMC GPIO templates keep NFC and Wi-Fi (19) next to the converter's two power lines"
+note = "7.3 backport of merged main PR #6277 (a9350d0d89ba; ef0c0736a0fe + 602af1e7e86e): J516c's shared nodes live in t6031-j514c-j516c.dtsi on 7.3, so only the HDMI additions go into t6031-j516c.dts; the rest applies as is. HDMI ran at Aurora on a 14-inch M3 Max with 27.2 only; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#7869"
+commit = "85a5175a46738b74bc2f44d411457c47b6b948b1"
+commits = ["85a5175a46738b74bc2f44d411457c47b6b948b1"]
+deps = ["aurora-silicon/linux#6277"]
+why = "14-inch M3 Max (J514c): the same HDMI port, described once in t6031-hdmi.dtsi for J514c, J516c, J514m and J516m; on J514m and J516m dcpext0 stays disabled (no display handoff on T6034), but ATC3's PHY is enabled and the SMC GPIO templates gain the converter's two power lines"
+note = "7.3 backport of merged main PR #7869 (be214ae75f22; 9affec41c7cd): 7.3's J514m and J516m lack t6031-spi1-nvram.dtsi, so the include goes after qspi-nvram.dtsi; J516c keeps its own four SMC GPIO templates after the include. Test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9472"
+commit = "2f11f567b6f4e0415a926548db3e03705367a367"
+commits = ["e2b9221d85cc6a0b93ffebe04c089865dc95670b", "2f11f567b6f4e0415a926548db3e03705367a367"]
+deps = ["aurora-silicon/linux#7869"]
+why = "M3 Pro and M3 Max with an external display on a T6030/T6031 ext272 display engine (#9227): after s2idle the HDMI output stayed dark until a reboot, because genpd powered the PHY off while the firmware kept driving it; the PHY now goes on the wakeup path and ps_atc3_usb may stay on for it (with KUnit)"
+note = "open at Aurora (approved), head 9110d8ada882 taken 2027-01-01 (6786f65ffeb8 + 9110d8ada882); the driver part lands in 7.3's dcp-t6030-ext272.inc, where the same branch also covers ext272_stop=N. Untested on an M3 Pro; test build"
