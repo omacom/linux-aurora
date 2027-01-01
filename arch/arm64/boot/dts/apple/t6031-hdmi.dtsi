@@ -68,6 +68,11 @@
 	};
 };
 
+/* The HDMI port's display engine keeps driving this PHY through s2idle. */
+&ps_atc3_usb {
+	apple,sleep-wakeup-path;
+};
+
 /* NFC (0xe) and the converter's two power lines */
 &smc_gpio {
 	apple,output-templates = <0xe 0x00800000>, <0xf 0x00800000>, <0x1a 0>;
