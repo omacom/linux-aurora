@@ -1873,6 +1873,40 @@ static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
 	dcp_ext272_unbind_native(dcp);
 	KUNIT_EXPECT_FALSE(test, x->dark_held);
 }
+
+/*
+ * Through suspend-to-idle the firmware keeps running and keeps driving the PHY
+ * of its output, so the PHY's device goes on the wakeup path with the DCP's.
+ */
+static void dcp_ext272_s2idle_holds_phy(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	struct device *provider = kunit_kzalloc(test, sizeof(*provider), GFP_KERNEL);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	KUNIT_ASSERT_NOT_NULL(test, provider);
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	phy->dev.parent = provider;
+	dcp->dev = dev;
+	dcp->phy = phy;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+
+	pm_suspend_clear_flags();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, provider->power.wakeup_path);
+}
 #endif
 
 /*
@@ -2158,6 +2192,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
 	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
 	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+	KUNIT_CASE(dcp_ext272_s2idle_holds_phy),
 #endif
 	{}
 };

@@ -662,6 +662,8 @@ static int dcp_ext272_suspend(struct apple_dcp *dcp)
 	if (!pm_suspend_via_firmware() || !READ_ONCE(ext272_stop)) {
 		dcp_ext272_gates_log(dcp, "at suspend, firmware left running");
 		device_set_wakeup_path(dcp->dev);
+		/* It keeps driving the PHY of its output, as in the retained s2idle stop. */
+		dcp_sleep_hold_phys(dcp);
 		return 0;
 	}
 	x->steps_len = 0;
