@@ -567,3 +567,14 @@
 };
 
 #include "isp-imx558-cfg0.dtsi"
+
+/*
+ * For about a second after a deep sleep wake the SMC reports TCMz as
+ * 8.425 C, a placeholder, before the die reads again. The node comes from
+ * t600x-j314-j316.dtsi here, so mark it for the M2 Pro and Max laptops only.
+ */
+&smc_hwmon {
+	temperature-TCMz {
+		apple,no-data-below-millicelsius = <15000>;
+	};
+};
