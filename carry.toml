@@ -979,3 +979,10 @@ commits = ["e2b9221d85cc6a0b93ffebe04c089865dc95670b", "2f11f567b6f4e0415a926548
 deps = ["aurora-silicon/linux#7869"]
 why = "M3 Pro and M3 Max with an external display on a T6030/T6031 ext272 display engine (#9227): after s2idle the HDMI output stayed dark until a reboot, because genpd powered the PHY off while the firmware kept driving it; the PHY now goes on the wakeup path and ps_atc3_usb may stay on for it (with KUnit)"
 note = "open at Aurora (approved), head 9110d8ada882 taken 2027-01-01 (6786f65ffeb8 + 9110d8ada882); the driver part lands in 7.3's dcp-t6030-ext272.inc, where the same branch also covers ext272_stop=N. Untested on an M3 Pro; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9485"
+commit = "df6b3163cf2755a101f4c4b286cf3a624c597aa5"
+commits = ["df6b3163cf2755a101f4c4b286cf3a624c597aa5"]
+why = "16-core M3 Max (J514c, J516c): the PMP report had no DRAM bandwidth description, so apple-pmp-report left out its read-only dram/ sysfs group (DRAM telemetry for tools such as btop); device tree only"
+note = "open at Aurora (approved), head df6b3163cf27 taken 2027-01-01; applies as is; test build"
