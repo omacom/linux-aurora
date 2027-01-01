@@ -993,3 +993,10 @@ commit = "974c2b227af0f50eb349cd6a88f0675d82715775"
 commits = ["6f08333a0640fd7237e0c67ec4f215aae1e57cb8", "974c2b227af0f50eb349cd6a88f0675d82715775"]
 why = "Laptops with DockChannel input (MTP) and the DCP on firmware 27.2: an expected power-method rejection and system services without an EPIC identity were logged as errors at every boot; log level only"
 note = "merged to main as aa9202af4696, after rtb-1; both commits apply as is; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#9487"
+commit = "4556b9ae70c921d4edf5ff46b097cc7e972a04f4"
+commits = ["4556b9ae70c921d4edf5ff46b097cc7e972a04f4"]
+why = "16-core M3 Max (J514c, J516c) on macOS 27.2 firmware (26B123): the encoder's temporal noise filter (apple-ave-mctf) was never registered, so camera denoising fell back to the CPU; the layout is qualified on DART stream 0 (with KUnit)"
+note = "open at Aurora (approved), head 4556b9ae70c9 taken 2027-01-01; tied to the 26B123 encoder firmware; no 16-inch run; applies as is; test build"
