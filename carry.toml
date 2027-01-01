@@ -986,3 +986,10 @@ commit = "df6b3163cf2755a101f4c4b286cf3a624c597aa5"
 commits = ["df6b3163cf2755a101f4c4b286cf3a624c597aa5"]
 why = "16-core M3 Max (J514c, J516c): the PMP report had no DRAM bandwidth description, so apple-pmp-report left out its read-only dram/ sysfs group (DRAM telemetry for tools such as btop); device tree only"
 note = "open at Aurora (approved), head df6b3163cf27 taken 2027-01-01; applies as is; test build"
+
+[[carry]]
+pr = "aurora-silicon/linux#7512"
+commit = "974c2b227af0f50eb349cd6a88f0675d82715775"
+commits = ["6f08333a0640fd7237e0c67ec4f215aae1e57cb8", "974c2b227af0f50eb349cd6a88f0675d82715775"]
+why = "Laptops with DockChannel input (MTP) and the DCP on firmware 27.2: an expected power-method rejection and system services without an EPIC identity were logged as errors at every boot; log level only"
+note = "merged to main as aa9202af4696, after rtb-1; both commits apply as is; test build"
