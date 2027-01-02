@@ -755,3 +755,11 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+ours = "t6034-dual-firmware-display-pmp"
+commit = "59e2912c90eeb95953a02f25051221a559b7d36b"
+commits = ["2e790b8af78fb59d39044dcf618320bb2d477970", "ad833677ad3cb9dfc6a6a4a18cf17b9765d73593", "59e2912c90eeb95953a02f25051221a559b7d36b"]
+deps = ["aurora-silicon/linux#2148", "t6034-jpeg-off-t6031-fabric"]
+why = "14-core M3 Max (J514M, J516M) on macOS 27.2 firmware: the boot loader hands the display over as a T6031's (apple,t6031-handoff, the T6031 27.2 PMP image), which the kernel refused, so a 27.2 install had no native display; the display gate and DCP now take either handoff, each only with its own PMP image, and the PMP's settings, report layout and sleep steps follow the image it runs. On 14.x the T6034 handoff, image and steps stay as they are (the same patches ran on a J514M with 14.8.3, and on 27.2 with the native display and the PMP on the T6031 27.2 image). No external display; J514M/J516M deep sleep stays off"
+upstream = "aurora-silicon/linux main serves T6034 on 27.2 only, described by the T6031 nodes (display-gate gate_t6034); this keeps 7.3's own T6034 nodes from #2148 working on both 14.x and 27.2; drops when the intake takes main's T6034 description and 14.x no longer needs the native display"
