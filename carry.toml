@@ -755,3 +755,88 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#6277"
+commit = "13779e2a88f2c25db786af50be88c388ac9e6b76"
+commits = ["0ef6c5684c85673a3dc9bc28a775d9e2d3360933", "13779e2a88f2c25db786af50be88c388ac9e6b76"]
+deps = ["aurora-silicon/linux#2148"]
+why = "16-inch M3 Max (J516c): wire built-in HDMI-A and HDMI-CEC on dcpext0 and admit the 10-entry HDMI+Type-C+DPIN crossbar in display-gate"
+note = "7.3 backport of merged main commits 73345979266d and 9d8f34eb5357; drops at the sync that brings #6277 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7869"
+commit = "5f03f855687e61802d0454262e626620b60efec6"
+commits = ["5f03f855687e61802d0454262e626620b60efec6"]
+deps = ["aurora-silicon/linux#2148", "aurora-silicon/linux#6277"]
+why = "M3 Max MacBook Pros (J514c, J514m, J516m): factor t6031-hdmi.dtsi from J516c so built-in HDMI-A and CEC probe on 14-inch and 14-core M3 Max laptops"
+note = "7.3 backport of merged main commit b4c79a409cb0; drops at the sync that brings #7869 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9472"
+commit = "06b6afe0c0859ed639ebd0f2fd718d1f9747fb88"
+commits = ["490afeda0554877dcf06603d5bf4454ebc08d5a7", "06b6afe0c0859ed639ebd0f2fd718d1f9747fb88"]
+deps = ["aurora-silicon/linux#7869"]
+why = "M3 Max MacBook Pros (J514c, J516c, J514m, J516m): keep the built-in HDMI port's ATC3 PHY powered across s2idle so HDMI wakes cleanly"
+note = "7.3 backport of open upstream PR #9472; drops at the sync that brings #9472 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9484"
+commit = "8edf0be9125bc8b221872c2c3e546b15f71e29ce"
+commits = ["003fad992da0e3c283367de1ce71902ca4efcc96", "b801346da11451fe7a02d53dde09eb1aa5ff58e0", "107f152e5bffbbb9e380bad99570f6ef3e9aa41b", "8edf0be9125bc8b221872c2c3e546b15f71e29ce"]
+deps = ["aurora-silicon/linux#2148", "aurora-silicon/linux#9472"]
+why = "16-core M3 Max MacBook Pros (J514c, J516c): wire dcpext1..3, dpaudio2..4, and the T6031 sleep profile alongside dcpext0"
+note = "7.3 backport of open upstream PR #9484 (1a8c675c095f); drops at the sync that brings #9484 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9485"
+commit = "9563118e28d0fb99c86733fcce55943ffa1c4192"
+commits = ["9563118e28d0fb99c86733fcce55943ffa1c4192"]
+deps = ["aurora-silicon/linux#2148"]
+why = "16-core M3 Max MacBook Pros (J514c, J516c): describe the 512-bit LPDDR5-6400 DRAM interface and five DCS states on pmp_report so DRAM bandwidth sysfs telemetry is enabled"
+note = "7.3 backport of open upstream PR #9485 (df6b3163cf27); drops at the sync that brings #9485 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7512"
+commit = "fdd950ea97e08d8f8404e9b7f8f9570a63ca94f0"
+commits = ["fdd950ea97e08d8f8404e9b7f8f9570a63ca94f0"]
+why = "DockChannel multi-touch (M2/M3 laptops on 26.x/27.2 firmware): log expected Power Method 1 rejection at debug level when switching to Power Method 2 instead of emitting a boot error"
+note = "cherry-pick of merged main commit 6f08333a0640 from #7512; drops at the sync that brings #7512 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#7281"
+commit = "a3dc78ebcee2ddde507acc71c7d86bb41dc00db7"
+commits = ["d7335129095a5b2abb6ae2938b3c927b0dfcb1b9", "a3dc78ebcee2ddde507acc71c7d86bb41dc00db7"]
+why = "Apple ISP: add V4L2_CID_SHARPNESS control plumbing required by legacy-ABI sharpness and anti-flicker controls"
+note = "7.3 backport of merged main #7281; drops at the sync that brings #7281 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9236"
+commit = "addda9fe7b5ecbe550a01ad2238d9cf0fbace2f2"
+commits = ["addda9fe7b5ecbe550a01ad2238d9cf0fbace2f2"]
+deps = ["aurora-silicon/linux#7281"]
+why = "Apple ISP: enable legacy-ABI exposure metadata, 50/60 Hz power-line anti-flicker (0x8212), and sharpness controls on T8103"
+note = "cherry-pick of merged main commit 3829448aa6 from #9236; drops at the sync that brings #9236 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9288"
+commit = "ae9f5b3d4ed8e57097d7c0bdf15fc539f078b4e4"
+commits = ["ae9f5b3d4ed8e57097d7c0bdf15fc539f078b4e4"]
+deps = ["aurora-silicon/linux#9236"]
+why = "Apple ISP: enable legacy-ABI AE exposure bias (0x0204) and live V4L2 control updates while streaming"
+note = "cherry-pick of merged main commit 99fa8c07a7 from #9288; drops at the sync that brings #9288 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9486"
+commit = "6a922b482d211dcd4f1887ba90bfdb45323fa48a"
+commits = ["6a922b482d211dcd4f1887ba90bfdb45323fa48a"]
+deps = ["aurora-silicon/linux#9288"]
+why = "M3 Max cameras (T6031 J514c, J516c): enable 50/60 Hz power-line anti-flicker, T6031 exposure/gain metadata for aurora-camera-denoise, sharpness, AE bias, and live V4L2 controls"
+note = "7.3 backport of open upstream PR #9486 (1794e48d54f8); drops at the sync that brings #9486 in"
+
+[[carry]]
+pr = "aurora-silicon/linux#9487"
+commit = "930a99fb91ea7a26dfa768269df9eada295317d0"
+commits = ["930a99fb91ea7a26dfa768269df9eada295317d0"]
+why = "M3 Max (T6031 J514c, J516c) on 27.2 firmware: qualify AVE_FW_TEXT_CRC_T6031_26B123 so both encoders register the apple-ave-mctf hardware camera temporal denoiser"
+note = "cherry-pick of open upstream PR #9487 (4556b9ae70c9); drops at the sync that brings #9487 in"
