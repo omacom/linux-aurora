@@ -755,3 +755,11 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+ours = "t6034-dcpext0-usb-c"
+commit = "92001b3a16716bbb737bccc21249dc87bffff3db"
+commits = ["6dce6e0f503d63c2c5ad5923a5100c36e339810b", "20abcf7befa0aca53e9f1860cc03d40ec3d9ffe0", "92001b3a16716bbb737bccc21249dc87bffff3db"]
+deps = ["aurora-silicon/linux#2148", "t6034-display-test-async-suspend-stub"]
+why = "14-core M3 Max (J514M, J516M): no external display works without it; one USB-C display through dcpext0, next to the internal panel, when aura hands the processor over"
+upstream = "subset of omacom/linux-aurora#605 (one display, no HDMI, no Thunderbolt tunnel), from omacom/linux-aurora#700; needs the T6034 display support of aurora-silicon/linux#2148 on main first; drops when upstream or the full #605 has it"
