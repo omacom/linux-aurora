@@ -755,3 +755,10 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#9481"
+commit = "929fb2a4debae4f63e3f5263869a756e6648a1a6"
+commits = ["929fb2a4debae4f63e3f5263869a756e6648a1a6"]
+why = "14-inch 16-core M3 Max (J514c): the sleep and boot-time SEP wiring of the J516c factored into t6031-j514c-j516c.dtsi, and the SEP test expecting the enclave enabled"
+note = "7.3 backport of 026c5d849327 (open on main), without main-only apple-board-parts.py / t6031-hdmi.dtsi / laptop-wake-reasons split; drops at the sync that brings #9481 in"
