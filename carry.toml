@@ -755,3 +755,41 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#7840"
+commit = "38e8cb1946d06856c1659b5c85a8ebe908dbee49"
+commits = ["5edab2999839aeea381dc922eb9df45284033c26", "38e8cb1946d06856c1659b5c85a8ebe908dbee49"]
+deps = ["aurora-silicon/linux#2148"]
+why = "M3 Max (J514c, J516c, J514m, J516m) on macOS 14 firmware: the boot flash is on spi1 there, and only the QSPI one of 27.2 was described, so such an install had no NVRAM; the boot loader enables whichever the ADT names and fills in the range (device tree only)"
+note = "merged to main as 0a250a5e4ad3, after rtb-1; both commits apply as is; drops at the sync that brings it in"
+
+[[carry]]
+pr = "aurora-silicon/linux#8546"
+commit = "e1ce8a3f8c7b38577e9c4d6a6030100b474eb235"
+commits = ["389a0063727976dc7878bcfac34f282a5e8fa47f", "e1ce8a3f8c7b38577e9c4d6a6030100b474eb235"]
+deps = ["aurora-silicon/linux#7566"]
+why = "Apple USB controllers whose device tree names a suspend clock: the glue passes its rate to the core, which then sets GCTL.PWRDNSCALE from it instead of leaving the 25 MHz reset value; without such a clock nothing changes (with host tests)"
+note = "7.3 port of merged main PR #8546 (a955bbb46d15): the two driver commits, with context fixes because 7.3 has no usb3_hub_no_u1 property; its T8142 device tree commit is left out, so only the Macs of the #9130 entry get a suspend clock; needs #7566's dwc3-apple.c (its blkdev.h include is the context)"
+
+[[carry]]
+pr = "aurora-silicon/linux#7916"
+commit = "de3c389e39842d1e394675652d775a8b4b923323"
+commits = ["de3c389e39842d1e394675652d775a8b4b923323"]
+why = "dt-bindings only: the Apple DWC3 binding allows a suspend clock (clocks, clock-names), so the #9130 device tree passes dtbs_check"
+note = "7.3 port of d04a4d17b6ec from merged main PR #7916, properties only: its T8152 requirement and example are left out because 7.3's T8152 nodes have no such clock; the rest of #7916 (T8152 USB2 wake) is not carried"
+
+[[carry]]
+pr = "aurora-silicon/linux#9130"
+commit = "d42a6aaadab5ce420422990339610c5bdff0f13e"
+commits = ["d42a6aaadab5ce420422990339610c5bdff0f13e"]
+deps = ["aurora-silicon/linux#8546", "aurora-silicon/linux#7916"]
+why = "M3 Max (J514c, J516c, J514m, J516m) and M3 Ultra (J575d): the USB controllers had no suspend clock, so USB3 link setup waited over 100 times too long and 5 Gb/s devices could fail to enumerate (#8882)"
+note = "7.3 port of merged main PR #9130 (3bcb3a233b15): the same lines in 7.3's t6031-base.dtsi and t6031-dieX.dtsi (main moved them to *-aurora.dtsi files); device tree only"
+
+[[carry]]
+pr = "aurora-silicon/linux#9488"
+commit = "dab8f9c33e334081265ad186b252cea7553ed074"
+commits = ["dab8f9c33e334081265ad186b252cea7553ed074"]
+why = "M3, M3 Pro and 16-inch 16-core M3 Max (J433, J434, J504, J613, J615, J514s, J516s, J516c) on 27.2 firmware, and the J514c once its deep sleep is carried (omacom/linux-aurora#744): a display command lost when the firmware closed its interface held every later deep sleep (#8413); sleep now goes on without waiting for it (with KUnit and host tests)"
+note = "7.3 port of merged main PR #9488 (570e0204ac77): the same change in 7.3's afk.c and dcp-v27-sleep.inc (main split them into afk-compact.c, afk-epic.c and dcp-v27-sleep.c); the 14-core M3 Max (J514m, J516m) is not affected"
