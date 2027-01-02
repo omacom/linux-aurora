@@ -755,3 +755,10 @@ commits = ["95c15d1eb5afbc37b1e3a0edd73b4321198714b5"]
 deps = ["aurora-silicon/linux#2148"]
 why = "14-core M3 Max (J514M, J516M): the JPEG engines waited on the T6031 fabric request's report entry, which has no DVFS range on T6034, and never probed; they go back to their PMGR domain alone (A/B on a J514M with 14.8.3)"
 upstream = "aurora-silicon/linux with the J514M result; drops when upstream gives T6034 its own JPEG power description"
+
+[[carry]]
+pr = "aurora-silicon/linux#7457"
+commit = "a8ebfc69ba2af1d1ad266c4e8228910370427fda"
+commits = ["a8ebfc69ba2af1d1ad266c4e8228910370427fda"]
+why = "Apple Silicon Macs on firmware 13.5 (and other classic endpoint 0x27 external display processors): bind the sink's AV device (provider class DCPDPDevice) in dcp_hdcp_dpdev_ops so a connected external display does not flood the kernel log ~75-90 lines/min with AFK[ep:27]: expected announce but got 0xc0"
+note = "merged to main as 9b35276841d1; drops at the sync that brings it in"
